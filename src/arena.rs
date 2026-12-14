@@ -15,6 +15,10 @@ use uefi::boot::{self, AllocateType, MemoryType};
 
 const CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const BUCKETS: usize = 40; // size classes 16 .. 2^43
+/// Allocations at or above this go straight to UEFI pages on the BSP.
+/// The arena chunk is 64 MiB, so a 110 MiB file buffer (128 MiB size
+/// class) previously overflowed the chunk and corrupted memory.
+const LARGE_THRESHOLD: usize = 4 * 1024 * 1024;
 
 struct State {
     bump: usize,
@@ -77,6 +81,19 @@ pub struct ArenaAllocator;
 unsafe impl GlobalAlloc for ArenaAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let size = class_size(&layout);
+        if size >= LARGE_THRESHOLD {
+            // Large buffers (video file, PCM, packet store) are allocated
+            // and freed on the BSP, so Boot Services pages are safe here.
+            // AP decode allocations stay below this threshold.
+            return match boot::allocate_pages(
+                AllocateType::AnyPages,
+                MemoryType::LOADER_DATA,
+                size / 4096,
+            ) {
+                Ok(ptr) => ptr.as_ptr(),
+                Err(_) => null_mut(),
+            };
+        }
         let index = bucket(size);
         if index >= BUCKETS {
             return null_mut();
@@ -106,6 +123,14 @@ unsafe impl GlobalAlloc for ArenaAllocator {
             return;
         }
         let size = class_size(&layout);
+        if size >= LARGE_THRESHOLD {
+            if let Some(ptr) = core::ptr::NonNull::new(ptr) {
+                // SAFETY: large allocations come from allocate_pages above
+                // with exactly size/4096 pages, freed on the BSP.
+                let _ = unsafe { boot::free_pages(ptr, size / 4096) };
+            }
+            return;
+        }
         let index = bucket(size);
         if index >= BUCKETS {
             return;

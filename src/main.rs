@@ -50,8 +50,8 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v26 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
-    uefi::println!("[v26] entry ok, SSE enable ok");
+    uefi::println!("UEFI Video Player - BUILD v27 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
+    uefi::println!("[v27] entry ok, SSE enable ok");
     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
@@ -122,7 +122,9 @@ fn run() -> Result<(), String> {
     let (filename, data, source) = load_runtime_video()?;
     let file_bytes = data.len();
     uefi::println!("Loaded {filename}: {file_bytes} bytes");
+    marker(source, "[v27] demux start");
     let media = container::demux(&data, &filename)?;
+    marker(source, "[v27] demux done");
     drop(data);
     uefi::println!(
         "{} | {} packets | {:.1} seconds",
@@ -130,6 +132,7 @@ fn run() -> Result<(), String> {
         media.packets.len(),
         media.duration_us as f64 / 1_000_000.0
     );
+    marker(source, "[v27] audio decode start");
     let mut pcm = match audio::decode_audio(&media) {
         Ok(pcm) => {
             if pcm.is_empty() {
@@ -147,12 +150,14 @@ fn run() -> Result<(), String> {
             Vec::new()
         }
     };
+    marker(source, "[v27] audio decode done");
     let mut report = format!(
-        "\n--- BUILD v26 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- BUILD v27 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
         media.duration_us,
         media.description,
         pcm.len()
     );
+    marker(source, "[v27] HDA init start");
     let mut audio_device = if !pcm.is_empty() {
         match Hda::new(&mut pcm) {
             Ok(device) => {
@@ -182,11 +187,13 @@ fn run() -> Result<(), String> {
             uefi::println!("Continuing with video only.");
         }
     }
+    marker(source, "[v27] HDA init done");
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
     if logging {
-        uefi::println!("Playback diagnostics saved to HDA26.LOG");
+        uefi::println!("Playback diagnostics saved to HDA27.LOG");
     }
+    marker(source, "[v27] playback start (arena prewarm + MP inside)");
     uefi::println!("Starting playback in 8 seconds. Esc stops playback.");
     boot::stall(Duration::from_secs(8));
     let result = play_video(&media, audio_device.as_mut(), logging.then_some(source));
@@ -201,15 +208,20 @@ fn run() -> Result<(), String> {
     result
 }
 
+fn marker(source: Handle, text: &str) {
+    uefi::println!("{text}");
+    let _ = append_audio_log(source, &format!("{text}\n"));
+}
+
 // The supplied USB log file opts in. Never create files or scan other volumes
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
-    const HEADER: &[u8] = b"UEFI-VIDEO-HDA26";
+    const HEADER: &[u8] = b"UEFI-VIDEO-HDA27";
     let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
-            cstr16!("HDA26.LOG"),
+            cstr16!("HDA27.LOG"),
             FileMode::ReadWrite,
             FileAttribute::empty(),
         )
@@ -309,10 +321,11 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        uefi::println!("[v26] starting MP workers...");
+        uefi::println!("[v27] arena prewarm start");
         arena::prewarm(1);
+        uefi::println!("[v27] arena ready, starting MP workers...");
         let workers = mp::Workers::start();
-        uefi::println!("[v26] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
+        uefi::println!("[v27] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
         }
@@ -457,7 +470,7 @@ fn play_video(
     } else {
         1
     };
-    uefi::println!("[v26] frame-threaded decode threads={decode_threads}");
+    uefi::println!("[v27] frame-threaded decode threads={decode_threads}");
     let mut decoder = ThreadedDecoder::with_max_depth(decode_threads, 16);
     for nal in avcc.sps_nals.iter().chain(avcc.pps_nals.iter()) {
         decoder
