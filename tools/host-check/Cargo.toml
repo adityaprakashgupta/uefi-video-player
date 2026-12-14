@@ -1,0 +1,15 @@
+[package]
+name = "host-check"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rust_h264 = { path = "../../vendor/rust_h264", default-features = false }
+nanoaudio-core = "0.1"
+nanoaudio-mp3 = { version = "0.1", default-features = false }
+nanoaudio-opus = "0.1"
+nanoaudio-flac = { version = "0.1", default-features = false }
+shiguredo_mp4 = "2026"
+broadcast-matroska = { version = "0", default-features = false }
+broadcast-core = { version = "0", default-features = false }
+wide = { version = "=1.7.0", default-features = false }
