@@ -48,7 +48,8 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v24 SIMD+MP ({simd_mode})");
+    uefi::println!("UEFI Video Player - BUILD v25 SIMD SSSE3+MP ({simd_mode})");
+    uefi::println!("[v25] entry ok, SSE enable ok");
     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
@@ -81,27 +82,7 @@ pub(crate) fn enable_sse_avx() -> &'static str {
             options(nostack)
         );
         let leaf1 = core::arch::x86_64::__cpuid(1);
-        let osxsave = leaf1.ecx & (1 << 27) != 0;
-        let avx = leaf1.ecx & (1 << 28) != 0;
         let ssse3 = leaf1.ecx & (1 << 9) != 0;
-        if osxsave && avx {
-            asm!(
-                "mov rax, cr4",
-                "or rax, 0x40000",
-                "mov cr4, rax",
-                out("rax") _,
-                options(nostack)
-            );
-            let (mut lo, mut hi): (u32, u32);
-            asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nostack));
-            lo |= 0x7;
-            asm!("xsetbv", in("ecx") 0u32, in("eax") lo, in("edx") hi, options(nostack));
-            let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
-            if leaf7.ebx & (1 << 5) != 0 {
-                return "AVX2";
-            }
-            return "AVX";
-        }
         if ssse3 {
             return "SSSE3";
         }
@@ -165,7 +146,7 @@ fn run() -> Result<(), String> {
         }
     };
     let mut report = format!(
-        "\n--- BUILD v24 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- BUILD v25 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
         media.duration_us,
         media.description,
         pcm.len()
@@ -202,7 +183,7 @@ fn run() -> Result<(), String> {
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
     if logging {
-        uefi::println!("Playback diagnostics saved to HDA24.LOG");
+        uefi::println!("Playback diagnostics saved to HDA25.LOG");
     }
     uefi::println!("Starting playback in 8 seconds. Esc stops playback.");
     boot::stall(Duration::from_secs(8));
@@ -221,12 +202,12 @@ fn run() -> Result<(), String> {
 // The supplied USB log file opts in. Never create files or scan other volumes
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
-    const HEADER: &[u8] = b"UEFI-VIDEO-HDA24";
+    const HEADER: &[u8] = b"UEFI-VIDEO-HDA25";
     let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
-            cstr16!("HDA24.LOG"),
+            cstr16!("HDA25.LOG"),
             FileMode::ReadWrite,
             FileAttribute::empty(),
         )
@@ -326,6 +307,9 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
+        uefi::println!("[v25] starting MP workers...");
+        let workers = mp::Workers::start();
+        uefi::println!("[v25] MP started cores={} workers={}", workers.total_cores, workers.count);
         Ok(Self {
             gop,
             screen_width,
@@ -338,7 +322,7 @@ impl Renderer {
             source_height: 0,
             columns: Vec::new(),
             pixels: Vec::new(),
-            workers: mp::Workers::start(),
+            workers,
             ticks_per_second,
             convert_us: 0,
             blit_us: 0,

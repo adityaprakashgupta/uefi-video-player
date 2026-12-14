@@ -2,4 +2,4 @@
 target = "x86_64-unknown-uefi"
 
 [target.x86_64-unknown-uefi]
-rustflags = ["-C", "target-feature=-soft-float,+sse,+sse2,+ssse3,+sse4.1,+avx,+avx2"]
+rustflags = ["-C", "target-feature=-soft-float,+sse,+sse2,+ssse3,+sse4.1"]

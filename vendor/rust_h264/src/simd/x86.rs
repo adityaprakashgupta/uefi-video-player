@@ -86,27 +86,11 @@ fn detect_level() -> SimdLevel {
 
 #[cfg(not(feature = "std"))]
 fn detect_level() -> SimdLevel {
-    // Bare-metal CPUID detection (UEFI player enables OSXSAVE/XCR0 first).
-    // SAFETY: CPUID/XGETBV are available on x86_64; XGETBV only runs when
-    // OSXSAVE is reported, which is exactly when the instruction is valid.
+    // v25: capped at SSSE3. Global +avx/+avx2 codegen crashed before
+    // XCR0 setup on the laptop (blank screen), so AVX tiers never select.
     unsafe {
         let leaf1 = __cpuid(1);
-        let ssse3 = leaf1.ecx & (1 << 9) != 0;
-        let sse41 = leaf1.ecx & (1 << 19) != 0;
-        let osxsave = leaf1.ecx & (1 << 27) != 0;
-        let avx = leaf1.ecx & (1 << 28) != 0;
-        if osxsave && avx {
-            let xcr0 = _xgetbv(0);
-            if xcr0 & 0x6 == 0x6 {
-                let leaf7 = __cpuid_count(7, 0);
-                if leaf7.ebx & (1 << 5) != 0 {
-                    return SimdLevel::Avx2;
-                }
-            }
-        }
-        if sse41 {
-            SimdLevel::Sse41
-        } else if ssse3 {
+        if leaf1.ecx & (1 << 9) != 0 {
             SimdLevel::Ssse3
         } else {
             SimdLevel::Sse2
