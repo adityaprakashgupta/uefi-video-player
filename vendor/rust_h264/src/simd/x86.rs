@@ -86,8 +86,32 @@ fn detect_level() -> SimdLevel {
 
 #[cfg(not(feature = "std"))]
 fn detect_level() -> SimdLevel {
-    // No runtime feature detection without std; SSE2 is guaranteed on x86-64.
-    SimdLevel::Sse2
+    // Bare-metal CPUID detection (UEFI player enables OSXSAVE/XCR0 first).
+    // SAFETY: CPUID/XGETBV are available on x86_64; XGETBV only runs when
+    // OSXSAVE is reported, which is exactly when the instruction is valid.
+    unsafe {
+        let leaf1 = __cpuid(1);
+        let ssse3 = leaf1.ecx & (1 << 9) != 0;
+        let sse41 = leaf1.ecx & (1 << 19) != 0;
+        let osxsave = leaf1.ecx & (1 << 27) != 0;
+        let avx = leaf1.ecx & (1 << 28) != 0;
+        if osxsave && avx {
+            let xcr0 = _xgetbv(0);
+            if xcr0 & 0x6 == 0x6 {
+                let leaf7 = __cpuid_count(7, 0);
+                if leaf7.ebx & (1 << 5) != 0 {
+                    return SimdLevel::Avx2;
+                }
+            }
+        }
+        if sse41 {
+            SimdLevel::Sse41
+        } else if ssse3 {
+            SimdLevel::Ssse3
+        } else {
+            SimdLevel::Sse2
+        }
+    }
 }
 
 /// Effective SIMD level: detected level, or Scalar when forced (tests).
@@ -504,7 +528,6 @@ pub fn chroma_bilinear_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "ssse3")]
 #[inline(never)]
 unsafe fn ssse3_chroma_bilinear_block(
     ref_plane: &[u8],
@@ -585,13 +608,11 @@ unsafe fn sse_avg_tail(a: &[u8], b: &[u8], out: &mut [u8], mut i: usize, n: usiz
     }
 }
 
-#[target_feature(enable = "sse2")]
 #[inline(never)]
 unsafe fn sse2_avg_bytes(a: &[u8], b: &[u8], out: &mut [u8], n: usize) {
     sse_avg_tail(a, b, out, 0, n);
 }
 
-#[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn avx2_avg_bytes(a: &[u8], b: &[u8], out: &mut [u8], n: usize) {
     let mut i = 0;
@@ -607,7 +628,6 @@ unsafe fn avx2_avg_bytes(a: &[u8], b: &[u8], out: &mut [u8], n: usize) {
     sse_avg_tail(a, b, out, i, n);
 }
 
-#[target_feature(enable = "avx512bw,avx512vl,avx512f")]
 #[inline(never)]
 unsafe fn avx512_avg_bytes(a: &[u8], b: &[u8], out: &mut [u8], n: usize) {
     let mut i = 0;
