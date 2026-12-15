@@ -40,20 +40,61 @@ pub fn clear_audio_pump() {
 pub fn audio_pump_active() -> bool { AUDIO_ACTIVE.load(Ordering::Acquire) }
 
 // General job queue for decode picture jobs submitted by the coordinator.
-struct JobQueue { lock: AtomicBool, jobs: UnsafeCell<Vec<Box<dyn FnOnce() + Send>>> }
+// FIFO is essential: picture jobs wait on reference rows from earlier
+// pictures, so LIFO could starve the reference job behind its dependents
+// and deadlock every worker (rapid-seek freeze). Jobs carry a generation;
+// quiesce_jobs() bumps it so queued jobs from a dropped decoder are
+// cancelled instead of running against freed state.
+struct JobQueue { lock: AtomicBool, jobs: UnsafeCell<Vec<(u32, Box<dyn FnOnce() + Send>)>> }
 unsafe impl Sync for JobQueue {}
 static JOB_QUEUE: JobQueue = JobQueue { lock: AtomicBool::new(false), jobs: UnsafeCell::new(Vec::new()) };
+static JOB_GENERATION: AtomicU32 = AtomicU32::new(0);
+static JOB_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 pub fn submit(job: Box<dyn FnOnce() + Send>) {
+    let generation = JOB_GENERATION.load(Ordering::Acquire);
     while JOB_QUEUE.lock.swap(true, Ordering::AcqRel) { core::hint::spin_loop(); }
-    unsafe { (*JOB_QUEUE.jobs.get()).push(job); }
+    unsafe { (*JOB_QUEUE.jobs.get()).push((generation, job)); }
     JOB_QUEUE.lock.store(false, Ordering::Release);
 }
 fn pop_job() -> Option<Box<dyn FnOnce() + Send>> {
-    if JOB_QUEUE.lock.load(Ordering::Acquire) { return None; }
-    if JOB_QUEUE.lock.swap(true, Ordering::AcqRel) { return None; }
-    let job = unsafe { (*JOB_QUEUE.jobs.get()).pop() };
+    loop {
+        if JOB_QUEUE.lock.load(Ordering::Acquire) { return None; }
+        if JOB_QUEUE.lock.swap(true, Ordering::AcqRel) { return None; }
+        let entry = unsafe {
+            let jobs = &mut *JOB_QUEUE.jobs.get();
+            if jobs.is_empty() { None } else { Some(jobs.remove(0)) }
+        };
+        JOB_QUEUE.lock.store(false, Ordering::Release);
+        match entry {
+            None => return None,
+            Some((generation, job)) => {
+                if generation == JOB_GENERATION.load(Ordering::Acquire) {
+                    JOB_ACTIVE.fetch_add(1, Ordering::AcqRel);
+                    return Some(job);
+                }
+                // Stale job from before a seek: drop without running.
+                drop(job);
+            }
+        }
+    }
+}
+fn finish_job() { JOB_ACTIVE.fetch_sub(1, Ordering::AcqRel); }
+/// Cancel queued decode jobs and wait for in-flight ones to finish.
+/// Must be called before dropping/recreating the decoder on seek, so no
+/// AP job touches the old decoder's pictures afterwards. Returns how many
+/// queued jobs were cancelled.
+pub fn quiesce_jobs() -> usize {
+    JOB_GENERATION.fetch_add(1, Ordering::AcqRel);
+    while JOB_QUEUE.lock.swap(true, Ordering::AcqRel) { core::hint::spin_loop(); }
+    let cancelled = unsafe {
+        let jobs = &mut *JOB_QUEUE.jobs.get();
+        let count = jobs.len();
+        jobs.clear();
+        count
+    };
     JOB_QUEUE.lock.store(false, Ordering::Release);
-    job
+    while JOB_ACTIVE.load(Ordering::Acquire) > 0 { core::hint::spin_loop(); }
+    cancelled
 }
 
 // Job parameters, published by the BSP before bumping GENERATION.
@@ -192,6 +233,7 @@ extern "efiapi" fn worker(_arg: *mut c_void) {
                 if let Some(job) = pop_job() {
                     idle = 0;
                     job();
+                    finish_job();
                     continue;
                 }
             }
