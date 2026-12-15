@@ -50,8 +50,8 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v29 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
-    uefi::println!("[v29] entry ok, SSE enable ok");
+    uefi::println!("UEFI Video Player - BUILD v30 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
+    uefi::println!("[v30] entry ok, SSE enable ok");
     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
@@ -122,9 +122,9 @@ fn run() -> Result<(), String> {
     let (filename, data, source) = load_runtime_video()?;
     let file_bytes = data.len();
     uefi::println!("Loaded {filename}: {file_bytes} bytes");
-    marker(source, "[v29] demux start");
+    marker(source, "[v30] demux start");
     let media = container::demux(&data, &filename)?;
-    marker(source, "[v29] demux done");
+    marker(source, "[v30] demux done");
     drop(data);
     uefi::println!(
         "{} | {} packets | {:.1} seconds",
@@ -132,7 +132,7 @@ fn run() -> Result<(), String> {
         media.packets.len(),
         media.duration_us as f64 / 1_000_000.0
     );
-    marker(source, "[v29] audio decode start");
+    marker(source, "[v30] audio decode start");
     let mut pcm = match audio::decode_audio(&media) {
         Ok(pcm) => {
             if pcm.is_empty() {
@@ -150,14 +150,14 @@ fn run() -> Result<(), String> {
             Vec::new()
         }
     };
-    marker(source, "[v29] audio decode done");
+    marker(source, "[v30] audio decode done");
     let mut report = format!(
-        "\n--- BUILD v29 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- BUILD v30 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
         media.duration_us,
         media.description,
         pcm.len()
     );
-    marker(source, "[v29] HDA init start");
+    marker(source, "[v30] HDA init start");
     let mut audio_device = if !pcm.is_empty() {
         match Hda::new(&mut pcm) {
             Ok(device) => {
@@ -187,13 +187,13 @@ fn run() -> Result<(), String> {
             uefi::println!("Continuing with video only.");
         }
     }
-    marker(source, "[v29] HDA init done");
+    marker(source, "[v30] HDA init done");
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
     if logging {
-        uefi::println!("Playback diagnostics saved to HDA29.LOG");
+        uefi::println!("Playback diagnostics saved to HDA30.LOG");
     }
-    marker(source, "[v29] playback start (arena prewarm + MP inside)");
+    marker(source, "[v30] playback start (arena prewarm + MP inside)");
     uefi::println!("Starting playback in 8 seconds. Esc stops playback.");
     boot::stall(Duration::from_secs(8));
     let result = play_video(&media, audio_device.as_mut(), logging.then_some(source));
@@ -216,12 +216,12 @@ fn marker(source: Handle, text: &str) {
 // The supplied USB log file opts in. Never create files or scan other volumes
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
-    const HEADER: &[u8] = b"UEFI-VIDEO-HDA29";
+    const HEADER: &[u8] = b"UEFI-VIDEO-HDA30";
     let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
-            cstr16!("HDA29.LOG"),
+            cstr16!("HDA30.LOG"),
             FileMode::ReadWrite,
             FileAttribute::empty(),
         )
@@ -317,14 +317,17 @@ impl Renderer {
             .map_err(|error| format!("could not open Graphics Output Protocol: {error:?}"))?;
         let mode_info = gop.current_mode_info();
         let (screen_width, screen_height) = mode_info.resolution();
-        // Direct framebuffer writes skip the firmware Blt copy (v28 blit
-        // was ~18ms/frame). BltPixel layout is BGRX, so Bgr is native.
+        // A/B switch: direct framebuffer measured ~31ms/frame in v29
+        // (no write-combining), far slower than convert+Blt ~12ms/frame.
+        // Keep the code for A/B but default to the Blt path.
+        const DIRECT_FRAMEBUFFER: bool = false;
         let (fb_base, fb_stride, fb_bgr) = match mode_info.pixel_format() {
+            _ if !DIRECT_FRAMEBUFFER => (core::ptr::null_mut(), screen_width, None),
             PixelFormat::Bgr => (gop.frame_buffer().as_mut_ptr(), mode_info.stride(), Some(true)),
             PixelFormat::Rgb => (gop.frame_buffer().as_mut_ptr(), mode_info.stride(), Some(false)),
             _ => (core::ptr::null_mut(), screen_width, None),
         };
-        uefi::println!("[v29] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
+        uefi::println!("[v30] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
         let black = vec![BltPixel::new(0, 0, 0); screen_width * screen_height];
         gop.blt(BltOp::BufferToVideo {
             buffer: &black,
@@ -333,11 +336,11 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        uefi::println!("[v29] arena prewarm start");
+        uefi::println!("[v30] arena prewarm start");
         arena::prewarm(4);
-        uefi::println!("[v29] arena ready, starting MP workers...");
+        uefi::println!("[v30] arena ready, starting MP workers...");
         let workers = mp::Workers::start();
-        uefi::println!("[v29] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
+        uefi::println!("[v30] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
         }
@@ -513,7 +516,7 @@ fn play_video(
     } else {
         1
     };
-    uefi::println!("[v29] frame-threaded decode threads={decode_threads}");
+    uefi::println!("[v30] frame-threaded decode threads={decode_threads}");
     let mut decoder = ThreadedDecoder::with_max_depth(decode_threads, 16);
     for nal in avcc.sps_nals.iter().chain(avcc.pps_nals.iter()) {
         decoder
