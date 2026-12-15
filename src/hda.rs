@@ -1,6 +1,6 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use core::arch::asm;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use uefi::boot;
@@ -41,6 +41,8 @@ pub struct Hda {
     next_descriptor: AtomicUsize,
     started: AtomicBool,
     ap_pump: AtomicBool,
+    volume: AtomicU32,
+    paused: AtomicBool,
     pub description: String,
     diagnostics: Vec<String>,
     corb_entries: u16,
@@ -105,6 +107,8 @@ impl Hda {
             next_descriptor: AtomicUsize::new(0),
             started: AtomicBool::new(false),
             ap_pump: AtomicBool::new(false),
+            volume: AtomicU32::new(100),
+            paused: AtomicBool::new(false),
             description: String::new(),
             diagnostics: Vec::new(),
             corb_entries: 256,
@@ -238,6 +242,67 @@ impl Hda {
             self.write8(sd, self.read8(sd) & !2);
             let still = self.wait_until(|| self.read8(sd) & 2 == 0).is_err();
             self.started.store(still, Ordering::Release);
+        }
+    }
+
+    /// Estimated frame currently reaching the DAC: queued frames minus
+    /// the unplayed tail of the DMA ring.
+    fn played_frame(&self) -> usize {
+        let queued = self.next_frame.load(Ordering::Acquire);
+        let lpib = self.read32(self.stream_offset + 0x04) as usize;
+        let offset_frames = (lpib % BUFFER_BYTES) / 4;
+        let unplayed = DESCRIPTOR_COUNT * FRAMES_PER_DESCRIPTOR - offset_frames;
+        queued.saturating_sub(unplayed)
+    }
+
+    /// Refill the whole ring in playback order starting at the descriptor
+    /// the hardware is reading, from `from_frame`. Caller sets paused
+    /// first so the AP pump cannot race the refill.
+    fn refill_ring(&self, from_frame: usize) {
+        let current = (self.read32(self.stream_offset + 0x04) as usize / BUFFER_BYTES)
+            % DESCRIPTOR_COUNT;
+        self.next_descriptor.store(current, Ordering::Release);
+        self.next_frame.store(from_frame, Ordering::Release);
+        self.paused.store(false, Ordering::Release);
+        for step in 0..DESCRIPTOR_COUNT {
+            self.fill_descriptor((current + step) % DESCRIPTOR_COUNT);
+        }
+        self.next_descriptor.store(current, Ordering::Release);
+    }
+
+    pub fn set_paused(&mut self, pause: bool) {
+        if pause {
+            let played = self.played_frame();
+            self.paused.store(true, Ordering::Release);
+            self.next_frame.store(played, Ordering::Release);
+            // Silence the already-buffered ring so pause is immediate.
+            for descriptor in 0..DESCRIPTOR_COUNT {
+                self.fill_descriptor(descriptor);
+            }
+            self.next_frame.store(played, Ordering::Release);
+        } else {
+            let from = self.next_frame.load(Ordering::Acquire);
+            self.refill_ring(from);
+        }
+    }
+
+    pub fn seek_to_us(&mut self, target_us: u64) {
+        let frame = (target_us.saturating_mul(48_000) / 1_000_000) as usize;
+        if self.paused.load(Ordering::Acquire) {
+            self.next_frame.store(frame, Ordering::Release);
+        } else {
+            self.paused.store(true, Ordering::Release);
+            self.refill_ring(frame);
+        }
+    }
+
+    pub fn set_volume(&mut self, percent: u32) {
+        self.volume.store(percent.min(100), Ordering::Release);
+        if !self.paused.load(Ordering::Acquire) && self.started.load(Ordering::Acquire) {
+            // Refill so the change is audible now, not after the ring.
+            let played = self.played_frame();
+            self.paused.store(true, Ordering::Release);
+            self.refill_ring(played);
         }
     }
 
@@ -912,6 +977,12 @@ impl Hda {
                 FRAMES_PER_DESCRIPTOR * 2,
             )
         };
+        if self.paused.load(Ordering::Acquire) {
+            buffer.fill(0);
+            self.flush_cache(offset, BUFFER_BYTES);
+            return;
+        }
+        let volume = self.volume.load(Ordering::Acquire).min(100) as i32;
         let base_frame = self.next_frame.fetch_add(FRAMES_PER_DESCRIPTOR, Ordering::AcqRel);
         for frame in 0..FRAMES_PER_DESCRIPTOR {
             let source = base_frame + frame;
@@ -920,8 +991,8 @@ impl Hda {
             } else {
                 (0, 0)
             };
-            buffer[frame * 2] = left;
-            buffer[frame * 2 + 1] = right;
+            buffer[frame * 2] = (i32::from(left) * volume / 100) as i16;
+            buffer[frame * 2 + 1] = (i32::from(right) * volume / 100) as i16;
         }
         self.flush_cache(offset, BUFFER_BYTES);
     }

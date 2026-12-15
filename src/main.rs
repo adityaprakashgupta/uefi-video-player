@@ -18,7 +18,7 @@ use core::time::Duration;
 
 use rust_h264::decoder::{ChromaFormat, Frame};
 use rust_h264::threading::ThreadedDecoder;
-use rust_h264::nal::{parse_avcc, parse_avcc_config};
+use rust_h264::nal::{parse_avcc, parse_avcc_config, NalUnitType};
 use uefi::boot::{self, SearchType};
 use uefi::prelude::*;
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, PixelFormat};
@@ -50,8 +50,8 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v32 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
-    uefi::println!("[v32] entry ok, SSE enable ok");
+    uefi::println!("UEFI Video Player - BUILD v33 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
+    uefi::println!("[v33] entry ok, SSE enable ok");
     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
@@ -116,6 +116,24 @@ impl AudioDevice {
             Self::Ac97(device) => device.stop(),
         }
     }
+    fn set_paused(&mut self, pause: bool) {
+        match self {
+            Self::Hda(device) => device.set_paused(pause),
+            Self::Ac97(device) => device.set_paused(pause),
+        }
+    }
+    fn seek_to_us(&mut self, target_us: u64) {
+        match self {
+            Self::Hda(device) => device.seek_to_us(target_us),
+            Self::Ac97(device) => device.seek_to_us(target_us),
+        }
+    }
+    fn set_volume(&mut self, percent: u32) {
+        match self {
+            Self::Hda(device) => device.set_volume(percent),
+            Self::Ac97(device) => device.set_volume(percent),
+        }
+    }
     fn register_ap_pump(&mut self) -> bool {
         match self {
             Self::Hda(device) => device.register_ap_pump(),
@@ -128,9 +146,9 @@ fn run() -> Result<(), String> {
     let (filename, data, source) = load_runtime_video()?;
     let file_bytes = data.len();
     uefi::println!("Loaded {filename}: {file_bytes} bytes");
-    marker(source, "[v32] demux start");
+    marker(source, "[v33] demux start");
     let media = container::demux(&data, &filename)?;
-    marker(source, "[v32] demux done");
+    marker(source, "[v33] demux done");
     drop(data);
     uefi::println!(
         "{} | {} packets | {:.1} seconds",
@@ -138,7 +156,7 @@ fn run() -> Result<(), String> {
         media.packets.len(),
         media.duration_us as f64 / 1_000_000.0
     );
-    marker(source, "[v32] audio decode start");
+    marker(source, "[v33] audio decode start");
     let mut pcm = match audio::decode_audio(&media) {
         Ok(pcm) => {
             if pcm.is_empty() {
@@ -156,14 +174,14 @@ fn run() -> Result<(), String> {
             Vec::new()
         }
     };
-    marker(source, "[v32] audio decode done");
+    marker(source, "[v33] audio decode done");
     let mut report = format!(
-        "\n--- BUILD v32 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- BUILD v33 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
         media.duration_us,
         media.description,
         pcm.len()
     );
-    marker(source, "[v32] HDA init start");
+    marker(source, "[v33] HDA init start");
     let mut audio_device = if !pcm.is_empty() {
         match Hda::new(&mut pcm) {
             Ok(device) => {
@@ -193,14 +211,15 @@ fn run() -> Result<(), String> {
             uefi::println!("Continuing with video only.");
         }
     }
-    marker(source, "[v32] HDA init done");
+    marker(source, "[v33] HDA init done");
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
     if logging {
-        uefi::println!("Playback diagnostics saved to HDA32.LOG");
+        uefi::println!("Playback diagnostics saved to HDA33.LOG");
     }
-    marker(source, "[v32] playback start (arena prewarm + MP inside)");
-    uefi::println!("Starting playback in 8 seconds. Esc stops playback.");
+    marker(source, "[v33] playback start (arena prewarm + MP inside)");
+    uefi::println!("Starting playback in 8 seconds.");
+    uefi::println!("Controls: Space/P play-pause | Left/Right seek -/+10s | Up/Down volume | M mute | Esc stop");
     boot::stall(Duration::from_secs(8));
     let result = play_video(&media, audio_device.as_mut(), logging.then_some(source));
     if logging {
@@ -222,12 +241,12 @@ fn marker(source: Handle, text: &str) {
 // The supplied USB log file opts in. Never create files or scan other volumes
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
-    const HEADER: &[u8] = b"UEFI-VIDEO-HDA32";
+    const HEADER: &[u8] = b"UEFI-VIDEO-HDA33";
     let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
-            cstr16!("HDA32.LOG"),
+            cstr16!("HDA33.LOG"),
             FileMode::ReadWrite,
             FileAttribute::empty(),
         )
@@ -333,7 +352,7 @@ impl Renderer {
             PixelFormat::Rgb => (gop.frame_buffer().as_mut_ptr(), mode_info.stride(), Some(false)),
             _ => (core::ptr::null_mut(), screen_width, None),
         };
-        uefi::println!("[v32] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
+        uefi::println!("[v33] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
         let black = vec![BltPixel::new(0, 0, 0); screen_width * screen_height];
         gop.blt(BltOp::BufferToVideo {
             buffer: &black,
@@ -342,11 +361,11 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        uefi::println!("[v32] arena prewarm start");
+        uefi::println!("[v33] arena prewarm start");
         arena::prewarm(4);
-        uefi::println!("[v32] arena ready, starting MP workers...");
+        uefi::println!("[v33] arena ready, starting MP workers...");
         let workers = mp::Workers::start();
-        uefi::println!("[v32] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
+        uefi::println!("[v33] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
         }
@@ -372,7 +391,7 @@ impl Renderer {
         })
     }
 
-    fn render(&mut self, frame: &Frame) -> Result<(), String> {
+    fn render(&mut self, frame: &Frame, overlay: Option<&str>) -> Result<(), String> {
         if frame.bit_depth != 8 {
             return Err(format!(
                 "only 8-bit H.264 is rendered by this player, got {}-bit",
@@ -448,6 +467,9 @@ impl Renderer {
             // Conversion already wrote the framebuffer; no Blt copy.
             return Ok(());
         }
+        if let Some(text) = overlay {
+            draw_overlay(&mut self.pixels, self.target_width, self.target_height, text);
+        }
         let result = self
             .gop
             .blt(BltOp::BufferToVideo {
@@ -463,9 +485,76 @@ impl Renderer {
     }
 }
 
+/// Tiny 3x5 font overlay bar drawn into the pixel buffer.
+fn draw_overlay(pixels: &mut [BltPixel], width: usize, height: usize, text: &str) {
+    const GLYPHS: &[(char, [u8; 5])] = &[
+        (' ', [0, 0, 0, 0, 0]), ('0', [7, 5, 5, 5, 7]), ('1', [2, 6, 2, 2, 7]),
+        ('2', [7, 1, 7, 4, 7]), ('3', [7, 1, 3, 1, 7]), ('4', [5, 5, 7, 1, 1]),
+        ('5', [7, 4, 7, 1, 7]), ('6', [7, 4, 7, 5, 7]), ('7', [7, 1, 1, 2, 2]),
+        ('8', [7, 5, 7, 5, 7]), ('9', [7, 5, 7, 1, 7]), (':', [0, 2, 0, 2, 0]),
+        ('/', [1, 1, 2, 4, 4]), ('%', [5, 1, 2, 4, 5]), ('+', [0, 2, 7, 2, 0]),
+        ('-', [0, 0, 7, 0, 0]), ('A', [2, 5, 7, 5, 5]), ('D', [6, 5, 5, 5, 6]),
+        ('E', [7, 4, 6, 4, 7]), ('K', [5, 5, 6, 5, 5]), ('L', [4, 4, 4, 4, 7]),
+        ('M', [5, 7, 7, 5, 5]), ('O', [2, 5, 5, 5, 2]), ('P', [6, 5, 6, 4, 4]),
+        ('S', [3, 4, 2, 1, 6]), ('U', [5, 5, 5, 5, 7]), ('V', [5, 5, 5, 5, 2]),
+    ];
+    let scale = 3usize;
+    let bar_h = 5 * scale + 16;
+    if height <= bar_h || width < 40 {
+        return;
+    }
+    let y0 = height - bar_h;
+    for y in y0..height {
+        for x in 0..width {
+            pixels[y * width + x] = BltPixel::new(10, 10, 10);
+        }
+    }
+    let mut cx = 16usize;
+    for ch in text.chars() {
+        let glyph = GLYPHS.iter().find(|(c, _)| *c == ch).map(|(_, g)| *g)
+            .unwrap_or([0; 5]);
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (1 << (2 - col)) != 0 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let x = cx + col * scale + dx;
+                            let y = y0 + 8 + row * scale + dy;
+                            if x < width && y < height {
+                                pixels[y * width + x] = BltPixel::new(255, 255, 255);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 4 * scale;
+        if cx + 4 * scale >= width {
+            break;
+        }
+    }
+}
+
+impl Renderer {
+    /// Redraw just the overlay bar (used while paused, no new frame).
+    fn show_overlay(&mut self, text: &str) {
+        if self.target_width == 0 || self.pixels.is_empty() {
+            return;
+        }
+        draw_overlay(&mut self.pixels, self.target_width, self.target_height, text);
+        let _ = self.gop.blt(BltOp::BufferToVideo {
+            buffer: &self.pixels,
+            src: BltRegion::Full,
+            dest: (self.offset_x, self.offset_y),
+            dims: (self.target_width, self.target_height),
+        });
+    }
+}
+
 struct Clock {
     ticks_per_second: u64,
     start_ticks: u64,
+    paused_at: Option<u64>,
 }
 
 impl Clock {
@@ -477,16 +566,27 @@ impl Clock {
         Self {
             ticks_per_second,
             start_ticks: rdtsc(),
+            paused_at: None,
         }
     }
     fn start_now(&mut self) {
         self.start_ticks = rdtsc();
     }
     fn elapsed_us(&self) -> u64 {
-        rdtsc()
+        self.paused_at
+            .unwrap_or_else(rdtsc)
             .saturating_sub(self.start_ticks)
             .saturating_mul(1_000_000)
             / self.ticks_per_second
+    }
+    fn set_paused(&mut self, pause: bool) {
+        if pause && self.paused_at.is_none() {
+            self.paused_at = Some(rdtsc());
+        } else if !pause {
+            if let Some(paused_at) = self.paused_at.take() {
+                self.start_ticks += rdtsc().saturating_sub(paused_at);
+            }
+        }
     }
 }
 
@@ -503,6 +603,43 @@ fn rdtsc() -> u64 {
         );
     }
     (u64::from(high) << 32) | u64::from(low)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Control {
+    TogglePause,
+    Seek(i64),
+    Volume(i32),
+    Mute,
+    Stop,
+}
+
+fn poll_control(keyboard: Option<&mut Input>) -> Option<Control> {
+    let input = keyboard?;
+    match input.read_key() {
+        Ok(Some(Key::Special(ScanCode::ESCAPE))) => Some(Control::Stop),
+        Ok(Some(Key::Special(ScanCode::RIGHT))) => Some(Control::Seek(10_000_000)),
+        Ok(Some(Key::Special(ScanCode::LEFT))) => Some(Control::Seek(-10_000_000)),
+        Ok(Some(Key::Special(ScanCode::UP))) => Some(Control::Volume(10)),
+        Ok(Some(Key::Special(ScanCode::DOWN))) => Some(Control::Volume(-10)),
+        Ok(Some(Key::Printable(ch))) => match char::from(ch) {
+            ' ' | 'p' | 'P' => Some(Control::TogglePause),
+            'm' | 'M' => Some(Control::Mute),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn fmt_time(us: u64) -> String {
+    let secs = us / 1_000_000;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn is_keyframe(packet: &media::Packet, length_size: usize) -> bool {
+    parse_avcc(&packet.data, length_size)
+        .iter()
+        .any(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
 }
 
 fn play_video(
@@ -522,13 +659,7 @@ fn play_video(
     } else {
         1
     };
-    uefi::println!("[v32] frame-threaded decode threads={decode_threads}");
-    let mut decoder = ThreadedDecoder::with_max_depth(decode_threads, 16);
-    for nal in avcc.sps_nals.iter().chain(avcc.pps_nals.iter()) {
-        decoder
-            .decode_nal_with_meta(nal, 0)
-            .map_err(|error| format!("H.264 parameter-set decode failed: {error:?}"))?;
-    }
+    uefi::println!("[v33] frame-threaded decode threads={decode_threads}");
     let video_packets: Vec<_> = media
         .packets
         .iter()
@@ -537,6 +668,16 @@ fn play_video(
     if video_packets.is_empty() {
         return Err(String::from("container has no video packets"));
     }
+    let make_decoder = |avcc: &rust_h264::nal::AvccConfig<'_>| -> Result<ThreadedDecoder, String> {
+        let mut decoder = ThreadedDecoder::with_max_depth(decode_threads, 16);
+        for nal in avcc.sps_nals.iter().chain(avcc.pps_nals.iter()) {
+            decoder
+                .decode_nal_with_meta(nal, 0)
+                .map_err(|error| format!("H.264 parameter-set decode failed: {error:?}"))?;
+        }
+        Ok(decoder)
+    };
+    let mut decoder = make_decoder(&avcc)?;
     let mut decode_us: u64 = 0;
     let mut keyboard = boot::get_handle_for_protocol::<Input>()
         .ok()
@@ -563,11 +704,13 @@ fn play_video(
         return Err(String::from("rust_h264 produced no frames"));
     }
     let first_pts_us = frame_queue.front().map(|(_, pts)| *pts).unwrap_or(0);
+    // media_time_us = clock.elapsed_us() + offset_us
+    let mut offset_us: i64 = first_pts_us;
     let audio_ap = match audio_device.as_deref_mut() {
         Some(device) => device.register_ap_pump(),
         None => false,
     };
-    uefi::println!("[v32] audio dedicated AP pump={audio_ap}");
+    uefi::println!("[v33] audio dedicated AP pump={audio_ap}");
     if let Some(source) = log {
         let _ = append_audio_log(source, &format!("audio_ap_pump={audio_ap}\n"));
     }
@@ -581,7 +724,106 @@ fn play_video(
     let mut next_log_us = 0;
     let mut max_late_us = 0;
     let mut cancelled = false;
-    while !frame_queue.is_empty() || packet_index < video_packets.len() || !decoder_flushed {
+    let mut paused = false;
+    let mut volume: i32 = 100;
+    let mut muted = false;
+    let mut overlay: Option<(String, u64)> = None; // text, expiry elapsed_us
+
+    'playback: while !frame_queue.is_empty() || packet_index < video_packets.len() || !decoder_flushed {
+        // Handle at most one control per iteration; keys also polled in wait.
+        let pending = PENDING_CONTROL.swap(0, core::sync::atomic::Ordering::Acquire);
+        let pending_control = match pending {
+            1 => Some(Control::TogglePause),
+            2 => Some(Control::Seek(10_000_000)),
+            3 => Some(Control::Seek(-10_000_000)),
+            4 => Some(Control::Volume(10)),
+            5 => Some(Control::Volume(-10)),
+            6 => Some(Control::Mute),
+            7 => Some(Control::Stop),
+            _ => None,
+        };
+        if let Some(control) = pending_control.or_else(|| poll_control(keyboard.as_deref_mut())) {
+            match control {
+                Control::Stop => {
+                    cancelled = true;
+                    break 'playback;
+                }
+                Control::TogglePause => {
+                    paused = !paused;
+                    clock.set_paused(paused);
+                    if let Some(device) = audio_device.as_deref_mut() {
+                        device.set_paused(paused);
+                    }
+                    let now = clock.elapsed_us();
+                    let media_now = (now as i64 + offset_us).max(0) as u64;
+                    let text = if paused {
+                        format!("PAUSED {} / {}", fmt_time(media_now), fmt_time(media.duration_us))
+                    } else {
+                        format!("PLAY {} / {}", fmt_time(media_now), fmt_time(media.duration_us))
+                    };
+                    renderer.show_overlay(&text);
+                    overlay = Some((text, now + 2_000_000));
+                    if let Some(source) = log {
+                        let _ = append_audio_log(source, &format!("control pause={paused} at_ms={}\n", media_now / 1000));
+                    }
+                }
+                Control::Volume(delta) => {
+                    volume = (volume + delta).clamp(0, 100);
+                    muted = volume == 0;
+                    if let Some(device) = audio_device.as_deref_mut() {
+                        device.set_volume(volume as u32);
+                    }
+                    let text = format!("VOL {volume}%");
+                    renderer.show_overlay(&text);
+                    overlay = Some((text, clock.elapsed_us() + 2_000_000));
+                }
+                Control::Mute => {
+                    muted = !muted;
+                    let effective = if muted { 0 } else { volume };
+                    if let Some(device) = audio_device.as_deref_mut() {
+                        device.set_volume(effective as u32);
+                    }
+                    let text = if muted { String::from("MUTED") } else { format!("VOL {volume}%") };
+                    renderer.show_overlay(&text);
+                    overlay = Some((text, clock.elapsed_us() + 2_000_000));
+                }
+                Control::Seek(delta) => {
+                    let media_now = clock.elapsed_us() as i64 + offset_us;
+                    let target = (media_now + delta).clamp(0, media.duration_us as i64);
+                    // Last keyframe at or before target; decode restarts
+                    // there and PTS catch-up drops frames before target.
+                    let mut key_index = 0usize;
+                    for (index, packet) in video_packets.iter().enumerate() {
+                        if packet.pts_us > target {
+                            break;
+                        }
+                        if is_keyframe(packet, avcc.length_size) {
+                            key_index = index;
+                        }
+                    }
+                    decoder = make_decoder(&avcc)?;
+                    frame_queue.clear();
+                    decoder_flushed = false;
+                    packet_index = key_index;
+                    let key_pts = video_packets[key_index].pts_us;
+                    offset_us = key_pts - clock.elapsed_us() as i64;
+                    if let Some(device) = audio_device.as_deref_mut() {
+                        device.seek_to_us(key_pts.max(0) as u64);
+                    }
+                    let text = format!("SEEK {} / {}", fmt_time(target.max(0) as u64), fmt_time(media.duration_us));
+                    renderer.show_overlay(&text);
+                    overlay = Some((text, clock.elapsed_us() + 2_000_000));
+                    if let Some(source) = log {
+                        let _ = append_audio_log(source, &format!("control seek target_ms={} key_ms={}\n", target / 1000, key_pts / 1000));
+                    }
+                    continue 'playback;
+                }
+            }
+        }
+        if paused {
+            boot::stall(Duration::from_millis(10));
+            continue 'playback;
+        }
         while frame_queue.len() < 16 && packet_index < video_packets.len() {
             let decode_t0 = rdtsc();
             decode_next_packet(
@@ -602,29 +844,33 @@ fn play_video(
                 frame_queue.push_back(frame);
             }
             decoder_flushed = true;
-            continue;
+            continue 'playback;
         }
         let Some((mut frame, mut pts_us)) = frame_queue.pop_front() else {
-            continue;
+            continue 'playback;
         };
-        let mut target_us = pts_us.saturating_sub(first_pts_us).max(0) as u64;
-        if wait_until(
-            target_us,
-            &clock,
-            &mut audio_device,
-            keyboard.as_deref_mut(),
-        ) {
-            cancelled = true;
-            break;
+        let mut target_us = (pts_us - offset_us).max(0) as u64;
+        // Wait until frame time, polling controls; a control key returns
+        // early and the frame goes back to the queue front.
+        loop {
+            let now = clock.elapsed_us();
+            if now >= target_us {
+                break;
+            }
+            if let Some(device) = audio_device.as_deref_mut() {
+                device.pump();
+            }
+            if poll_control_peek(keyboard.as_deref_mut()) {
+                frame_queue.push_front((frame, pts_us));
+                continue 'playback;
+            }
+            boot::stall(Duration::from_micros((target_us - now).min(2_000)));
         }
-        // PTS catch-up: if rendering fell behind, drop stale queued frames
-        // without convert/blit and display the frame whose PTS is closest
-        // to (but not after) now. One frame per display slot keeps video
-        // at real-time speed in sync with audio even at 60fps source.
+        // PTS catch-up: drop stale queued frames without convert/blit.
         loop {
             let now = clock.elapsed_us();
             let Some((_, next_pts)) = frame_queue.front() else { break };
-            let next_target = next_pts.saturating_sub(first_pts_us).max(0) as u64;
+            let next_target = (next_pts - offset_us).max(0) as u64;
             if next_target <= now {
                 skipped += 1;
                 let (f, p) = frame_queue.pop_front().unwrap();
@@ -639,21 +885,23 @@ fn play_video(
         max_late_us = max_late_us.max(now.saturating_sub(target_us));
         if presentation::should_skip(now, target_us, last_blit, !frame_queue.is_empty()) {
             skipped += 1;
-            continue;
+            continue 'playback;
         }
-        renderer.render(&frame)?;
+        let overlay_text = match &overlay {
+            Some((text, expiry)) if now < *expiry || paused => Some(text.as_str()),
+            _ => None,
+        };
+        renderer.render(&frame, overlay_text)?;
         last_blit = Some(now);
         rendered += 1;
         if let Some(device) = audio_device.as_deref_mut() {
             device.pump();
         }
-        // Record the first blit, progress past 1s, then infrequent checkpoints.
-        // Logging is opt-in, and a write failure must never interrupt playback.
         if let Some(source) = log {
             if now >= next_log_us {
                 let line = format!(
                     "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={}\n",
-                    frame.width, frame.height, now / 1000, target_us / 1000, max_late_us / 1000,
+                    frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
                     decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000
                 );
@@ -663,10 +911,6 @@ fn play_video(
                 next_log_us = now + 1_000_000;
             }
         }
-    }
-    let end_us = media.duration_us.saturating_sub(first_pts_us.max(0) as u64);
-    if !cancelled {
-        cancelled = wait_until(end_us, &clock, &mut audio_device, keyboard.as_deref_mut());
     }
     mp::clear_audio_pump();
     boot::stall(Duration::from_millis(10));
@@ -692,6 +936,28 @@ fn play_video(
     Ok(())
 }
 
+/// True when a control key is waiting. The key is consumed into a
+/// one-slot buffer so the main loop handles it next iteration.
+static PENDING_CONTROL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn poll_control_peek(keyboard: Option<&mut Input>) -> bool {
+    if let Some(control) = poll_control(keyboard) {
+        let code = match control {
+            Control::TogglePause => 1,
+            Control::Seek(d) if d > 0 => 2,
+            Control::Seek(_) => 3,
+            Control::Volume(d) if d > 0 => 4,
+            Control::Volume(_) => 5,
+            Control::Mute => 6,
+            Control::Stop => 7,
+        };
+        PENDING_CONTROL.store(code, core::sync::atomic::Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
 fn decode_next_packet(
     decoder: &mut ThreadedDecoder,
     packet: &media::Packet,
@@ -707,29 +973,4 @@ fn decode_next_packet(
         }
     }
     Ok(())
-}
-
-fn wait_until(
-    target_us: u64,
-    clock: &Clock,
-    audio_device: &mut Option<&mut AudioDevice>,
-    keyboard: Option<&mut Input>,
-) -> bool {
-    let mut keyboard = keyboard;
-    loop {
-        if let Some(device) = audio_device.as_deref_mut() {
-            device.pump();
-        }
-        if let Some(input) = keyboard.as_deref_mut() {
-            if matches!(input.read_key(), Ok(Some(Key::Special(ScanCode::ESCAPE)))) {
-                return true;
-            }
-        }
-        let elapsed = clock.elapsed_us();
-        if elapsed >= target_us {
-            return false;
-        }
-        let remaining_us = target_us - elapsed;
-        boot::stall(Duration::from_micros(remaining_us.min(2_000)));
-    }
 }

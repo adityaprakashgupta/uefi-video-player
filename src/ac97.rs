@@ -29,6 +29,8 @@ pub struct Ac97 {
     next_frame: usize,
     next_descriptor: usize,
     started: bool,
+    volume: u32,
+    paused: bool,
 }
 
 impl Ac97 {
@@ -61,6 +63,8 @@ impl Ac97 {
             next_frame: 0,
             next_descriptor: 0,
             started: false,
+            volume: 100,
+            paused: false,
         };
         device.initialize();
         Some(device)
@@ -98,6 +102,30 @@ impl Ac97 {
             self.nabm_write8(0x1b, 0x00);
             self.started = false;
         }
+    }
+
+    pub fn set_paused(&mut self, pause: bool) {
+        self.paused = pause;
+        if pause {
+            self.next_frame = self
+                .next_frame
+                .saturating_sub(DESCRIPTOR_COUNT * FRAMES_PER_DESCRIPTOR);
+            self.stop();
+        } else {
+            self.start();
+        }
+    }
+
+    pub fn seek_to_us(&mut self, target_us: u64) {
+        self.next_frame = (target_us.saturating_mul(48_000) / 1_000_000) as usize;
+        if !self.paused && self.started {
+            self.stop();
+            self.start();
+        }
+    }
+
+    pub fn set_volume(&mut self, percent: u32) {
+        self.volume = percent.min(100);
     }
 
     fn initialize(&mut self) {
@@ -161,8 +189,9 @@ impl Ac97 {
             } else {
                 (0, 0)
             };
-            buffer[frame * 2] = left;
-            buffer[frame * 2 + 1] = right;
+            let volume = self.volume.min(100) as i32;
+            buffer[frame * 2] = (i32::from(left) * volume / 100) as i16;
+            buffer[frame * 2 + 1] = (i32::from(right) * volume / 100) as i16;
         }
         self.next_frame += FRAMES_PER_DESCRIPTOR;
 
