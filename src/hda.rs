@@ -43,6 +43,7 @@ pub struct Hda {
     ap_pump: AtomicBool,
     volume: AtomicU32,
     paused: AtomicBool,
+    pump_lock: AtomicBool,
     pub description: String,
     diagnostics: Vec<String>,
     corb_entries: u16,
@@ -109,6 +110,7 @@ impl Hda {
             ap_pump: AtomicBool::new(false),
             volume: AtomicU32::new(100),
             paused: AtomicBool::new(false),
+            pump_lock: AtomicBool::new(false),
             description: String::new(),
             diagnostics: Vec::new(),
             corb_entries: 256,
@@ -160,6 +162,8 @@ impl Hda {
     }
 
     pub fn start(&mut self) {
+        self.paused.store(false, Ordering::Release);
+        self.next_frame.store(0, Ordering::Release);
         for descriptor in 0..DESCRIPTOR_COUNT {
             self.fill_descriptor(descriptor);
         }
@@ -196,6 +200,12 @@ impl Hda {
         }
     }
 
+    pub fn status_line(&self) -> String {
+        format!("started={} paused={} LPIB={} SDSTS={:#04x} next_frame={}",
+            self.started.load(Ordering::Acquire), self.paused.load(Ordering::Acquire),
+            self.read32(self.stream_offset + 4), self.read8(self.stream_offset + 3),
+            self.next_frame.load(Ordering::Acquire))
+    }
     pub fn playback_status(&self) -> String {
         let sd = self.stream_offset;
         format!(
@@ -213,7 +223,12 @@ impl Hda {
         self.pump_shared();
     }
     fn pump_shared(&self) {
-        if !self.started.load(Ordering::Acquire) {
+        if !self.started.load(Ordering::Acquire) || self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        // Try-lock: BSP refill (pause/seek/volume) holds this lock, AP
+        // pump must never race it (v35 long-pause/resume corruption).
+        if self.pump_lock.swap(true, Ordering::AcqRel) {
             return;
         }
         let position = self.read32(self.stream_offset + 0x04) as usize; // LPIB
@@ -224,6 +239,15 @@ impl Hda {
             self.fill_descriptor(descriptor);
             self.next_descriptor.store((descriptor + 1) % DESCRIPTOR_COUNT, Ordering::Release);
         }
+        self.pump_lock.store(false, Ordering::Release);
+    }
+    fn lock_pump(&self) {
+        while self.pump_lock.swap(true, Ordering::AcqRel) {
+            core::hint::spin_loop();
+        }
+    }
+    fn unlock_pump(&self) {
+        self.pump_lock.store(false, Ordering::Release);
     }
     extern "C" fn pump_ap(ctx: usize) {
         // SAFETY: ctx is the Hda device, alive until clear_audio_pump()
@@ -259,6 +283,7 @@ impl Hda {
     /// the hardware is reading, from `from_frame`. Caller sets paused
     /// first so the AP pump cannot race the refill.
     fn refill_ring(&self, from_frame: usize) {
+        self.lock_pump();
         let current = (self.read32(self.stream_offset + 0x04) as usize / BUFFER_BYTES)
             % DESCRIPTOR_COUNT;
         self.next_descriptor.store(current, Ordering::Release);
@@ -268,11 +293,13 @@ impl Hda {
             self.fill_descriptor((current + step) % DESCRIPTOR_COUNT);
         }
         self.next_descriptor.store(current, Ordering::Release);
+        self.unlock_pump();
     }
 
     pub fn set_paused(&mut self, pause: bool) {
         if pause {
             let played = self.played_frame();
+            self.lock_pump();
             self.paused.store(true, Ordering::Release);
             self.next_frame.store(played, Ordering::Release);
             // Silence the already-buffered ring so pause is immediate.
@@ -280,6 +307,7 @@ impl Hda {
                 self.fill_descriptor(descriptor);
             }
             self.next_frame.store(played, Ordering::Release);
+            self.unlock_pump();
         } else {
             let from = self.next_frame.load(Ordering::Acquire);
             self.refill_ring(from);
