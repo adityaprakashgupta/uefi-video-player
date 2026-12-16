@@ -1,0 +1,15 @@
+[package]
+name = "vp9-mt"
+description = "Multi-threaded pure-Rust VP9 decoder: a fork of rusty_vp9 with tile-column threading"
+version = "0.1.1"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.85"
+homepage = "https://github.com/alhazen-rs"
+repository = "https://github.com/alhazen-rs/vp9-mt"
+
+[lib]
+name = "vp9_mt"
+
+[dependencies]
+spin = "0.9"

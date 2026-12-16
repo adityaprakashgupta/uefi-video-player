@@ -60,6 +60,9 @@ pub enum VideoCodec {
         /// AVCDecoderConfigurationRecord (`avcC`) payload.
         avcc: Vec<u8>,
     },
+    /// VP9. The bitstream carries its own configuration in keyframe
+    /// headers, so no codec-private data is needed.
+    Vp9,
 }
 
 #[derive(Clone, Debug)]

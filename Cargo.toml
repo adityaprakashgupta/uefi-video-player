@@ -29,6 +29,10 @@ symphonia-codec-alac = { path = "vendor/symphonia-codec-alac" }
 # Vendored oxideav-ac3 0.0.15 (MIT) decoder-only, patched for no_std UEFI.
 oxideav-ac3 = { path = "vendor/oxideav-ac3" }
 
+# Vendored vp9-mt 0.1.1 (Apache-2.0) patched for no_std UEFI: tile-column
+# jobs run on the MP Services executor instead of std threads.
+vp9-mt = { path = "vendor/vp9-mt" }
+
 [profile.release]
 opt-level = 2
 lto = false

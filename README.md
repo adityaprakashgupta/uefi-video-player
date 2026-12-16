@@ -5,6 +5,7 @@ A Rust UEFI application that plays video with sound before any operating system 
 ## Features
 
 - H.264/AVC decoding with SSSE3 SIMD kernels and frame-threaded decoding across CPU cores through the UEFI MP Services Protocol
+- VP9 decoding with tile-column parallelism across CPU cores
 - MP4 and MKV/WebM containers
 - AAC, Vorbis, ALAC, AC-3, Opus, MP3, FLAC and PCM audio decoding, with multichannel downmix to stereo
 - Direct HD Audio driver for physical laptops and desktops, with an ICH AC97 driver for VirtualBox/QEMU
@@ -15,7 +16,7 @@ Tested on an MSI Bravo 15 (Ryzen 7 5800H, Realtek ALC256): 1280x720 at 30 fps pl
 
 ## Supported media
 
-- Video: H.264/AVC, 8-bit. HEVC, VP9 and AV1 are not decoded.
+- Video: H.264/AVC (8-bit) and VP9 (8/10/12-bit, shown at 8 bits). HEVC and AV1 are not decoded.
 - MP4 audio: AAC-LC, ALAC, AC-3, Opus, FLAC or MP3.
 - MKV audio: AAC-LC, Vorbis, ALAC, AC-3, Opus, MP3, FLAC or PCM. E-AC-3 is not decoded.
 - The whole file is loaded into RAM (512 MiB maximum) and audio is decoded to PCM before playback starts.
@@ -68,7 +69,7 @@ cargo build --release
 
 `.cargo/config.toml` selects the UEFI target and enables SSE through SSE4.1. The player enables SSE in CR0/CR4 at startup and detects SSSE3 with CPUID before using SIMD decode kernels.
 
-`vendor/rust_h264` is rust_h264 0.6.1 (MIT/Apache-2.0, licenses included) with changes for this environment: SIMD kernels enabled on the UEFI target with runtime CPU detection, and the frame-threaded decoder ported to `no_std` on top of an MP Services worker pool. The Symphonia AAC, Vorbis and ALAC decoders (MPL-2.0) and the oxideav-ac3 AC-3 decoder (MIT) are likewise vendored under `vendor/` and patched for `no_std`; only the decoders are used, demuxing is done by the player.
+`vendor/rust_h264` is rust_h264 0.6.1 (MIT/Apache-2.0, licenses included) with changes for this environment: SIMD kernels enabled on the UEFI target with runtime CPU detection, and the frame-threaded decoder ported to `no_std` on top of an MP Services worker pool. The Symphonia AAC, Vorbis and ALAC decoders (MPL-2.0), the oxideav-ac3 AC-3 decoder (MIT) and the vp9-mt VP9 decoder (Apache-2.0) are likewise vendored under `vendor/` and patched for `no_std`; only the decoders are used, demuxing is done by the player. vp9-mt tile-column jobs run on the same MP Services worker pool instead of std threads, and its AVX2 kernels are disabled on the UEFI target in favour of the scalar paths.
 
 ## How it works
 
