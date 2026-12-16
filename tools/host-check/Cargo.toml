@@ -17,3 +17,4 @@ symphonia-core = { path = "../../vendor/symphonia-core" }
 symphonia-codec-aac = { path = "../../vendor/symphonia-codec-aac" }
 symphonia-codec-vorbis = { path = "../../vendor/symphonia-codec-vorbis" }
 symphonia-codec-alac = { path = "../../vendor/symphonia-codec-alac" }
+oxideav-ac3 = { path = "../../vendor/oxideav-ac3" }

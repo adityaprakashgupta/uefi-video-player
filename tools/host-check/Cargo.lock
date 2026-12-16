@@ -53,6 +53,7 @@ dependencies = [
  "nanoaudio-flac",
  "nanoaudio-mp3",
  "nanoaudio-opus",
+ "oxideav-ac3",
  "rust_h264",
  "shiguredo_mp4",
  "symphonia-codec-aac",
@@ -144,6 +145,13 @@ checksum = "bafbcaf2ed381cdf68ced4ed8d16517de90ffd7424e36f0b9e45d67fbe30b1f9"
 dependencies = [
  "libm",
  "portable-atomic",
+]
+
+[[package]]
+name = "oxideav-ac3"
+version = "0.0.15"
+dependencies = [
+ "libm",
 ]
 
 [[package]]

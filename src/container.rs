@@ -149,6 +149,22 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
                 }
             }
             SampleEntry::Unknown(unknown)
+                if audio_track.is_none() && unknown.box_type.as_bytes() == b"ac-3" =>
+            {
+                audio_track = Some(*track_id);
+                audio_codec = Some(AudioCodec::Ac3);
+                description.push_str(" + AC-3");
+            }
+            SampleEntry::Unknown(unknown)
+                if audio_track.is_none() && unknown.box_type.as_bytes() == b"ec-3" =>
+            {
+                audio_track = Some(*track_id);
+                audio_codec = Some(AudioCodec::Unsupported(String::from(
+                    "E-AC-3 audio is not supported, only base AC-3",
+                )));
+                description.push_str(" + unsupported E-AC-3 audio");
+            }
+            SampleEntry::Unknown(unknown)
                 if audio_track.is_none() && unknown.box_type.as_bytes() == b"alac" =>
             {
                 audio_track = Some(*track_id);
@@ -342,6 +358,10 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
                     )))
                 }
             }
+            "A_AC3" => Some(AudioCodec::Ac3),
+            "A_EAC3" => Some(AudioCodec::Unsupported(String::from(
+                "E-AC-3 audio is not supported, only base AC-3",
+            ))),
             "A_VORBIS" => match vorbis_extra_data(&track.codec_private) {
                 Some(extra_data) => Some(AudioCodec::Vorbis { extra_data }),
                 None => Some(AudioCodec::Unsupported(String::from(

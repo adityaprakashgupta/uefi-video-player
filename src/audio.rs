@@ -62,6 +62,7 @@ pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
                 frame_length,
             )?
         }
+        AudioCodec::Ac3 => decode_ac3(&packets)?,
         AudioCodec::Mp3 => {
             let mut input = Vec::new();
             for packet in &packets {
@@ -240,6 +241,46 @@ fn append_downmixed(buffer: &AudioBufferRef<'_>, samples: &mut Vec<i16>) {
         samples.push(float_to_i16(left / left_count.max(1) as f32));
         samples.push(float_to_i16(right / right_count.max(1) as f32));
     }
+}
+
+/// Decode AC-3 syncframes to interleaved stereo i16 at the stream's
+/// sample rate; the caller resamples to 48 kHz. The vendored decoder
+/// downmixes multichannel sources with the A/52 §7.8 LoRo equations.
+/// A packet that fails to decode becomes 1536 frames of silence (one
+/// syncframe) so the audio stays in sync with the video.
+fn decode_ac3(
+    packets: &[&crate::media::Packet],
+) -> Result<(Vec<i16>, Configuration), String> {
+    let mut decoder = oxideav_ac3::Ac3Decoder::new();
+    let mut samples = Vec::new();
+    let mut sample_rate = OUTPUT_SAMPLE_RATE;
+    let mut decoded_packets = 0usize;
+    let mut last_error = String::new();
+
+    for packet in packets {
+        match decoder.decode_packet(&packet.data) {
+            Ok((decoded, rate)) => {
+                decoded_packets += 1;
+                sample_rate = rate;
+                samples.extend_from_slice(&decoded);
+            }
+            Err(error) => {
+                last_error = error;
+                samples.resize(
+                    samples.len() + oxideav_ac3::SAMPLES_PER_FRAME * OUTPUT_CHANNELS,
+                    0,
+                );
+            }
+        }
+    }
+
+    if decoded_packets == 0 {
+        return Err(format!("AC-3 decode failed: {last_error}"));
+    }
+    Ok((
+        samples,
+        Configuration::new(sample_rate, OUTPUT_CHANNELS as u8, Format::I16),
+    ))
 }
 
 fn float_to_i16(value: f32) -> i16 {

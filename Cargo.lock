@@ -146,6 +146,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-ac3"
+version = "0.0.15"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -346,6 +353,7 @@ dependencies = [
  "nanoaudio-flac",
  "nanoaudio-mp3",
  "nanoaudio-opus",
+ "oxideav-ac3",
  "rust_h264",
  "shiguredo_mp4",
  "symphonia-codec-aac",
