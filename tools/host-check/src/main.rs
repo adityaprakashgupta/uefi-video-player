@@ -5,9 +5,10 @@ mod media;
 mod container;
 #[path = "../../../src/audio.rs"]
 mod audio;
+#[path = "../../../src/video.rs"]
+mod video;
 
-use rust_h264::decoder::OrderedDecoder;
-use rust_h264::nal::{parse_avcc, parse_avcc_config};
+use video::VideoDecoder;
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: host-check VIDEO.MP4");
@@ -18,22 +19,18 @@ fn main() {
     let pcm = audio::decode_audio(&media).unwrap();
     let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
     println!("pcm_samples={} seconds={:.2} peak={}", pcm.len(), pcm.len() as f64 / 96000.0, peak);
-    let avcc = parse_avcc_config(&media.avcc).unwrap();
-    let mut decoder = OrderedDecoder::<i64>::with_max_depth(16);
-    for nal in avcc.sps_nals.iter().chain(avcc.pps_nals.iter()) {
-        decoder.decode_nal_with_meta(nal, 0).unwrap();
-    }
+    let mut decoder = video::make_decoder(&media.video_codec, 1).unwrap();
     let mut frames = 0;
     let mut dims = (0, 0);
     for packet in media.packets.iter().filter(|p| p.kind == media::PacketKind::Video) {
-        for nal in parse_avcc(&packet.data, avcc.length_size) {
-            for (frame, _pts) in decoder.decode_nal_with_meta(&nal, packet.pts_us).unwrap() {
-                frames += 1;
-                dims = (frame.width, frame.height);
-            }
+        decoder.send_packet(packet).unwrap();
+        while let Some(frame) = decoder.receive_frame() {
+            frames += 1;
+            dims = (frame.width, frame.height);
         }
     }
-    for (frame, _pts) in decoder.flush_with_meta() {
+    decoder.flush();
+    while let Some(frame) = decoder.receive_frame() {
         frames += 1;
         dims = (frame.width, frame.height);
     }

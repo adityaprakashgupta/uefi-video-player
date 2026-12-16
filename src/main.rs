@@ -11,14 +11,12 @@ mod hda;
 mod media;
 mod mp;
 mod presentation;
+mod video;
 
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use core::arch::asm;
 use core::time::Duration;
 
-use rust_h264::decoder::{ChromaFormat, Frame};
-use rust_h264::threading::ThreadedDecoder;
-use rust_h264::nal::{parse_avcc, parse_avcc_config, NalUnitType};
 use uefi::boot::{self, SearchType};
 use uefi::prelude::*;
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, PixelFormat};
@@ -30,6 +28,7 @@ use uefi::{cstr16, CStr16};
 use ac97::Ac97;
 use hda::Hda;
 use media::{Media, PacketKind};
+use video::{ChromaFormat, VideoFrame};
 
 const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
 const VIDEO_PATHS: &[&CStr16] = &[
@@ -397,10 +396,10 @@ impl Renderer {
         })
     }
 
-    fn render(&mut self, frame: &Frame, overlay: Option<&str>) -> Result<(), String> {
+    fn render(&mut self, frame: &VideoFrame, overlay: Option<&str>) -> Result<(), String> {
         if frame.bit_depth != 8 {
             return Err(format!(
-                "only 8-bit H.264 is rendered by this player, got {}-bit",
+                "only 8-bit video is rendered by this player, got {}-bit",
                 frame.bit_depth
             ));
         }
@@ -642,19 +641,11 @@ fn fmt_time(us: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-fn is_keyframe(packet: &media::Packet, length_size: usize) -> bool {
-    parse_avcc(&packet.data, length_size)
-        .iter()
-        .any(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
-}
-
 fn play_video(
     media: &Media,
     mut audio_device: Option<&mut AudioDevice>,
     mut log: Option<Handle>,
 ) -> Result<(), String> {
-    let avcc = parse_avcc_config(&media.avcc)
-        .map_err(|error| format!("invalid avcC configuration: {error}"))?;
     let mut clock = Clock::calibrate();
     let mut renderer = Renderer::new(clock.ticks_per_second)?;
     if let Some(source) = log {
@@ -674,44 +665,31 @@ fn play_video(
     if video_packets.is_empty() {
         return Err(String::from("container has no video packets"));
     }
-    let make_decoder = |avcc: &rust_h264::nal::AvccConfig<'_>| -> Result<ThreadedDecoder, String> {
-        let mut decoder = ThreadedDecoder::with_max_depth(decode_threads, 16);
-        for nal in avcc.sps_nals.iter().chain(avcc.pps_nals.iter()) {
-            decoder
-                .decode_nal_with_meta(nal, 0)
-                .map_err(|error| format!("H.264 parameter-set decode failed: {error:?}"))?;
-        }
-        Ok(decoder)
-    };
-    let mut decoder = make_decoder(&avcc)?;
+    let mut decoder = video::make_decoder(&media.video_codec, decode_threads)?;
     let mut decode_us: u64 = 0;
     let mut keyboard = boot::get_handle_for_protocol::<Input>()
         .ok()
         .and_then(|handle| boot::open_protocol_exclusive::<Input>(handle).ok());
     let mut packet_index = 0usize;
-    let mut frame_queue: VecDeque<(Frame, i64)> = VecDeque::new();
+    let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
     uefi::println!("[v37] pre-decode start");
     while frame_queue.len() < 16 && packet_index < video_packets.len() {
-        decode_next_packet(
-            &mut decoder,
-            video_packets[packet_index],
-            avcc.length_size,
-            &mut frame_queue,
-        )?;
+        decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue)?;
         packet_index += 1;
     }
     if frame_queue.is_empty() {
-        for frame in decoder.flush_with_meta() {
+        decoder.flush();
+        while let Some(frame) = decoder.receive_frame() {
             frame_queue.push_back(frame);
         }
         decoder_flushed = true;
     }
     if frame_queue.is_empty() {
-        return Err(String::from("rust_h264 produced no frames"));
+        return Err(String::from("video decoder produced no frames"));
     }
     uefi::println!("[v37] pre-decode done queue={} packet={}", frame_queue.len(), packet_index);
-    let first_pts_us = frame_queue.front().map(|(_, pts)| *pts).unwrap_or(0);
+    let first_pts_us = frame_queue.front().map(|frame| frame.pts_us).unwrap_or(0);
     // media_time_us = clock.elapsed_us() + offset_us
     let mut offset_us: i64 = first_pts_us;
     let audio_ap = match audio_device.as_deref_mut() {
@@ -860,12 +838,12 @@ fn play_video(
                         if packet.pts_us > target {
                             break;
                         }
-                        if is_keyframe(packet, avcc.length_size) {
+                        if decoder.is_keyframe(packet) {
                             key_index = index;
                         }
                     }
                     let cancelled = mp::quiesce_jobs();
-                    decoder = make_decoder(&avcc)?;
+                    decoder.seek_reset()?;
                     frame_queue.clear();
                     decoder_flushed = false;
                     packet_index = key_index;
@@ -910,7 +888,7 @@ fn play_video(
                 }
                 let mut key_index = packet_index;
                 while key_index < video_packets.len()
-                    && !is_keyframe(video_packets[key_index], avcc.length_size)
+                    && !decoder.is_keyframe(video_packets[key_index])
                 {
                     key_index += 1;
                 }
@@ -918,7 +896,7 @@ fn play_video(
                     break 'playback;
                 }
                 let _ = mp::quiesce_jobs();
-                decoder = make_decoder(&avcc)?;
+                decoder.seek_reset()?;
                 frame_queue.clear();
                 decoder_flushed = false;
                 packet_index = key_index;
@@ -948,7 +926,7 @@ fn play_video(
                 }
                 let mut key_index = packet_index;
                 while key_index < video_packets.len()
-                    && !is_keyframe(video_packets[key_index], avcc.length_size)
+                    && !decoder.is_keyframe(video_packets[key_index])
                 {
                     key_index += 1;
                 }
@@ -956,7 +934,7 @@ fn play_video(
                     break 'playback;
                 }
                 let _ = mp::quiesce_jobs();
-                decoder = make_decoder(&avcc)?;
+                decoder.seek_reset()?;
                 frame_queue.clear();
                 decoder_flushed = false;
                 packet_index = key_index;
@@ -974,12 +952,7 @@ fn play_video(
         }
         while frame_queue.len() < 16 && packet_index < video_packets.len() {
             let decode_t0 = rdtsc();
-            decode_next_packet(
-                &mut decoder,
-                video_packets[packet_index],
-                avcc.length_size,
-                &mut frame_queue,
-            )?;
+            decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue)?;
             decode_us += rdtsc().saturating_sub(decode_t0).saturating_mul(1_000_000)
                 / clock.ticks_per_second;
             packet_index += 1;
@@ -995,7 +968,8 @@ fn play_video(
             continue 'playback;
         }
         if packet_index >= video_packets.len() && !decoder_flushed {
-            for frame in decoder.flush_with_meta() {
+            decoder.flush();
+            while let Some(frame) = decoder.receive_frame() {
                 frame_queue.push_back(frame);
             }
             decoder_flushed = true;
@@ -1003,9 +977,10 @@ fn play_video(
                 break 'playback;
             }
         }
-        let Some((mut frame, mut pts_us)) = frame_queue.pop_front() else {
+        let Some(mut frame) = frame_queue.pop_front() else {
             continue 'playback;
         };
+        let mut pts_us = frame.pts_us;
         let mut target_us = (pts_us - offset_us).max(0) as u64;
         // Wait until frame time, polling controls; a control key returns
         // early and the frame goes back to the queue front.
@@ -1018,7 +993,7 @@ fn play_video(
                 device.pump();
             }
             if poll_control_peek(keyboard.as_deref_mut()) {
-                frame_queue.push_front((frame, pts_us));
+                frame_queue.push_front(frame);
                 continue 'playback;
             }
             boot::stall(Duration::from_micros((target_us - now).min(2_000)));
@@ -1026,13 +1001,12 @@ fn play_video(
         // PTS catch-up: drop stale queued frames without convert/blit.
         loop {
             let now = clock.elapsed_us();
-            let Some((_, next_pts)) = frame_queue.front() else { break };
-            let next_target = (next_pts - offset_us).max(0) as u64;
+            let Some(next) = frame_queue.front() else { break };
+            let next_target = (next.pts_us - offset_us).max(0) as u64;
             if next_target <= now {
                 skipped += 1;
-                let (f, p) = frame_queue.pop_front().unwrap();
-                frame = f;
-                pts_us = p;
+                frame = frame_queue.pop_front().unwrap();
+                pts_us = frame.pts_us;
                 target_us = next_target;
             } else {
                 break;
@@ -1116,18 +1090,13 @@ fn poll_control_peek(keyboard: Option<&mut Input>) -> bool {
 }
 
 fn decode_next_packet(
-    decoder: &mut ThreadedDecoder,
+    decoder: &mut dyn video::VideoDecoder,
     packet: &media::Packet,
-    length_size: usize,
-    frame_queue: &mut VecDeque<(Frame, i64)>,
+    frame_queue: &mut VecDeque<VideoFrame>,
 ) -> Result<(), String> {
-    for nal in parse_avcc(&packet.data, length_size) {
-        let frames = decoder
-            .decode_nal_with_meta(&nal, packet.pts_us)
-            .map_err(|error| format!("rust_h264 decode failed: {error:?}"))?;
-        for frame in frames {
-            frame_queue.push_back(frame);
-        }
+    decoder.send_packet(packet)?;
+    while let Some(frame) = decoder.receive_frame() {
+        frame_queue.push_back(frame);
     }
     Ok(())
 }
