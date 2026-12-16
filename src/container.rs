@@ -9,7 +9,9 @@ use crate::media::{AudioCodec, Media, Packet, PacketKind, VideoCodec};
 
 pub fn demux(data: &[u8], filename: &str) -> Result<Media, String> {
     let lower = filename.to_ascii_lowercase();
-    if lower.ends_with(".mkv") || lower.ends_with(".webm") || data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+    if lower.ends_with(".avi") || data.starts_with(b"RIFF") {
+        demux_avi(data)
+    } else if lower.ends_with(".mkv") || lower.ends_with(".webm") || data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
         demux_mkv(data)
     } else {
         demux_mp4(data)
@@ -169,6 +171,15 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
                 }
             }
             SampleEntry::Unknown(unknown)
+                if video_track.is_none() && unknown.box_type.as_bytes() == b"mp4v" =>
+            {
+                video_track = Some(*track_id);
+                video_codec = Some(VideoCodec::Mpeg4 {
+                    config: esds_decoder_specific_info(&unknown.payload).unwrap_or_default(),
+                });
+                description.push_str(" MPEG-4");
+            }
+            SampleEntry::Unknown(unknown)
                 if audio_track.is_none() && unknown.box_type.as_bytes() == b"ac-3" =>
             {
                 audio_track = Some(*track_id);
@@ -207,7 +218,7 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
 
     let (Some(video_track), Some(video_codec)) = (video_track, video_codec) else {
         return Err(String::from(
-            "MP4 has no supported video track (H.264 avc1, VP9 vp09, VP8 vp08 or AV1 av01)",
+            "MP4 has no supported video track (H.264 avc1, VP9 vp09, VP8 vp08, AV1 av01 or MPEG-4 mp4v)",
         ));
     };
 
@@ -355,10 +366,13 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
                 || track.codec_id == "V_VP9"
                 || track.codec_id == "V_VP8"
                 || track.codec_id == "V_AV1"
+                || track.codec_id == "V_MPEG2"
+                || track.codec_id == "V_MPEG1"
+                || track.codec_id.starts_with("V_MPEG4/ISO/")
         })
         .ok_or_else(|| {
             String::from(
-                "MKV has no supported video track (H.264 V_MPEG4/ISO/AVC, V_VP9, V_VP8 or V_AV1)",
+                "MKV has no supported video track (H.264, VP9, VP8, AV1, MPEG-2 or MPEG-4 Part 2)",
             )
         })?;
     let video_track = video.number;
@@ -376,6 +390,20 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
             private.clone()
         };
         (VideoCodec::Av1 { config_obus }, "AV1")
+    } else if video.codec_id == "V_MPEG2" || video.codec_id == "V_MPEG1" {
+        (
+            VideoCodec::Mpeg2 {
+                config: video.codec_private.clone(),
+            },
+            "MPEG-2",
+        )
+    } else if video.codec_id.starts_with("V_MPEG4/ISO/") && video.codec_id != "V_MPEG4/ISO/AVC" {
+        (
+            VideoCodec::Mpeg4 {
+                config: video.codec_private.clone(),
+            },
+            "MPEG-4",
+        )
     } else {
         let avcc = video.codec_private.clone();
         if avcc.is_empty() {
@@ -569,4 +597,248 @@ fn vorbis_extra_data(private: &[u8]) -> Option<Vec<u8>> {
     let mut extra = private[offset..ident_end].to_vec();
     extra.extend_from_slice(&private[comment_end..]);
     Some(extra)
+}
+
+/// Find the DecoderSpecificInfo (descriptor tag 0x05) inside an MP4
+/// sample entry payload holding an `esds` box, e.g. the MPEG-4 VOL
+/// header of an `mp4v` entry.
+fn esds_decoder_specific_info(payload: &[u8]) -> Option<Vec<u8>> {
+    let esds = payload.windows(4).position(|window| window == b"esds")?;
+    let mut offset = esds + 4 + 4; // box type plus version/flags
+    // Walk descriptors: tag, then a 1-4 byte 0x80-continued length.
+    while offset + 2 <= payload.len() {
+        let tag = payload[offset];
+        offset += 1;
+        let mut length = 0usize;
+        loop {
+            let byte = *payload.get(offset)?;
+            offset += 1;
+            length = (length << 7) | usize::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        if tag == 0x05 {
+            return payload.get(offset..offset + length).map(|info| info.to_vec());
+        }
+        if tag == 0x03 {
+            offset += 3; // ES_ID plus flags
+        } else if tag == 0x04 {
+            offset += 13; // decoder config descriptor fixed fields
+        } else {
+            offset += length;
+        }
+    }
+    None
+}
+
+/// AVI (RIFF) demuxer: one video stream (MPEG-4 Part 2 FourCCs or
+/// MPEG-1/2) and one audio stream (MP3, AC-3, AAC or PCM) from the
+/// `movi` list. OpenDML `AVIX` segments are read as further RIFF
+/// chunks after the first.
+fn demux_avi(data: &[u8]) -> Result<Media, String> {
+    fn u32le(data: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ])
+    }
+    fn u16le(data: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes([data[offset], data[offset + 1]])
+    }
+
+    #[derive(Default)]
+    struct Stream {
+        kind: [u8; 4],
+        handler: [u8; 4],
+        scale: u32,
+        rate: u32,
+        strf: Vec<u8>,
+    }
+
+    let mut streams: Vec<Stream> = Vec::new();
+    let mut packets: Vec<Packet> = Vec::new();
+    let mut video_stream = None;
+    let mut audio_stream = None;
+    let mut video_codec = None;
+    let mut audio_codec = None;
+    let mut description = String::from("AVI:");
+    // Frame counters per stream for PTS synthesis.
+    let mut counters: Vec<u64> = Vec::new();
+
+    // Walk RIFF chunks, descending into LISTs. Iterative with an
+    // explicit stack of (offset, end) ranges.
+    let mut stack: Vec<(usize, usize)> = alloc::vec![(0, data.len())];
+    while let Some((mut offset, mut end)) = stack.pop() {
+        while offset + 8 <= end.min(data.len()) {
+            let id = &data[offset..offset + 4];
+            let size = u32le(data, offset + 4) as usize;
+            let body = offset + 8;
+            let chunk_end = body.saturating_add(size).min(data.len());
+            match id {
+                b"RIFF" | b"LIST" if body + 4 <= chunk_end => {
+                    let list_type = &data[body..body + 4];
+                    if list_type == b"strl" {
+                        streams.push(Stream::default());
+                        counters.push(0);
+                    }
+                    stack.push((offset + 8 + size + (size & 1), end));
+                    end = chunk_end;
+                    offset = body + 4;
+                    continue;
+                }
+                b"strh" if body + 32 <= chunk_end => {
+                    if let Some(stream) = streams.last_mut() {
+                        stream.kind.copy_from_slice(&data[body..body + 4]);
+                        stream.handler.copy_from_slice(&data[body + 4..body + 8]);
+                        stream.scale = u32le(data, body + 20);
+                        stream.rate = u32le(data, body + 24);
+                    }
+                }
+                b"strf" => {
+                    if let Some(stream) = streams.last_mut() {
+                        stream.strf = data[body..chunk_end].to_vec();
+                    }
+                }
+                _ => {
+                    // Media chunk: two stream digits plus a type tag,
+                    // e.g. 00dc (compressed video), 01wb (audio).
+                    let is_media = id[0].is_ascii_digit()
+                        && id[1].is_ascii_digit()
+                        && matches!(&id[2..4], b"dc" | b"db" | b"wb");
+                    if is_media {
+                        let index = usize::from(id[0] - b'0') * 10 + usize::from(id[1] - b'0');
+                        if let Some(stream) = streams.get(index) {
+                            let count = counters[index];
+                            counters[index] += 1;
+                            let (kind, pts_us, duration_us) = if stream.kind == *b"vids" {
+                                let fps_num = u64::from(stream.rate.max(1));
+                                let fps_den = u64::from(stream.scale.max(1));
+                                let frame_us = fps_den * 1_000_000 / fps_num;
+                                (
+                                    PacketKind::Video,
+                                    (count * frame_us) as i64,
+                                    frame_us,
+                                )
+                            } else {
+                                // Audio PTS from the stream header
+                                // scale/rate units (samples or blocks
+                                // per second, muxer-dependent but the
+                                // ratio is the chunk duration).
+                                let chunk_us = u64::from(stream.scale.max(1)) * 1_000_000
+                                    / u64::from(stream.rate.max(1));
+                                (
+                                    PacketKind::Audio,
+                                    (count * chunk_us) as i64,
+                                    chunk_us,
+                                )
+                            };
+                            packets.push(Packet {
+                                kind,
+                                pts_us,
+                                duration_us,
+                                data: data[body..chunk_end].to_vec(),
+                            });
+                        }
+                    }
+                }
+            }
+            offset += 8 + size + (size & 1);
+        }
+    }
+
+    for (index, stream) in streams.iter().enumerate() {
+        if stream.kind == *b"vids" && video_stream.is_none() {
+            let fourcc = if stream.strf.len() >= 20 {
+                &stream.strf[16..20]
+            } else {
+                &stream.handler[..]
+            };
+            let upper = [
+                fourcc[0].to_ascii_uppercase(),
+                fourcc[1].to_ascii_uppercase(),
+                fourcc[2].to_ascii_uppercase(),
+                fourcc[3].to_ascii_uppercase(),
+            ];
+            // Codec-private data follows the 40-byte BITMAPINFOHEADER.
+            let config = if stream.strf.len() > 40 {
+                stream.strf[40..].to_vec()
+            } else {
+                Vec::new()
+            };
+            match &upper {
+                b"XVID" | b"DIVX" | b"DX50" | b"FMP4" | b"MP4V" | b"M4S2" | b"DIV4"
+                | b"DIV5" | b"DIV6" => {
+                    video_stream = Some(index);
+                    video_codec = Some(VideoCodec::Mpeg4 { config });
+                    description.push_str(" MPEG-4");
+                }
+                b"MPG2" | b"MPG1" | b"MPEG" | b"MP2V" | b"HDV2" => {
+                    video_stream = Some(index);
+                    video_codec = Some(VideoCodec::Mpeg2 { config });
+                    description.push_str(" MPEG-2");
+                }
+                _ => {}
+            }
+        } else if stream.kind == *b"auds" && audio_stream.is_none() && stream.strf.len() >= 18 {
+            let format_tag = u16le(&stream.strf, 0);
+            let channels = u16le(&stream.strf, 2) as u8;
+            let sample_rate = u32le(&stream.strf, 4);
+            let bits = u16le(&stream.strf, 14) as u8;
+            let extra = if stream.strf.len() > 18 {
+                let extra_size = usize::from(u16le(&stream.strf, 16));
+                stream.strf[18..18 + extra_size.min(stream.strf.len() - 18)].to_vec()
+            } else {
+                Vec::new()
+            };
+            let (codec, name) = match format_tag {
+                0x0055 | 0x0050 => (AudioCodec::Mp3, "MP3"),
+                0x2000 => (AudioCodec::Ac3, "AC-3"),
+                0x00ff | 0x706d if extra.len() >= 2 => {
+                    (AudioCodec::Aac { extra_data: extra }, "AAC")
+                }
+                0x0001 => (
+                    AudioCodec::Pcm {
+                        sample_rate,
+                        channels,
+                        bits_per_sample: bits,
+                        big_endian: false,
+                        floating_point: false,
+                    },
+                    "PCM",
+                ),
+                _ => (
+                    AudioCodec::Unsupported(format!(
+                        "AVI audio format tag 0x{format_tag:04x} is not supported"
+                    )),
+                    "unsupported audio",
+                ),
+            };
+            audio_stream = Some(index);
+            audio_codec = Some(codec);
+            description.push_str(" + ");
+            description.push_str(name);
+        }
+    }
+
+    let (Some(_), Some(video_codec)) = (video_stream, video_codec) else {
+        return Err(String::from(
+            "AVI has no supported video stream (MPEG-4 Part 2 or MPEG-2 FourCC)",
+        ));
+    };
+    if audio_stream.is_none() {
+        packets.retain(|packet| packet.kind == PacketKind::Video);
+    }
+
+    let mut media = Media {
+        video_codec,
+        audio_codec,
+        packets,
+        duration_us: 0,
+        description,
+    };
+    media.finish();
+    Ok(media)
 }

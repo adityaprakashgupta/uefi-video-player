@@ -70,6 +70,12 @@ pub enum VideoCodec {
     /// MP4 `av1C` box or Matroska CodecPrivate, fed on init and on
     /// every seek reset because keyframe packets may not repeat it.
     Av1 { config_obus: Vec<u8> },
+    /// MPEG-1/MPEG-2 video. `config` holds the sequence header
+    /// start-code units from the container, fed on init and seek.
+    Mpeg2 { config: Vec<u8> },
+    /// MPEG-4 Part 2 (SP/ASP, Xvid/DivX). `config` holds the
+    /// visual-object-sequence / VOL header start-code units.
+    Mpeg4 { config: Vec<u8> },
 }
 
 #[derive(Clone, Debug)]

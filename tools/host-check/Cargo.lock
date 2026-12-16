@@ -70,12 +70,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
-name = "byteorder"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
-
-[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -104,6 +98,8 @@ dependencies = [
  "nanoaudio-mp3",
  "nanoaudio-opus",
  "oxideav-ac3",
+ "oxideav-mpeg12video",
+ "oxideav-mpeg4video",
  "oximedia-vp8",
  "rav1d",
  "rust_h264",
@@ -212,6 +208,20 @@ dependencies = [
 [[package]]
 name = "oxideav-ac3"
 version = "0.0.15"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "oxideav-mpeg12video"
+version = "0.0.16"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "oxideav-mpeg4video"
+version = "0.1.13"
 dependencies = [
  "libm",
 ]
@@ -448,7 +458,6 @@ version = "0.7.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1b9b4fd18abc82b8136838da5d50bae7bdea537c574d8dc1a34ed098d6c166f0"
 dependencies = [
- "byteorder",
  "zerocopy-derive",
 ]
 

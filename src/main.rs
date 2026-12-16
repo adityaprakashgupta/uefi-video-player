@@ -35,12 +35,15 @@ const VIDEO_PATHS: &[&CStr16] = &[
     cstr16!("VIDEO.MP4"),
     cstr16!("VIDEO.MKV"),
     cstr16!("VIDEO.WEBM"),
+    cstr16!("VIDEO.AVI"),
     cstr16!("video.mp4"),
     cstr16!("video.mkv"),
     cstr16!("video.webm"),
+    cstr16!("video.avi"),
     cstr16!("EFI\\BOOT\\VIDEO.MP4"),
     cstr16!("EFI\\BOOT\\VIDEO.MKV"),
     cstr16!("EFI\\BOOT\\VIDEO.WEBM"),
+    cstr16!("EFI\\BOOT\\VIDEO.AVI"),
 ];
 
 #[entry]
@@ -51,13 +54,13 @@ fn main() -> Status {
     }
     uefi::println!("UEFI Video Player - BUILD v37 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
     uefi::println!("[v37] entry ok, SSE enable ok");
-    uefi::println!("Looking for VIDEO.MP4, VIDEO.MKV or VIDEO.WEBM on a FAT filesystem...");
+    uefi::println!("Looking for VIDEO.MP4, VIDEO.MKV, VIDEO.WEBM or VIDEO.AVI on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
         Err(message) => {
             uefi::println!("Error: {message}");
             uefi::println!(
-                "Put VIDEO.MP4, VIDEO.MKV or VIDEO.WEBM beside BOOTX64.EFI or in the filesystem root."
+                "Put VIDEO.MP4, VIDEO.MKV, VIDEO.WEBM or VIDEO.AVI beside BOOTX64.EFI or in the filesystem root."
             );
             boot::stall(Duration::from_secs(10));
             Status::ABORTED

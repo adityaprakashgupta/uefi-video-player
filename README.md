@@ -8,8 +8,9 @@ A Rust UEFI application that plays video with sound before any operating system 
 - VP9 decoding with tile-column parallelism across CPU cores
 - VP8 decoding for WebM files
 - AV1 decoding (8/10-bit) with scalar kernels, single-threaded for now
+- MPEG-1/MPEG-2 and MPEG-4 Part 2 (Xvid/DivX) decoding for legacy files
 - 10/12-bit rendering with BT.601, BT.709 and BT.2020 colour matrices, limited and full range
-- MP4 and MKV/WebM containers
+- MP4, MKV/WebM and AVI containers
 - AAC, Vorbis, ALAC, AC-3, Opus, MP3, FLAC and PCM audio decoding, with multichannel downmix to stereo
 - Direct HD Audio driver for physical laptops and desktops, with an ICH AC97 driver for VirtualBox/QEMU
 - GOP rendering with PTS-based frame dropping, so playback stays in real time and in sync with audio even when the source frame rate is higher than the display path can sustain
@@ -19,8 +20,9 @@ Tested on an MSI Bravo 15 (Ryzen 7 5800H, Realtek ALC256): 1280x720 at 30 fps pl
 
 ## Supported media
 
-- Video: H.264/AVC (8/10-bit), VP9 (8/10/12-bit), VP8 and AV1 (8/10-bit), with BT.601/BT.709/BT.2020 colour conversion in limited or full range as signalled by the bitstream. HEVC is not decoded.
+- Video: H.264/AVC (8/10-bit), VP9 (8/10/12-bit), VP8, AV1 (8/10-bit), MPEG-1/MPEG-2 and MPEG-4 Part 2, with BT.601/BT.709/BT.2020 colour conversion in limited or full range as signalled by the bitstream. HEVC is not decoded.
 - MP4 audio: AAC-LC, ALAC, AC-3, Opus, FLAC or MP3.
+- AVI audio: MP3, AC-3, AAC or PCM.
 - MKV audio: AAC-LC, Vorbis, ALAC, AC-3, Opus, MP3, FLAC or PCM. E-AC-3 is not decoded.
 - The whole file is loaded into RAM (512 MiB maximum) and audio is decoded to PCM before playback starts.
 
@@ -72,7 +74,7 @@ cargo build --release
 
 `.cargo/config.toml` selects the UEFI target and enables SSE through SSE4.1. The player enables SSE in CR0/CR4 at startup and detects SSSE3 with CPUID before using SIMD decode kernels.
 
-`vendor/rust_h264` is rust_h264 0.6.1 (MIT/Apache-2.0, licenses included) with changes for this environment: SIMD kernels enabled on the UEFI target with runtime CPU detection, and the frame-threaded decoder ported to `no_std` on top of an MP Services worker pool. The Symphonia AAC, Vorbis and ALAC decoders (MPL-2.0), the oxideav-ac3 AC-3 decoder (MIT), the vp9-mt VP9 decoder (Apache-2.0) and the oximedia-codec VP8 decoder (Apache-2.0, vendored as `vendor/oximedia-vp8`) and the rav1d AV1 decoder (BSD-2-Clause, vendored as `vendor/rav1d`) are likewise vendored under `vendor/` and patched for `no_std`; only the decoders are used, demuxing is done by the player. vp9-mt tile-column jobs run on the same MP Services worker pool instead of std threads, and its AVX2 kernels are disabled on the UEFI target in favour of the scalar paths. rav1d runs single-threaded with scalar kernels and spin-lock shims in place of parking_lot, since its worker threads need an OS thread implementation.
+`vendor/rust_h264` is rust_h264 0.6.1 (MIT/Apache-2.0, licenses included) with changes for this environment: SIMD kernels enabled on the UEFI target with runtime CPU detection, and the frame-threaded decoder ported to `no_std` on top of an MP Services worker pool. The Symphonia AAC, Vorbis and ALAC decoders (MPL-2.0), the oxideav-ac3 AC-3 decoder (MIT), the vp9-mt VP9 decoder (Apache-2.0) and the oximedia-codec VP8 decoder (Apache-2.0, vendored as `vendor/oximedia-vp8`), the rav1d AV1 decoder (BSD-2-Clause, vendored as `vendor/rav1d`) and the oxideav MPEG-1/2 and MPEG-4 Part 2 decoders (MIT, vendored as `vendor/oxideav-mpeg12video` and `vendor/oxideav-mpeg4video`, decoder-only with serialised slice/assembly work) are likewise vendored under `vendor/` and patched for `no_std`; only the decoders are used, demuxing is done by the player. vp9-mt tile-column jobs run on the same MP Services worker pool instead of std threads, and its AVX2 kernels are disabled on the UEFI target in favour of the scalar paths. rav1d runs single-threaded with scalar kernels and spin-lock shims in place of parking_lot, since its worker threads need an OS thread implementation.
 
 ## How it works
 

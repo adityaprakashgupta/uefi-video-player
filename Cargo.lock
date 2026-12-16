@@ -194,6 +194,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-mpeg12video"
+version = "0.0.16"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "oxideav-mpeg4video"
+version = "0.1.13"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "oximedia-vp8"
 version = "0.2.1"
 
@@ -473,6 +487,8 @@ dependencies = [
  "nanoaudio-mp3",
  "nanoaudio-opus",
  "oxideav-ac3",
+ "oxideav-mpeg12video",
+ "oxideav-mpeg4video",
  "oximedia-vp8",
  "rav1d",
  "rust_h264",
