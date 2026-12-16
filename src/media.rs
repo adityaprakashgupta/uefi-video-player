@@ -66,6 +66,10 @@ pub enum VideoCodec {
     /// VP8. Like VP9, the bitstream carries its own configuration
     /// in keyframe headers, so no codec-private data is needed.
     Vp8,
+    /// AV1. `config_obus` holds the sequence header OBU(s) from the
+    /// MP4 `av1C` box or Matroska CodecPrivate, fed on init and on
+    /// every seek reset because keyframe packets may not repeat it.
+    Av1 { config_obus: Vec<u8> },
 }
 
 #[derive(Clone, Debug)]

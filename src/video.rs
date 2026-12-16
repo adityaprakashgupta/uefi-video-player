@@ -116,6 +116,7 @@ pub fn make_decoder(
         VideoCodec::H264 { avcc } => Box::new(H264Decoder::new(avcc.clone(), threads)?),
         VideoCodec::Vp9 => Box::new(Vp9Decoder::new(threads)),
         VideoCodec::Vp8 => Box::new(Vp8Decoder::new()),
+        VideoCodec::Av1 { config_obus } => Box::new(Av1Decoder::new(config_obus.clone())?),
     })
 }
 
@@ -432,4 +433,179 @@ impl VideoDecoder for Vp8Decoder {
         // (RFC 6386 section 9.1).
         packet.data.first().is_some_and(|tag| tag & 1 == 0)
     }
+}
+
+/// AV1 through the vendored `rav1d` decoder (dav1d Rust port),
+/// scalar kernels, single-threaded: rav1d's worker threads are std
+/// threads, which do not exist here, so `n_threads` stays 1 and
+/// decoding runs on the calling core. Packets are whole temporal
+/// units as stored in MKV/WebM/MP4; the sequence header from the
+/// container configuration is fed on init and on every seek reset.
+struct Av1Decoder {
+    config_obus: Vec<u8>,
+    inner: rav1d::safe_api::Decoder,
+    ready: VecDeque<VideoFrame>,
+}
+
+impl Av1Decoder {
+    fn new(config_obus: Vec<u8>) -> Result<Self, String> {
+        let mut decoder = Self {
+            config_obus,
+            inner: rav1d::safe_api::Decoder::new()?,
+            ready: VecDeque::new(),
+        };
+        decoder.feed_config()?;
+        Ok(decoder)
+    }
+
+    fn feed_config(&mut self) -> Result<(), String> {
+        if !self.config_obus.is_empty() {
+            let config = self.config_obus.clone();
+            self.inner.send(&config, 0)?;
+            self.drain();
+            self.ready.clear();
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) {
+        while let Some(picture) = self.inner.receive() {
+            self.ready.push_back(convert_av1_picture(picture));
+        }
+    }
+}
+
+fn convert_av1_picture(picture: rav1d::safe_api::Picture) -> VideoFrame {
+    let color_matrix = match picture.matrix {
+        0 => ColorMatrix::Rgb,
+        1 => ColorMatrix::Bt709,
+        5 | 6 => ColorMatrix::Bt601,
+        7 => ColorMatrix::Smpte240,
+        9 | 10 => ColorMatrix::Bt2020,
+        _ if picture.width >= 1280 || picture.height >= 720 => ColorMatrix::Bt709,
+        _ => ColorMatrix::Bt601,
+    };
+    let (chroma_format, u, v) = match picture.layout {
+        2 => (ChromaFormat::Yuv422, picture.u, picture.v),
+        3 => (ChromaFormat::Yuv444, picture.u, picture.v),
+        0 => {
+            // Monochrome: neutral chroma so the renderer sees a
+            // plain 4:2:0 frame.
+            let samples = picture.width.div_ceil(2) as usize
+                * picture.height.div_ceil(2) as usize;
+            let neutral = if picture.bit_depth > 8 {
+                let value = 1u16 << (picture.bit_depth - 1);
+                value.to_le_bytes().repeat(samples)
+            } else {
+                alloc::vec![128u8; samples]
+            };
+            (ChromaFormat::Yuv420, neutral.clone(), neutral)
+        }
+        _ => (ChromaFormat::Yuv420, picture.u, picture.v),
+    };
+    VideoFrame {
+        width: picture.width,
+        height: picture.height,
+        y: picture.y,
+        u,
+        v,
+        pts_us: picture.pts,
+        bit_depth: picture.bit_depth,
+        chroma_format,
+        color_matrix,
+        full_range: picture.full_range,
+    }
+}
+
+impl VideoDecoder for Av1Decoder {
+    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
+        self.inner.send(&packet.data, packet.pts_us)?;
+        self.drain();
+        Ok(())
+    }
+
+    fn receive_frame(&mut self) -> Option<VideoFrame> {
+        self.ready.pop_front()
+    }
+
+    fn flush(&mut self) {
+        self.drain();
+    }
+
+    fn seek_reset(&mut self) -> Result<(), String> {
+        // Fresh decoder built before the old one drops, the same
+        // order as the other adapters; the caller quiesces decode
+        // jobs first (AV1 decode is single-core here anyway).
+        let inner = rav1d::safe_api::Decoder::new()?;
+        self.inner = inner;
+        self.ready.clear();
+        self.feed_config()
+    }
+
+    fn is_keyframe(&self, packet: &Packet) -> bool {
+        av1_packet_is_keyframe(&packet.data)
+    }
+}
+
+/// Walk the OBUs in a temporal unit looking for a frame header (or
+/// frame) OBU whose frame_type is KEY_FRAME. A sequence header OBU
+/// also marks a restart point.
+fn av1_packet_is_keyframe(data: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let header = data[offset];
+        offset += 1;
+        if header & 0x80 != 0 {
+            return false; // forbidden bit set: not an OBU stream
+        }
+        let obu_type = (header >> 3) & 0x0f;
+        let extension = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        if extension {
+            offset += 1;
+        }
+        let size = if has_size {
+            let mut value = 0usize;
+            let mut shift = 0;
+            loop {
+                let Some(&byte) = data.get(offset) else {
+                    return false;
+                };
+                offset += 1;
+                value |= usize::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift >= 56 {
+                    return false;
+                }
+            }
+            value
+        } else {
+            data.len() - offset
+        };
+        let payload = data.get(offset..offset.saturating_add(size).min(data.len()));
+        match obu_type {
+            // Sequence header: decoding can restart here.
+            1 => return true,
+            // Frame header or frame OBU: show_existing_frame (1 bit),
+            // then frame_type (2 bits, 0 = KEY_FRAME) when the frame
+            // is not shown from a reference. Reduced still picture
+            // headers have neither field and are always keyframes;
+            // those packets also carry a sequence header, handled
+            // above.
+            3 | 6 => {
+                if let Some(&first) = payload.and_then(|p| p.first()) {
+                    let show_existing = first & 0x80 != 0;
+                    let frame_type = (first >> 5) & 0x03;
+                    return !show_existing && frame_type == 0;
+                }
+                return false;
+            }
+            _ => {}
+        }
+        offset = offset.saturating_add(size);
+    }
+    false
 }
