@@ -17,6 +17,11 @@ pub struct Packet {
 #[derive(Clone, Debug)]
 pub enum AudioCodec {
     Mp3,
+    Aac {
+        /// AudioSpecificConfig from the MP4 `esds` descriptor or the
+        /// Matroska CodecPrivate element.
+        extra_data: Vec<u8>,
+    },
     Opus {
         channels: u8,
         pre_skip: u16,
