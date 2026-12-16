@@ -109,7 +109,11 @@ static JOB_CHROMA_W: AtomicUsize = AtomicUsize::new(0);
 static JOB_CHROMA_H: AtomicUsize = AtomicUsize::new(0);
 static JOB_TARGET_W: AtomicUsize = AtomicUsize::new(0);
 static JOB_TARGET_H: AtomicUsize = AtomicUsize::new(0);
-static JOB_YUV422: AtomicBool = AtomicBool::new(false);
+static JOB_CHROMA_SUB_X: AtomicBool = AtomicBool::new(true);
+static JOB_CHROMA_SUB_Y: AtomicBool = AtomicBool::new(true);
+static JOB_BIT_DEPTH: AtomicUsize = AtomicUsize::new(8);
+static JOB_MATRIX: AtomicUsize = AtomicUsize::new(0);
+static JOB_FULL_RANGE: AtomicBool = AtomicBool::new(false);
 static JOB_DEST_STRIDE: AtomicUsize = AtomicUsize::new(0);
 static JOB_BGR: AtomicBool = AtomicBool::new(true);
 
@@ -127,7 +131,11 @@ pub struct Job {
     pub chroma_h: usize,
     pub target_w: usize,
     pub target_h: usize,
-    pub yuv422: bool,
+    pub chroma_sub_x: bool,
+    pub chroma_sub_y: bool,
+    pub bit_depth: u8,
+    pub color_matrix: crate::presentation::ColorMatrix,
+    pub full_range: bool,
 }
 
 fn process_rows() {
@@ -142,7 +150,22 @@ fn process_rows() {
     let chroma_h = JOB_CHROMA_H.load(Ordering::Acquire);
     let target_w = JOB_TARGET_W.load(Ordering::Acquire);
     let target_h = JOB_TARGET_H.load(Ordering::Acquire);
-    let yuv422 = JOB_YUV422.load(Ordering::Acquire);
+    let chroma_sub_x = JOB_CHROMA_SUB_X.load(Ordering::Acquire);
+    let chroma_sub_y = JOB_CHROMA_SUB_Y.load(Ordering::Acquire);
+    let bit_depth = JOB_BIT_DEPTH.load(Ordering::Acquire) as u8;
+    let matrix = match JOB_MATRIX.load(Ordering::Acquire) {
+        1 => crate::presentation::ColorMatrix::Bt709,
+        2 => crate::presentation::ColorMatrix::Bt2020,
+        3 => crate::presentation::ColorMatrix::Smpte240,
+        4 => crate::presentation::ColorMatrix::Rgb,
+        _ => crate::presentation::ColorMatrix::Bt601,
+    };
+    let converter = crate::presentation::ColorConverter::new(
+        bit_depth,
+        matrix,
+        JOB_FULL_RANGE.load(Ordering::Acquire),
+    );
+    let bytes_per_sample = if bit_depth > 8 { 2 } else { 1 };
     let dest_stride = JOB_DEST_STRIDE.load(Ordering::Acquire);
     let bgr = JOB_BGR.load(Ordering::Acquire);
     if target_w == 0 || target_h == 0 {
@@ -156,10 +179,10 @@ fn process_rows() {
         let end = (start + 32).min(target_h);
         for row in start..end {
             let sy = row * source_h / target_h;
-            let chroma_y = if yuv422 {
-                sy.min(chroma_h.saturating_sub(1))
-            } else {
+            let chroma_y = if chroma_sub_y {
                 (sy / 2).min(chroma_h.saturating_sub(1))
+            } else {
+                sy.min(chroma_h.saturating_sub(1))
             };
             // SAFETY: BSP published valid frame/column/pixel buffers and
             // waits for DONE before touching them again. Rows are claimed
@@ -175,16 +198,27 @@ fn process_rows() {
                         continue;
                     }
                     prev_sx = sx;
-                    let chroma_x = (sx / 2).min(chroma_w.saturating_sub(1));
-                    let yy = i32::from(*y.add(sy * source_w + sx));
-                    let uu = i32::from(*u.add(chroma_y * chroma_w + chroma_x));
-                    let vv = i32::from(*v.add(chroma_y * chroma_w + chroma_x));
-                    let c = yy - 16;
-                    let d = uu - 128;
-                    let e = vv - 128;
-                    let red = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
-                    let green = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
-                    let blue = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+                    let chroma_x = if chroma_sub_x {
+                        (sx / 2).min(chroma_w.saturating_sub(1))
+                    } else {
+                        sx.min(chroma_w.saturating_sub(1))
+                    };
+                    // Samples are bytes at 8 bits, little-endian u16
+                    // at 10/12 bits, tightly packed with no padding.
+                    let sample = |plane: *const u8, index: usize| -> i32 {
+                        if bytes_per_sample == 2 {
+                            i32::from(u16::from_le_bytes([
+                                *plane.add(index * 2),
+                                *plane.add(index * 2 + 1),
+                            ]))
+                        } else {
+                            i32::from(*plane.add(index))
+                        }
+                    };
+                    let yy = sample(y, sy * source_w + sx);
+                    let uu = sample(u, chroma_y * chroma_w + chroma_x);
+                    let vv = sample(v, chroma_y * chroma_w + chroma_x);
+                    let (red, green, blue) = converter.convert(yy, uu, vv);
                     prev_pixel = if bgr {
                         u32::from(blue) | u32::from(green) << 8 | u32::from(red) << 16
                     } else {
@@ -332,7 +366,20 @@ impl Workers {
         JOB_CHROMA_H.store(job.chroma_h, Ordering::Release);
         JOB_TARGET_W.store(job.target_w, Ordering::Release);
         JOB_TARGET_H.store(job.target_h, Ordering::Release);
-        JOB_YUV422.store(job.yuv422, Ordering::Release);
+        JOB_CHROMA_SUB_X.store(job.chroma_sub_x, Ordering::Release);
+        JOB_CHROMA_SUB_Y.store(job.chroma_sub_y, Ordering::Release);
+        JOB_BIT_DEPTH.store(usize::from(job.bit_depth), Ordering::Release);
+        JOB_MATRIX.store(
+            match job.color_matrix {
+                crate::presentation::ColorMatrix::Bt601 => 0,
+                crate::presentation::ColorMatrix::Bt709 => 1,
+                crate::presentation::ColorMatrix::Bt2020 => 2,
+                crate::presentation::ColorMatrix::Smpte240 => 3,
+                crate::presentation::ColorMatrix::Rgb => 4,
+            },
+            Ordering::Release,
+        );
+        JOB_FULL_RANGE.store(job.full_range, Ordering::Release);
         JOB_DEST_STRIDE.store(job.dest_stride, Ordering::Release);
         JOB_BGR.store(job.bgr, Ordering::Release);
         NEXT_ROW.store(0, Ordering::Release);

@@ -5,6 +5,7 @@ use rust_h264::nal::{parse_avcc, parse_avcc_config, NalUnitType};
 use rust_h264::threading::ThreadedDecoder;
 
 use crate::media::{Packet, VideoCodec};
+pub use crate::presentation::ColorMatrix;
 
 /// Chroma sampling of a [`VideoFrame`]'s U and V planes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,8 @@ pub enum ChromaFormat {
     Yuv422,
     /// 4:4:4: chroma planes are full width and full height.
     Yuv444,
+    /// 4:4:0: chroma planes are full width and half height.
+    Yuv440,
 }
 
 /// One decoded frame in display order, ready for the renderer.
@@ -36,12 +39,17 @@ pub struct VideoFrame {
     /// Bits per sample, luma and chroma.
     pub bit_depth: u8,
     pub chroma_format: ChromaFormat,
+    /// Matrix the samples were encoded with, from the bitstream
+    /// (H.264 SPS VUI / VP9 colour config) where signalled.
+    pub color_matrix: ColorMatrix,
+    /// True for full-range samples, false for studio (limited) range.
+    pub full_range: bool,
 }
 
 impl VideoFrame {
     pub fn chroma_width(&self) -> u32 {
         match self.chroma_format {
-            ChromaFormat::Yuv444 => self.width,
+            ChromaFormat::Yuv444 | ChromaFormat::Yuv440 => self.width,
             // Packed planes carry ceil(width / 2) samples, which
             // matters at odd widths (VP8/VP9).
             _ => self.width.div_ceil(2),
@@ -50,9 +58,15 @@ impl VideoFrame {
 
     pub fn chroma_height(&self) -> u32 {
         match self.chroma_format {
-            ChromaFormat::Yuv420 => self.height.div_ceil(2),
+            ChromaFormat::Yuv420 | ChromaFormat::Yuv440 => self.height.div_ceil(2),
             _ => self.height,
         }
+    }
+
+    /// Bytes per sample in the planes: 1 at 8 bits, 2 above.
+    #[allow(dead_code)] // used by the host check
+    pub fn bytes_per_sample(&self) -> usize {
+        if self.bit_depth > 8 { 2 } else { 1 }
     }
 }
 
@@ -115,6 +129,8 @@ struct H264Decoder {
     threads: usize,
     inner: ThreadedDecoder,
     ready: VecDeque<VideoFrame>,
+    color_matrix: ColorMatrix,
+    full_range: bool,
 }
 
 impl H264Decoder {
@@ -123,12 +139,32 @@ impl H264Decoder {
             .map_err(|error| format!("invalid avcC configuration: {error}"))?;
         let length_size = config.length_size;
         let inner = Self::start(&config, threads)?;
+        // Colour interpretation from the SPS VUI. Unspecified matrix
+        // keeps the historical BT.601 limited-range rendering.
+        let (color_matrix, full_range) = config
+            .sps_nals
+            .first()
+            .and_then(|nal| rust_h264::nal::parse_sps_info(nal).ok())
+            .map(|info| {
+                let matrix = match info.matrix {
+                    0 => ColorMatrix::Rgb,
+                    1 => ColorMatrix::Bt709,
+                    5 | 6 => ColorMatrix::Bt601,
+                    7 => ColorMatrix::Smpte240,
+                    9 | 10 => ColorMatrix::Bt2020,
+                    _ => ColorMatrix::Bt601,
+                };
+                (matrix, info.full_range)
+            })
+            .unwrap_or((ColorMatrix::Bt601, false));
         Ok(Self {
             avcc,
             length_size,
             threads,
             inner,
             ready: VecDeque::new(),
+            color_matrix,
+            full_range,
         })
     }
 
@@ -159,6 +195,8 @@ impl H264Decoder {
                     H264ChromaFormat::Yuv420 => ChromaFormat::Yuv420,
                     H264ChromaFormat::Yuv422 => ChromaFormat::Yuv422,
                 },
+                color_matrix: self.color_matrix,
+                full_range: self.full_range,
             });
         }
     }
@@ -235,23 +273,38 @@ impl Vp9Decoder {
     }
 }
 
-/// Copy a decoded VP9 picture into tightly packed 8-bit planes.
-/// 10/12-bit samples are shifted down to 8 bits until the renderer
-/// grows a native high-bit-depth path.
+/// Copy a decoded VP9 picture into tightly packed planes at its
+/// native bit depth: one byte per sample at 8 bits, two bytes
+/// little-endian at 10/12 bits. Colour space and range come from
+/// the keyframe colour config; unknown space falls back to BT.709
+/// for HD and BT.601 below, the usual container-less guess.
 fn convert_picture(picture: &vp9_mt::Picture) -> VideoFrame {
-    let shift = picture.bit_depth().saturating_sub(8);
+    let bit_depth = picture.bit_depth() as u8;
     let plane = |index: usize| {
         let (samples, stride) = picture.plane(index);
         let (width, height) = picture.plane_size(index);
-        let mut out = Vec::with_capacity(width * height);
+        let bytes = if bit_depth > 8 { 2 } else { 1 };
+        let mut out = Vec::with_capacity(width * height * bytes);
         for row in 0..height {
-            out.extend(
-                samples[row * stride..row * stride + width]
-                    .iter()
-                    .map(|sample| (sample >> shift).min(255) as u8),
-            );
+            let row = &samples[row * stride..row * stride + width];
+            if bit_depth > 8 {
+                for sample in row {
+                    out.extend_from_slice(&sample.to_le_bytes());
+                }
+            } else {
+                out.extend(row.iter().map(|sample| *sample as u8));
+            }
         }
         out
+    };
+    let color_matrix = match picture.color_space() {
+        1 | 3 => ColorMatrix::Bt601,
+        2 => ColorMatrix::Bt709,
+        4 => ColorMatrix::Smpte240,
+        5 => ColorMatrix::Bt2020,
+        7 => ColorMatrix::Rgb,
+        _ if picture.width() >= 1280 || picture.height() >= 720 => ColorMatrix::Bt709,
+        _ => ColorMatrix::Bt601,
     };
     VideoFrame {
         width: picture.width(),
@@ -260,12 +313,15 @@ fn convert_picture(picture: &vp9_mt::Picture) -> VideoFrame {
         u: plane(1),
         v: plane(2),
         pts_us: picture.pts.unwrap_or(0),
-        bit_depth: 8,
+        bit_depth,
         chroma_format: match picture.subsampling() {
             (1, 1) => ChromaFormat::Yuv420,
             (1, 0) => ChromaFormat::Yuv422,
+            (0, 1) => ChromaFormat::Yuv440,
             _ => ChromaFormat::Yuv444,
         },
+        color_matrix,
+        full_range: picture.full_range(),
     }
 }
 
@@ -351,6 +407,9 @@ impl VideoDecoder for Vp8Decoder {
                 pts_us: packet.pts_us,
                 bit_depth: 8,
                 chroma_format: ChromaFormat::Yuv420,
+                // VP8 carries no colour metadata in the bitstream.
+                color_matrix: ColorMatrix::Bt601,
+                full_range: false,
             });
         }
         Ok(())

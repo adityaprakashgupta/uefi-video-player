@@ -67,3 +67,79 @@ fn scale_matches_the_old_pixel_coordinates() {
         }
     }
 }
+
+use presentation::{ColorConverter, ColorMatrix};
+
+fn close(actual: (u8, u8, u8), expected: (i32, i32, i32), tol: i32) {
+    let a = [actual.0 as i32, actual.1 as i32, actual.2 as i32];
+    let e = [expected.0, expected.1, expected.2];
+    for i in 0..3 {
+        assert!((a[i] - e[i]).abs() <= tol, "{actual:?} vs {expected:?}");
+    }
+}
+
+#[test]
+fn bt601_limited_8bit_matches_legacy_formula_exactly() {
+    let c = ColorConverter::new(8, ColorMatrix::Bt601, false);
+    for (y, u, v) in [(16, 128, 128), (235, 128, 128), (81, 90, 240), (145, 54, 34), (41, 240, 110), (200, 30, 200)] {
+        let (cc, d, e) = (y - 16, u - 128, v - 128);
+        let legacy = (
+            ((298 * cc + 409 * e + 128) >> 8).clamp(0, 255) as u8,
+            ((298 * cc - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8,
+            ((298 * cc + 516 * d + 128) >> 8).clamp(0, 255) as u8,
+        );
+        assert_eq!(c.convert(y, u, v), legacy);
+    }
+}
+
+#[test]
+fn bt709_limited_primaries_and_grey() {
+    let c = ColorConverter::new(8, ColorMatrix::Bt709, false);
+    // Studio-range BT.709 encodings of pure red/green/blue and grey.
+    close(c.convert(63, 102, 240), (255, 0, 0), 3);
+    close(c.convert(173, 42, 26), (0, 255, 0), 3);
+    close(c.convert(32, 240, 118), (0, 0, 255), 3);
+    close(c.convert(126, 128, 128), (128, 128, 128), 2);
+    close(c.convert(16, 128, 128), (0, 0, 0), 1);
+    close(c.convert(235, 128, 128), (255, 255, 255), 1);
+}
+
+#[test]
+fn high_bit_depth_scales_like_8bit() {
+    // Same BT.709 red at 10 and 12 bits (samples x4 / x16).
+    let c10 = ColorConverter::new(10, ColorMatrix::Bt709, false);
+    close(c10.convert(63 * 4, 102 * 4, 240 * 4), (255, 0, 0), 3);
+    close(c10.convert(64, 512, 512), (0, 0, 0), 1);
+    close(c10.convert(940, 512, 512), (255, 255, 255), 1);
+    let c12 = ColorConverter::new(12, ColorMatrix::Bt709, false);
+    close(c12.convert(63 * 16, 102 * 16, 240 * 16), (255, 0, 0), 3);
+    close(c12.convert(256, 2048, 2048), (0, 0, 0), 1);
+    // 10-bit BT.601 limited grey ramp endpoints.
+    let c = ColorConverter::new(10, ColorMatrix::Bt601, false);
+    close(c.convert(64, 512, 512), (0, 0, 0), 1);
+    close(c.convert(940, 512, 512), (255, 255, 255), 1);
+}
+
+#[test]
+fn full_range_and_bt2020() {
+    // Full-range BT.709 red: Y=54, U=99, V=255 (approx).
+    let c = ColorConverter::new(8, ColorMatrix::Bt709, true);
+    close(c.convert(54, 99, 255), (255, 0, 0), 4);
+    close(c.convert(0, 128, 128), (0, 0, 0), 1);
+    close(c.convert(255, 128, 128), (255, 255, 255), 1);
+    // Limited BT.2020 red: Y=74, U=97, V=240 (approx).
+    let c = ColorConverter::new(8, ColorMatrix::Bt2020, false);
+    close(c.convert(74, 97, 240), (255, 0, 0), 4);
+    // 10-bit full-range BT.2020 white/black.
+    let c = ColorConverter::new(10, ColorMatrix::Bt2020, true);
+    close(c.convert(1023, 512, 512), (255, 255, 255), 1);
+    close(c.convert(0, 512, 512), (0, 0, 0), 1);
+}
+
+#[test]
+fn rgb_planes_pass_through_scaled() {
+    let c = ColorConverter::new(8, ColorMatrix::Rgb, true);
+    assert_eq!(c.convert(10, 20, 30), (30, 10, 20));
+    let c = ColorConverter::new(10, ColorMatrix::Rgb, true);
+    assert_eq!(c.convert(1023, 0, 512), (128, 255, 0));
+}
