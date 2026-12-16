@@ -1,0 +1,6 @@
+[package]
+name = "amr-nb"
+version = "0.2.4"
+edition = "2024"
+license = "Apache-2.0"
+description = "Pure-Rust AMR-NB decoder, vendored and patched for no_std UEFI"

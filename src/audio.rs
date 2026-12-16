@@ -116,6 +116,13 @@ fn make_decoder(codec: &AudioCodec) -> Result<Box<dyn AudioDecoder>, String> {
             )?)
         }
         AudioCodec::Ac3 => Box::new(Ac3Adapter::new()),
+        AudioCodec::Dts => Box::new(DtsAdapter::new()),
+        AudioCodec::AmrNb => Box::new(AmrAdapter::new(false)),
+        AudioCodec::AmrWb => Box::new(AmrAdapter::new(true)),
+        AudioCodec::TrueHd => Box::new(TrueHdAdapter::default()),
+        AudioCodec::Wma { version, sample_rate, channels, bit_rate, extra_data } => {
+            Box::new(WmaAdapter::new(*version, *sample_rate, *channels, *bit_rate, extra_data.clone())?)
+        }
         AudioCodec::Mp3 => Box::new(NanoaudioAdapter::new(NanoaudioKind::Mp3)),
         AudioCodec::Opus {
             channels,
@@ -311,6 +318,236 @@ impl AudioDecoder for Ac3Adapter {
         if self.decoded_packets == 0 {
             return Err(format!("AC-3 decode failed: {}", self.last_error));
         }
+        Ok(())
+    }
+}
+
+/// Adapter for the vendored DTS Core decoder. It returns interleaved
+/// i16 at the stream's native rate and channel count (LFE trailing);
+/// the caller downmixes and resamples. A failed packet becomes 512
+/// frames of silence per channel to keep sync.
+struct DtsAdapter {
+    decoder: oxideav_dts::DtsDecoder,
+    sample_rate: u32,
+    channels: usize,
+    decoded_packets: usize,
+    last_error: String,
+}
+
+impl DtsAdapter {
+    fn new() -> Self {
+        Self {
+            decoder: oxideav_dts::DtsDecoder::new(),
+            sample_rate: OUTPUT_SAMPLE_RATE,
+            channels: OUTPUT_CHANNELS,
+            decoded_packets: 0,
+            last_error: String::new(),
+        }
+    }
+}
+
+impl AudioDecoder for DtsAdapter {
+    fn sample_rate(&self) -> u32 { self.sample_rate }
+    fn channels(&self) -> usize { self.channels }
+    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
+        match self.decoder.decode_packet(&packet.data) {
+            Ok((decoded, rate, channels)) => {
+                self.decoded_packets += 1;
+                self.sample_rate = rate;
+                self.channels = channels.max(1);
+                output.extend_from_slice(&decoded);
+            }
+            Err(error) => {
+                self.last_error = error;
+                output.resize(output.len() + 512 * self.channels, 0);
+            }
+        }
+        Ok(())
+    }
+    fn finish(&mut self, _output: &mut Vec<i16>) -> Result<(), String> {
+        if self.decoded_packets == 0 {
+            return Err(format!("DTS decode failed: {}", self.last_error));
+        }
+        Ok(())
+    }
+}
+
+/// Adapter for the vendored AMR-NB/AMR-WB speech decoders. Container
+/// packets carry RFC 4867 storage frames, so packets are buffered
+/// and decoded in one pass from `finish` behind the storage magic.
+/// Output is mono i16 at 8 kHz (NB) or 16 kHz (WB); the caller
+/// duplicates and resamples.
+struct AmrAdapter {
+    wideband: bool,
+    packets: Vec<Packet>,
+    decoded: bool,
+}
+
+impl AmrAdapter {
+    fn new(wideband: bool) -> Self {
+        Self { wideband, packets: Vec::new(), decoded: false }
+    }
+}
+
+impl AudioDecoder for AmrAdapter {
+    fn sample_rate(&self) -> u32 { if self.wideband { 16_000 } else { 8_000 } }
+    fn channels(&self) -> usize { 1 }
+    fn decode_packet(&mut self, packet: &Packet, _output: &mut Vec<i16>) -> Result<(), String> {
+        self.packets.push(packet.clone());
+        Ok(())
+    }
+    fn finish(&mut self, output: &mut Vec<i16>) -> Result<(), String> {
+        let mut stream = Vec::from(if self.wideband { &b"#!AMR-WB\n"[..] } else { &b"#!AMR\n"[..] });
+        for packet in &self.packets {
+            stream.extend_from_slice(&packet.data);
+        }
+        if self.wideband {
+            let mut decoder = amr_wb::Decoder::new();
+            let frames = amr_wb::rfc4867::read_storage(&stream)
+                .map_err(|e| format!("AMR-WB packet parse failed: {e}"))?;
+            for frame in frames {
+                let mut samples = [0i16; amr_wb::L_FRAME];
+                match frame {
+                    Ok(f) => {
+                        decoder.decode(f.frame_type, f.mode, &f.bits, &mut samples);
+                        self.decoded = true;
+                    }
+                    Err(_) => decoder.decode(
+                        amr_wb::RxFrameType::NoData,
+                        amr_wb::Mode::MD66,
+                        &[0; amr_wb::MAX_SERIAL_SIZE],
+                        &mut samples,
+                    ),
+                }
+                output.extend_from_slice(&samples);
+            }
+        } else {
+            let mut decoder = amr_nb::Decoder::new();
+            let frames = amr_nb::rfc4867::read_storage(&stream)
+                .map_err(|e| format!("AMR-NB packet parse failed: {e}"))?;
+            for frame in frames {
+                let mut samples = [0i16; amr_nb::L_FRAME];
+                match frame {
+                    Ok(f) => {
+                        decoder.decode(f.frame_type, f.mode, &f.bits, &mut samples);
+                        self.decoded = true;
+                    }
+                    Err(_) => decoder.decode(
+                        amr_nb::RxFrameType::NoData,
+                        amr_nb::Mode::MR475,
+                        &[0; amr_nb::MAX_SERIAL_SIZE],
+                        &mut samples,
+                    ),
+                }
+                output.extend_from_slice(&samples);
+            }
+        }
+        if !self.decoded {
+            return Err(String::from("AMR decode failed: no frames decoded"));
+        }
+        Ok(())
+    }
+}
+
+/// Adapter for the vendored WMA v1/v2 decoder. Output frames are
+/// interleaved f32 at the native rate and channel count; the caller
+/// downmixes and resamples. The bit reservoir holds each packet
+/// until its successor arrives, so `finish` flushes the tail.
+struct WmaAdapter {
+    decoder: oxideav_wma::WmaDecoder,
+    sample_rate: u32,
+    channels: usize,
+    decoded_frames: usize,
+}
+
+impl WmaAdapter {
+    fn new(version: u8, sample_rate: u32, channels: u8, bit_rate: u32, extra_data: Vec<u8>) -> Result<Self, String> {
+        let version = if version == 1 { oxideav_wma::Version::V1 } else { oxideav_wma::Version::V2 };
+        Ok(Self {
+            decoder: oxideav_wma::WmaDecoder::new(version, sample_rate, channels, bit_rate, extra_data)
+                .map_err(|e| format!("WMA decoder setup failed: {e}"))?,
+            sample_rate,
+            channels: usize::from(channels.max(1)),
+            decoded_frames: 0,
+        })
+    }
+    fn drain(&mut self, output: &mut Vec<i16>) {
+        while let Some(frame) = self.decoder.receive_frame() {
+            self.decoded_frames += 1;
+            output.extend(frame.iter().map(|s| float_to_i16(*s)));
+        }
+    }
+}
+
+impl AudioDecoder for WmaAdapter {
+    fn sample_rate(&self) -> u32 { self.sample_rate }
+    fn channels(&self) -> usize { self.channels }
+    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
+        self.decoder.send_packet(&packet.data)
+            .map_err(|e| format!("WMA decode failed: {e}"))?;
+        self.drain(output);
+        Ok(())
+    }
+    fn finish(&mut self, output: &mut Vec<i16>) -> Result<(), String> {
+        self.decoder.flush();
+        self.drain(output);
+        if self.decoded_frames == 0 {
+            return Err(String::from("WMA decode failed: no frames decoded"));
+        }
+        Ok(())
+    }
+}
+
+/// Adapter for the vendored TrueHD decoder. Packets are buffered
+/// and run through the extractor, parser and decoder in `finish`;
+/// the widest presentation that decodes wins, and the central
+/// converter downmixes it to stereo. PCM is 24-bit in i32 rows.
+#[derive(Default)]
+struct TrueHdAdapter {
+    data: Vec<u8>,
+}
+
+impl AudioDecoder for TrueHdAdapter {
+    fn sample_rate(&self) -> u32 { 48_000 }
+    fn channels(&self) -> usize { 2 }
+    fn decode_packet(&mut self, packet: &Packet, _output: &mut Vec<i16>) -> Result<(), String> {
+        self.data.extend_from_slice(&packet.data);
+        Ok(())
+    }
+    fn finish(&mut self, output: &mut Vec<i16>) -> Result<(), String> {
+        use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
+        let mut extractor = Extractor::default();
+        extractor.push_bytes(&self.data);
+        let mut parser = Parser::default();
+        let mut decoder = Decoder::default();
+        let mut native: Vec<i16> = Vec::new();
+        let mut rate = 48_000u32;
+        let mut channels = 2usize;
+        while let Some(Ok(frame)) = extractor.next() {
+            let Ok(access_unit) = parser.parse(&frame) else { continue };
+            // Widest presentation first: 16ch, 8ch, 6ch, then 2ch.
+            let mut decoded = None;
+            for presentation in (0..4).rev() {
+                if let Ok(d) = decoder.decode_presentation(&access_unit, presentation) {
+                    if d.channel_count > 0 && d.sample_length > 0 {
+                        decoded = Some(d);
+                        break;
+                    }
+                }
+            }
+            let Some(d) = decoded else { continue };
+            rate = d.sampling_frequency;
+            channels = d.channel_count;
+            for row in d.pcm_data.iter().take(d.sample_length) {
+                for ch in 0..channels.min(16) {
+                    native.push((row[ch] >> 8).clamp(-32_768, 32_767) as i16);
+                }
+            }
+        }
+        if native.is_empty() {
+            return Err(String::from("TrueHD decode failed: no frames decoded"));
+        }
+        output.extend(convert_to_stereo_48k(&native, rate, channels));
         Ok(())
     }
 }

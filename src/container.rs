@@ -187,6 +187,31 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
                 description.push_str(" + AC-3");
             }
             SampleEntry::Unknown(unknown)
+                if audio_track.is_none()
+                    && matches!(
+                        unknown.box_type.as_bytes(),
+                        b"dtsc" | b"dtse" | b"dtsh" | b"dtsl" | b"dts-" | b"dts+"
+                    ) =>
+            {
+                audio_track = Some(*track_id);
+                audio_codec = Some(AudioCodec::Dts);
+                description.push_str(" + DTS");
+            }
+            SampleEntry::Unknown(unknown)
+                if audio_track.is_none() && unknown.box_type.as_bytes() == b"samr" =>
+            {
+                audio_track = Some(*track_id);
+                audio_codec = Some(AudioCodec::AmrNb);
+                description.push_str(" + AMR-NB");
+            }
+            SampleEntry::Unknown(unknown)
+                if audio_track.is_none() && unknown.box_type.as_bytes() == b"sawb" =>
+            {
+                audio_track = Some(*track_id);
+                audio_codec = Some(AudioCodec::AmrWb);
+                description.push_str(" + AMR-WB");
+            }
+            SampleEntry::Unknown(unknown)
                 if audio_track.is_none() && unknown.box_type.as_bytes() == b"ec-3" =>
             {
                 audio_track = Some(*track_id);
@@ -435,6 +460,9 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
                 }
             }
             "A_AC3" => Some(AudioCodec::Ac3),
+            "A_DTS" => Some(AudioCodec::Dts),
+            "A_TRUEHD" => Some(AudioCodec::TrueHd),
+            "A_MS/ACM" => wma_from_waveformatex(&track.codec_private),
             "A_EAC3" => Some(AudioCodec::Unsupported(String::from(
                 "E-AC-3 audio is not supported, only base AC-3",
             ))),
@@ -537,6 +565,38 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
     };
     media.finish();
     Ok(media)
+}
+
+/// Parse a WAVEFORMATEX block (Matroska `A_MS/ACM` CodecPrivate)
+/// into a WMA codec, when the format tag is WMA v1/v2.
+fn wma_from_waveformatex(private: &[u8]) -> Option<AudioCodec> {
+    if private.len() < 18 {
+        return Some(AudioCodec::Unsupported(String::from(
+            "MKV A_MS/ACM track has no WAVEFORMATEX CodecPrivate",
+        )));
+    }
+    let tag = u16::from_le_bytes([private[0], private[1]]);
+    let version = match tag {
+        0x0160 => 1,
+        0x0161 => 2,
+        _ => {
+            return Some(AudioCodec::Unsupported(format!(
+                "MKV A_MS/ACM format tag 0x{tag:04x} is not supported"
+            )))
+        }
+    };
+    let channels = u16::from_le_bytes([private[2], private[3]]) as u8;
+    let sample_rate = u32::from_le_bytes([private[4], private[5], private[6], private[7]]);
+    let avg_bytes = u32::from_le_bytes([private[8], private[9], private[10], private[11]]);
+    let extra_size = usize::from(u16::from_le_bytes([private[16], private[17]]));
+    let extra_data = private[18..18 + extra_size.min(private.len() - 18)].to_vec();
+    Some(AudioCodec::Wma {
+        version,
+        sample_rate,
+        channels,
+        bit_rate: avg_bytes.saturating_mul(8),
+        extra_data,
+    })
 }
 
 /// Extract the ALAC magic cookie from an MP4 `alac` sample entry payload.
@@ -796,6 +856,19 @@ fn demux_avi(data: &[u8]) -> Result<Media, String> {
             let (codec, name) = match format_tag {
                 0x0055 | 0x0050 => (AudioCodec::Mp3, "MP3"),
                 0x2000 => (AudioCodec::Ac3, "AC-3"),
+                0x2001 => (AudioCodec::Dts, "DTS"),
+                0x7361 => (AudioCodec::AmrNb, "AMR-NB"),
+                0x7362 => (AudioCodec::AmrWb, "AMR-WB"),
+                0x0160 | 0x0161 => (
+                    AudioCodec::Wma {
+                        version: if format_tag == 0x0160 { 1 } else { 2 },
+                        sample_rate,
+                        channels,
+                        bit_rate: u32le(&stream.strf, 8).saturating_mul(8),
+                        extra_data: extra,
+                    },
+                    "WMA",
+                ),
                 0x00ff | 0x706d if extra.len() >= 2 => {
                     (AudioCodec::Aac { extra_data: extra }, "AAC")
                 }

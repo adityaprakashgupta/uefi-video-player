@@ -1,0 +1,9 @@
+[package]
+name = "oxideav-dts"
+version = "0.0.5"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust DTS Core audio decoder, vendored and patched for no_std UEFI"
+
+[dependencies]
+libm = "0.2"
