@@ -3,8 +3,7 @@ target/
 *.iso
 *.zip
 *.efi
-VIDEO*.MP4
-USB/
-usb-backup-v22/
-EFI/
-*.LOG
+*.mp4
+*.mkv
+*.webm
+*.log
