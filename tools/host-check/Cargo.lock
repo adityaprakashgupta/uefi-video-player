@@ -56,6 +56,8 @@ dependencies = [
  "rust_h264",
  "shiguredo_mp4",
  "symphonia-codec-aac",
+ "symphonia-codec-alac",
+ "symphonia-codec-vorbis",
  "symphonia-core",
  "wide",
 ]
@@ -203,6 +205,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia-codec-alac"
+version = "0.5.5"
+dependencies = [
+ "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-vorbis"
+version = "0.5.5"
+dependencies = [
+ "log",
+ "symphonia-core",
+ "symphonia-utils-xiph",
+]
+
+[[package]]
 name = "symphonia-core"
 version = "0.5.5"
 dependencies = [
@@ -212,6 +231,13 @@ dependencies = [
  "lazy_static",
  "libm",
  "log",
+]
+
+[[package]]
+name = "symphonia-utils-xiph"
+version = "0.5.5"
+dependencies = [
+ "symphonia-core",
 ]
 
 [[package]]

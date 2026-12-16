@@ -22,6 +22,15 @@ pub enum AudioCodec {
         /// Matroska CodecPrivate element.
         extra_data: Vec<u8>,
     },
+    Vorbis {
+        /// Identification and setup headers concatenated, as the
+        /// Symphonia Vorbis decoder expects them in extra data.
+        extra_data: Vec<u8>,
+    },
+    Alac {
+        /// ALAC magic cookie (24 or 48 bytes).
+        extra_data: Vec<u8>,
+    },
     Opus {
         channels: u8,
         pre_skip: u16,
