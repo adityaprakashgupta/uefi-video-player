@@ -162,6 +162,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oximedia-vp8"
+version = "0.2.1"
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -372,6 +376,7 @@ dependencies = [
  "nanoaudio-mp3",
  "nanoaudio-opus",
  "oxideav-ac3",
+ "oximedia-vp8",
  "rust_h264",
  "shiguredo_mp4",
  "symphonia-codec-aac",

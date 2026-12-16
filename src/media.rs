@@ -63,6 +63,9 @@ pub enum VideoCodec {
     /// VP9. The bitstream carries its own configuration in keyframe
     /// headers, so no codec-private data is needed.
     Vp9,
+    /// VP8. Like VP9, the bitstream carries its own configuration
+    /// in keyframe headers, so no codec-private data is needed.
+    Vp8,
 }
 
 #[derive(Clone, Debug)]

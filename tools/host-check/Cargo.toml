@@ -19,3 +19,4 @@ symphonia-codec-vorbis = { path = "../../vendor/symphonia-codec-vorbis" }
 symphonia-codec-alac = { path = "../../vendor/symphonia-codec-alac" }
 oxideav-ac3 = { path = "../../vendor/oxideav-ac3" }
 vp9-mt = { path = "../../vendor/vp9-mt" }
+oximedia-vp8 = { path = "../../vendor/oximedia-vp8" }

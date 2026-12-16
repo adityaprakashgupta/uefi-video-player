@@ -33,8 +33,13 @@ oxideav-ac3 = { path = "vendor/oxideav-ac3" }
 # jobs run on the MP Services executor instead of std threads.
 vp9-mt = { path = "vendor/vp9-mt" }
 
+# Vendored oximedia-codec 0.2.1 VP8 decoder (Apache-2.0) patched for
+# no_std UEFI: only the vp8::dec pipeline, no framework glue.
+oximedia-vp8 = { path = "vendor/oximedia-vp8" }
+
 [profile.release]
 opt-level = 2
 lto = false
 codegen-units = 16
 panic = "abort"
+

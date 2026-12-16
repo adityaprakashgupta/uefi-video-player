@@ -54,6 +54,7 @@ dependencies = [
  "nanoaudio-mp3",
  "nanoaudio-opus",
  "oxideav-ac3",
+ "oximedia-vp8",
  "rust_h264",
  "shiguredo_mp4",
  "symphonia-codec-aac",
@@ -163,6 +164,10 @@ version = "0.0.15"
 dependencies = [
  "libm",
 ]
+
+[[package]]
+name = "oximedia-vp8"
+version = "0.2.1"
 
 [[package]]
 name = "portable-atomic"
