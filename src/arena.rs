@@ -253,10 +253,45 @@ unsafe impl GlobalAlloc for ArenaAllocator {
         lock();
         // SAFETY: lock held.
         let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+        // Exact size class first, then split a larger free block
+        // (buddy-style halving, remainders go back on their free
+        // lists). Without splitting, freed blocks of the wrong class
+        // are unusable and the bump chunk drains until AP allocations
+        // fail: a 1080p luma plane is a 4 MiB class block, and the
+        // prefill peak (frame queue + reorder buffer + in-flight
+        // pictures + DPB + per-slice backup clones) holds dozens of
+        // them at once. An AP allocation failure panics that core in
+        // hlt, its picture rows never publish, every dependent
+        // picture waits forever, and the BSP hangs in decode-fill
+        // with the first frame frozen and audio still pumping.
+        let split = if state.free[index] == 0 {
+            let mut found = 0usize;
+            for larger in index + 1..BUCKETS {
+                if state.free[larger] != 0 {
+                    let block = state.free[larger];
+                    state.free[larger] = unsafe { *(block as *const usize) };
+                    let mut block_size = 16usize << larger;
+                    while block_size > size {
+                        block_size /= 2;
+                        let rest = block + block_size;
+                        let rest_index = bucket(block_size);
+                        unsafe { *(rest as *mut usize) = state.free[rest_index] };
+                        state.free[rest_index] = rest;
+                    }
+                    found = block;
+                    break;
+                }
+            }
+            found
+        } else {
+            0
+        };
         let ptr = if state.free[index] != 0 {
             let ptr = state.free[index];
             state.free[index] = unsafe { *(ptr as *const usize) };
             ptr
+        } else if split != 0 {
+            split
         } else {
             if state.bump_end - state.bump < size && !refill(state) {
                 state.alloc_failures += 1;

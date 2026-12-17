@@ -617,7 +617,14 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        arena::prewarm(4);
+        // Ten chunks (640 MiB) of reserve, topped up here after the
+        // file and PCM are already in RAM. Four chunks starved the
+        // second picker play of the 1080p original: since the large
+        // threshold rose to 8 MiB, luma planes (4 MiB class) come
+        // from the arena, and the prefill peak drained the reserve,
+        // an AP allocation failed and panicked that core, and the
+        // BSP hung waiting for picture rows that never publish.
+        arena::prewarm(10);
         let workers = mp::Workers::start();
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
@@ -942,6 +949,10 @@ fn play_video(
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
     while frame_queue.len() < 16 && packet_index < video_packets.len() {
+        // BSP tops the arena reserve up between packets: AP decode
+        // workers cannot call Boot Services to refill it themselves,
+        // and an AP allocation failure deadlocks the picture pipeline.
+        arena::prewarm(6);
         decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue)?;
         packet_index += 1;
     }
@@ -1226,6 +1237,9 @@ fn play_video(
                 continue 'playback;
             }
         }
+        // Keep the arena reserve topped up from the BSP before
+        // submitting more decode work (see prefill loop).
+        arena::prewarm(6);
         while frame_queue.len() < 16 && packet_index < video_packets.len() {
             let decode_t0 = rdtsc();
             if let Err(error) = decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue) {
@@ -1312,11 +1326,13 @@ fn play_video(
         }
         if let Some(source) = log {
             if now >= next_log_us {
+                let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_reserve_chunks={} arena_bump_kib={} arena_alloc_failures={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
-                    decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000
+                    decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000,
+                    arena.reserve_chunks, arena.bump_remaining / 1024, arena.alloc_failures
                 );
                 if append_audio_log(source, &line).is_none() {
                     log = None;
