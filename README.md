@@ -39,7 +39,7 @@ Helper scripts are in `tools/convert-video.sh` and `tools/convert-video.ps1`.
 
 1. Format a USB partition as FAT32.
 2. Copy the built EFI binary to `EFI/BOOT/BOOTX64.EFI` on that partition.
-3. Copy your video to `VIDEO.MP4` (or `VIDEO.MKV` / `VIDEO.WEBM`) in the root of the partition or in `EFI/BOOT/`.
+3. Copy video files (MP4/MKV/WEBM/AVI) to the root of the partition or a `TEST` folder. With more than one file, a picker lets you choose with Up/Down and Enter; playback returns to the picker when it ends or you press Esc. A single file plays directly.
 4. Disable Secure Boot in firmware setup, since the binary is unsigned, and boot from the USB drive.
 5. Re-enable Secure Boot afterwards.
 
@@ -63,7 +63,7 @@ Create a VM with type Other / Other 64-bit, at least 2048 MB RAM, EFI enabled, S
 | Right / Left | Seek +10s / -10s |
 | Up / Down | Volume up / down |
 | M | Mute |
-| Esc | Stop |
+| Esc | Stop, back to file picker |
 
 ## Building
 

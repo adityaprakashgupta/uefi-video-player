@@ -13,7 +13,7 @@ mod mp;
 mod presentation;
 mod video;
 
-use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, format, string::{String, ToString}, vec, vec::Vec};
 use core::arch::asm;
 use core::time::Duration;
 
@@ -23,7 +23,7 @@ use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, Pixe
 use uefi::proto::console::text::{Input, Key, ScanCode};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, FileType};
 use uefi::proto::media::fs::SimpleFileSystem;
-use uefi::{cstr16, CStr16};
+use uefi::{cstr16, CStr16, CString16};
 
 use ac97::Ac97;
 use hda::Hda;
@@ -31,20 +31,6 @@ use media::{Media, PacketKind};
 use video::{ChromaFormat, VideoFrame};
 
 const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
-const VIDEO_PATHS: &[&CStr16] = &[
-    cstr16!("VIDEO.MP4"),
-    cstr16!("VIDEO.MKV"),
-    cstr16!("VIDEO.WEBM"),
-    cstr16!("VIDEO.AVI"),
-    cstr16!("video.mp4"),
-    cstr16!("video.mkv"),
-    cstr16!("video.webm"),
-    cstr16!("video.avi"),
-    cstr16!("EFI\\BOOT\\VIDEO.MP4"),
-    cstr16!("EFI\\BOOT\\VIDEO.MKV"),
-    cstr16!("EFI\\BOOT\\VIDEO.WEBM"),
-    cstr16!("EFI\\BOOT\\VIDEO.AVI"),
-];
 
 #[entry]
 fn main() -> Status {
@@ -54,13 +40,13 @@ fn main() -> Status {
     }
     uefi::println!("UEFI Video Player - BUILD v37 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
     uefi::println!("[v37] entry ok, SSE enable ok");
-    uefi::println!("Looking for VIDEO.MP4, VIDEO.MKV, VIDEO.WEBM or VIDEO.AVI on a FAT filesystem...");
+    uefi::println!("Scanning FAT filesystems for video files (root and TEST folder)...");
     match run() {
         Ok(()) => Status::SUCCESS,
         Err(message) => {
             uefi::println!("Error: {message}");
             uefi::println!(
-                "Put VIDEO.MP4, VIDEO.MKV, VIDEO.WEBM or VIDEO.AVI beside BOOTX64.EFI or in the filesystem root."
+                "Put MP4/MKV/WEBM/AVI files in the filesystem root or a TEST folder."
             );
             boot::stall(Duration::from_secs(10));
             Status::ABORTED
@@ -150,8 +136,96 @@ impl AudioDevice {
     }
 }
 
+struct VideoFile {
+    display: String,
+    path: String,
+    size: u64,
+    source: Handle,
+}
+
 fn run() -> Result<(), String> {
-    let (filename, data, source) = load_runtime_video()?;
+    let files = scan_video_files();
+    if files.is_empty() {
+        return Err(String::from(
+            "no MP4/MKV/WEBM/AVI file found in filesystem root or TEST folder",
+        ));
+    }
+    if files.len() == 1 {
+        // Single file: original behaviour, play it directly.
+        return play_file(&files[0], 8);
+    }
+    let mut selected = 0usize;
+    loop {
+        match pick_file(&files, &mut selected) {
+            Some(index) => {
+                let file = &files[index];
+                let _ = append_audio_log(
+                    file.source,
+                    &format!("\n=== PLAY {} ({} bytes) ===\n", file.display, file.size),
+                );
+                if let Err(message) = play_file(file, 1) {
+                    uefi::println!("Error playing {}: {message}", file.display);
+                    let _ = append_audio_log(
+                        file.source,
+                        &format!("play error {}: {message}\n", file.display),
+                    );
+                    boot::stall(Duration::from_secs(3));
+                }
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+/// Arrow-key file picker. Returns the chosen index, or None on Esc.
+/// `selected` keeps the cursor position between plays.
+fn pick_file(files: &[VideoFile], selected: &mut usize) -> Option<usize> {
+    let mut keyboard = boot::get_handle_for_protocol::<Input>()
+        .ok()
+        .and_then(|handle| boot::open_protocol_exclusive::<Input>(handle).ok())?;
+    const PAGE: usize = 18;
+    let draw = |selected: usize| {
+        uefi::system::with_stdout(|stdout| {
+            let _ = stdout.clear();
+        });
+        uefi::println!("UEFI Video Player - select a file");
+        uefi::println!("Up/Down: move | Enter: play | Esc: exit");
+        uefi::println!();
+        let start = selected.saturating_sub(PAGE - 1).min(files.len().saturating_sub(PAGE));
+        for (index, file) in files.iter().enumerate().skip(start).take(PAGE) {
+            let cursor = if index == selected { ">" } else { " " };
+            uefi::println!(
+                "{cursor} {:<40} {:>8.1} MB",
+                file.display,
+                file.size as f64 / 1_000_000.0
+            );
+        }
+        uefi::println!();
+        uefi::println!("{} file(s)", files.len());
+    };
+    draw(*selected);
+    loop {
+        match keyboard.read_key() {
+            Ok(Some(Key::Special(ScanCode::ESCAPE))) => return None,
+            Ok(Some(Key::Special(ScanCode::UP))) => {
+                *selected = selected.checked_sub(1).unwrap_or(files.len() - 1);
+                draw(*selected);
+            }
+            Ok(Some(Key::Special(ScanCode::DOWN))) => {
+                *selected = (*selected + 1) % files.len();
+                draw(*selected);
+            }
+            Ok(Some(Key::Printable(ch))) => match char::from(ch) {
+                '\r' | '\n' => return Some(*selected),
+                _ => {}
+            },
+            _ => boot::stall(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn play_file(file: &VideoFile, start_delay_secs: u64) -> Result<(), String> {
+    let (filename, data, source) = load_video_file(file)?;
     let file_bytes = data.len();
     uefi::println!("Loaded {filename}: {file_bytes} bytes");
     marker(source, "[v37] demux start");
@@ -226,9 +300,9 @@ fn run() -> Result<(), String> {
         uefi::println!("Playback diagnostics saved to HDA37.LOG");
     }
     marker(source, "[v37] playback start (arena prewarm + MP inside)");
-    uefi::println!("Starting playback in 8 seconds.");
+    uefi::println!("Starting playback in {start_delay_secs} seconds.");
     uefi::println!("Controls: Space/P play-pause | Left/Right seek -/+10s | Up/Down volume | M mute | Esc stop");
-    boot::stall(Duration::from_secs(8));
+    boot::stall(Duration::from_secs(start_delay_secs));
     let result = play_video(&media, audio_device.as_mut(), logging.then_some(source));
     if logging {
         if let Err(error) = &result {
@@ -274,51 +348,139 @@ fn append_audio_log(source: Handle, message: &str) -> Option<()> {
     log.flush().ok()
 }
 
-fn load_runtime_video() -> Result<(String, Vec<u8>, Handle), String> {
-    let handles = boot::locate_handle_buffer(SearchType::from_proto::<SimpleFileSystem>())
-        .map_err(|error| format!("no FAT filesystem found: {error:?}"))?;
+fn is_video_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".mp4", ".mkv", ".webm", ".avi"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Scan every FAT filesystem root and its TEST folder for video files.
+fn scan_video_files() -> Vec<VideoFile> {
+    let mut files: Vec<VideoFile> = Vec::new();
+    let Ok(handles) = boot::locate_handle_buffer(SearchType::from_proto::<SimpleFileSystem>())
+    else {
+        return files;
+    };
     for handle in handles.iter() {
-        let Ok(mut filesystem) = boot::open_protocol_exclusive::<SimpleFileSystem>(*handle) else {
+        let Ok(mut filesystem) = boot::open_protocol_exclusive::<SimpleFileSystem>(*handle)
+        else {
             continue;
         };
         let Ok(mut root) = filesystem.open_volume() else {
             continue;
         };
-        for path in VIDEO_PATHS {
-            let Ok(file_handle) = root.open(path, FileMode::Read, FileAttribute::empty()) else {
-                continue;
-            };
-            let Ok(FileType::Regular(mut file)) = file_handle.into_type() else {
-                continue;
-            };
-            let Ok(info) = file.get_boxed_info::<FileInfo>() else {
-                continue;
-            };
-            let size = info.file_size();
-            if size == 0 || size > MAX_VIDEO_BYTES {
-                return Err(format!(
-                    "{} is {size} bytes; supported runtime file size is 1..={MAX_VIDEO_BYTES} bytes",
-                    path
-                ));
-            }
-            let mut data = vec![0u8; size as usize];
-            let mut offset = 0usize;
-            while offset < data.len() {
-                let read = file
-                    .read(&mut data[offset..])
-                    .map_err(|error| format!("failed reading {path}: {error:?}"))?;
-                if read == 0 {
-                    break;
+        // Root entries.
+        let mut dirs: Vec<(String, uefi::proto::media::file::Directory)> = Vec::new();
+        // Collect root listing first, then TEST listing, because opening
+        // TEST needs the root handle again.
+        let mut root_entries: Vec<(String, u64, bool)> = Vec::new();
+        loop {
+            match root.read_entry_boxed() {
+                Ok(Some(info)) => {
+                    root_entries.push((
+                        info.file_name().to_string(),
+                        info.file_size(),
+                        info.is_directory(),
+                    ));
                 }
-                offset += read;
+                _ => break,
             }
-            data.truncate(offset);
-            if !data.is_empty() {
-                return Ok((format!("{path}"), data, *handle));
+        }
+        for (name, size, is_dir) in &root_entries {
+            if !is_dir && is_video_name(name) && *size > 0 && *size <= MAX_VIDEO_BYTES {
+                files.push(VideoFile {
+                    display: name.clone(),
+                    path: name.clone(),
+                    size: *size,
+                    source: *handle,
+                });
+            }
+        }
+        if root_entries
+            .iter()
+            .any(|(name, _, is_dir)| *is_dir && name.eq_ignore_ascii_case("TEST"))
+        {
+            if let Ok(test_handle) =
+                root.open(cstr16!("TEST"), FileMode::Read, FileAttribute::empty())
+            {
+                if let Ok(FileType::Dir(test_dir)) = test_handle.into_type() {
+dirs.push((String::from("TEST"), test_dir));
+                }
+            }
+        }
+        for (prefix, mut dir) in dirs {
+            loop {
+                match dir.read_entry_boxed() {
+                    Ok(Some(info)) => {
+                        let name = info.file_name().to_string();
+                        let size = info.file_size();
+                        if !info.is_directory()
+                            && is_video_name(&name)
+                            && size > 0
+                            && size <= MAX_VIDEO_BYTES
+                        {
+                            files.push(VideoFile {
+                                display: format!("{prefix}\\{name}"),
+                                path: format!("{prefix}\\{name}"),
+                                size,
+                                source: *handle,
+                            });
+                        }
+                    }
+                    _ => break,
+                }
             }
         }
     }
-    Err(String::from("VIDEO.MP4 / VIDEO.MKV was not found"))
+    files.sort_by(|a, b| a.display.to_ascii_lowercase().cmp(&b.display.to_ascii_lowercase()));
+    files.dedup_by(|a, b| a.source == b.source && a.path.eq_ignore_ascii_case(&b.path));
+    files
+}
+
+fn load_video_file(file: &VideoFile) -> Result<(String, Vec<u8>, Handle), String> {
+    let mut filesystem = boot::open_protocol_exclusive::<SimpleFileSystem>(file.source)
+        .map_err(|error| format!("could not open filesystem: {error:?}"))?;
+    let mut root = filesystem
+        .open_volume()
+        .map_err(|error| format!("could not open volume: {error:?}"))?;
+    let path = CString16::try_from(file.path.as_str())
+        .map_err(|_| format!("invalid path {}", file.path))?;
+    let file_handle = root
+        .open(&path, FileMode::Read, FileAttribute::empty())
+        .map_err(|error| format!("could not open {}: {error:?}", file.display))?;
+    let FileType::Regular(mut regular) = file_handle
+        .into_type()
+        .map_err(|error| format!("could not open {}: {error:?}", file.display))?
+    else {
+        return Err(format!("{} is not a regular file", file.display));
+    };
+    let size = regular
+        .get_boxed_info::<FileInfo>()
+        .map(|info| info.file_size())
+        .unwrap_or(file.size);
+    if size == 0 || size > MAX_VIDEO_BYTES {
+        return Err(format!(
+            "{} is {size} bytes; supported runtime file size is 1..={MAX_VIDEO_BYTES} bytes",
+            file.display
+        ));
+    }
+    let mut data = vec![0u8; size as usize];
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let read = regular
+            .read(&mut data[offset..])
+            .map_err(|error| format!("failed reading {}: {error:?}", file.display))?;
+        if read == 0 {
+            break;
+        }
+        offset += read;
+    }
+    data.truncate(offset);
+    if data.is_empty() {
+        return Err(format!("{} read as empty", file.display));
+    }
+    Ok((file.display.clone(), data, file.source))
 }
 
 struct Renderer {
@@ -1077,7 +1239,7 @@ fn play_video(
     }
     renderer.workers.stop();
     uefi::println!("Playback finished: {rendered} frames rendered, {skipped} skipped.");
-    boot::stall(Duration::from_secs(3));
+    boot::stall(Duration::from_secs(1));
     Ok(())
 }
 
