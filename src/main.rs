@@ -23,7 +23,7 @@ use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, Pixe
 use uefi::proto::console::text::{Key, ScanCode};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, FileType};
 use uefi::proto::media::fs::SimpleFileSystem;
-use uefi::{cstr16, CStr16, CString16};
+use uefi::{cstr16, CString16};
 
 use ac97::Ac97;
 use hda::Hda;
@@ -34,20 +34,23 @@ const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
 
 #[entry]
 fn main() -> Status {
-    let simd_mode = enable_sse_avx();
+    let _simd_mode = enable_sse_avx();
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v37 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
-    uefi::println!("[v37] entry ok, SSE enable ok");
-    uefi::println!("Scanning FAT filesystems for video files (root and TEST folder)...");
+    // Firmware arms a 5-minute watchdog before starting a boot option.
+    // A picker session plus a long video exceeds it, and expiry resets
+    // the machine mid-playback (video freezes, audio loops in the DMA
+    // ring, then Windows boots). Disable it for the whole session.
+    let _ = boot::set_watchdog_timer(0, 0x10000, None);
+    // Native GOP mode before the picker, so the picker itself is high
+    // resolution and playback never switches mode (no flash, no
+    // diagnostic text flashing between picker and video).
+    set_native_gop_mode();
     match run() {
         Ok(()) => Status::SUCCESS,
         Err(message) => {
             uefi::println!("Error: {message}");
-            uefi::println!(
-                "Put MP4/MKV/WEBM/AVI files in the filesystem root or a TEST folder."
-            );
             boot::stall(Duration::from_secs(10));
             Status::ABORTED
         }
@@ -152,25 +155,28 @@ fn run() -> Result<(), String> {
     }
     if files.len() == 1 {
         // Single file: original behaviour, play it directly.
-        return play_file(&files[0], 8);
+        return play_file(&files[0]);
     }
     let mut selected = 0usize;
+    let mut notice: Option<String> = None;
     loop {
-        match pick_file(&files, &mut selected) {
+        match pick_file(&files, &mut selected, notice.as_deref()) {
             Some(index) => {
                 let file = &files[index];
                 let _ = append_audio_log(
                     file.source,
                     &format!("\n=== PLAY {} ({} bytes) ===\n", file.display, file.size),
                 );
-                if let Err(message) = play_file(file, 1) {
-                    uefi::println!("Error playing {}: {message}", file.display);
-                    let _ = append_audio_log(
-                        file.source,
-                        &format!("play error {}: {message}\n", file.display),
-                    );
-                    boot::stall(Duration::from_secs(3));
-                }
+                notice = match play_file(file) {
+                    Ok(()) => None,
+                    Err(message) => {
+                        let _ = append_audio_log(
+                            file.source,
+                            &format!("play error {}: {message}\n", file.display),
+                        );
+                        Some(format!("Error playing {}: {message}", file.display))
+                    }
+                };
             }
             None => {
                 mp::shutdown();
@@ -189,7 +195,7 @@ fn read_key() -> Option<Key> {
     uefi::system::with_stdin(|stdin| stdin.read_key().ok().flatten())
 }
 
-fn pick_file(files: &[VideoFile], selected: &mut usize) -> Option<usize> {
+fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>) -> Option<usize> {
     // Drain keys queued during playback (including the Esc that stopped
     // it) so they cannot immediately exit the picker.
     while read_key().is_some() {}
@@ -210,8 +216,10 @@ fn pick_file(files: &[VideoFile], selected: &mut usize) -> Option<usize> {
                 file.size as f64 / 1_000_000.0
             );
         }
-        uefi::println!();
         uefi::println!("{} file(s)", files.len());
+        if let Some(notice) = notice {
+            uefi::println!("{notice}");
+        }
     };
     draw(*selected);
     loop {
@@ -234,37 +242,17 @@ fn pick_file(files: &[VideoFile], selected: &mut usize) -> Option<usize> {
     }
 }
 
-fn play_file(file: &VideoFile, start_delay_secs: u64) -> Result<(), String> {
+fn play_file(file: &VideoFile) -> Result<(), String> {
     let (filename, data, source) = load_video_file(file)?;
     let file_bytes = data.len();
-    uefi::println!("Loaded {filename}: {file_bytes} bytes");
     marker(source, "[v37] demux start");
     let media = container::demux(&data, &filename)?;
     marker(source, "[v37] demux done");
     drop(data);
-    uefi::println!(
-        "{} | {} packets | {:.1} seconds",
-        media.description,
-        media.packets.len(),
-        media.duration_us as f64 / 1_000_000.0
-    );
     marker(source, "[v37] audio decode start");
     let mut pcm = match audio::decode_audio(&media) {
-        Ok(pcm) => {
-            if pcm.is_empty() {
-                uefi::println!("No audio track decoded.");
-            } else {
-                uefi::println!(
-                    "nanoaudio decoded {:.1} seconds of 48 kHz stereo PCM.",
-                    pcm.len() as f64 / 96_000.0
-                );
-            }
-            pcm
-        }
-        Err(message) => {
-            uefi::println!("Audio disabled: {message}");
-            Vec::new()
-        }
+        Ok(pcm) => pcm,
+        Err(_) => Vec::new(),
     };
     marker(source, "[v37] audio decode done");
     let mut report = format!(
@@ -277,13 +265,11 @@ fn play_file(file: &VideoFile, start_delay_secs: u64) -> Result<(), String> {
     let mut audio_device = if !pcm.is_empty() {
         match Hda::new(&mut pcm) {
             Ok(device) => {
-                uefi::println!("HD Audio output ready: {}", device.description);
                 report.push_str(&device.description);
                 Some(AudioDevice::Hda(device))
             }
             Err(diagnostics) => {
                 if !diagnostics.is_empty() {
-                    uefi::println!("HD Audio setup failed:\n{diagnostics}");
                     report.push_str(&format!("HD Audio setup failed:\n{diagnostics}"));
                 }
                 Ac97::new(pcm).map(AudioDevice::Ac97)
@@ -296,23 +282,15 @@ fn play_file(file: &VideoFile, start_delay_secs: u64) -> Result<(), String> {
         Some(AudioDevice::Hda(_)) => {}
         Some(AudioDevice::Ac97(_)) => {
             report.push_str("\nAC97 selected");
-            uefi::println!("ICH AC97 audio device found.");
         }
         None => {
             report.push_str("\nVideo only");
-            uefi::println!("Continuing with video only.");
         }
     }
     marker(source, "[v37] HDA init done");
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
-    if logging {
-        uefi::println!("Playback diagnostics saved to HDA37.LOG");
-    }
     marker(source, "[v37] playback start (arena prewarm + MP inside)");
-    uefi::println!("Starting playback in {start_delay_secs} seconds.");
-    uefi::println!("Controls: Space/P play-pause | Left/Right seek -/+10s | Up/Down volume | M mute | Esc stop");
-    boot::stall(Duration::from_secs(start_delay_secs));
     let result = play_video(&media, audio_device.as_mut(), logging.then_some(source));
     if logging {
         if let Err(error) = &result {
@@ -326,7 +304,8 @@ fn play_file(file: &VideoFile, start_delay_secs: u64) -> Result<(), String> {
 }
 
 fn marker(source: Handle, text: &str) {
-    uefi::println!("{text}");
+    // Log file only; diagnostics on screen flashed between picker and
+    // playback and showed under the video.
     let _ = append_audio_log(source, &format!("{text}\n"));
 }
 
@@ -493,6 +472,60 @@ fn load_video_file(file: &VideoFile) -> Result<(String, Vec<u8>, Handle), String
     Ok((file.display.clone(), data, file.source))
 }
 
+/// Open GOP shared (GetProtocol) and set the native mode. Called once
+/// at startup, before the picker, so picker and playback share one
+/// high-resolution mode with no switching flash.
+fn set_native_gop_mode() {
+    let Ok(handle) = boot::get_handle_for_protocol::<GraphicsOutput>() else { return };
+    // SAFETY: handle came from get_handle_for_protocol for this protocol.
+    if let Ok(mut gop) = unsafe {
+        boot::open_protocol::<GraphicsOutput>(
+            OpenProtocolParams { handle, agent: boot::image_handle(), controller: None },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    } {
+        set_native_gop_mode_on(&mut gop);
+    }
+}
+
+fn set_native_gop_mode_on(gop: &mut uefi::boot::ScopedProtocol<GraphicsOutput>) {
+    // Firmware often boots GOP in a 4:3/5:4 default mode (e.g.
+    // 1024x768) even on a 16:9 panel, which letterboxes every 16:9
+    // video and makes picker text huge. Set the largest 16:9 mode up
+    // to 1920x1080 (native panel class).
+    let mut best: Option<uefi::proto::console::gop::Mode> = None;
+    let mut best_w = 0usize;
+    for mode in gop.modes() {
+        let (w, h) = mode.info().resolution();
+        if w * 9 == h * 16 && w <= 1920 && w > best_w {
+            best_w = w;
+            best = Some(mode);
+        }
+    }
+    if let Some(mode) = best {
+        if gop.current_mode_info().resolution() != mode.info().resolution() {
+            let _ = gop.set_mode(&mode);
+        }
+    }
+    // Console text must follow the new mode, else picker text stays
+    // in the low-resolution grid.
+    uefi::system::with_stdout(|stdout| {
+        let mut best_text = None;
+        let mut best_cells = 0usize;
+        for mode in stdout.modes() {
+            let cells = mode.columns() * mode.rows();
+            if cells > best_cells {
+                best_cells = cells;
+                best_text = Some(mode);
+            }
+        }
+        if let Some(mode) = best_text {
+            let _ = stdout.set_mode(mode);
+        }
+        let _ = stdout.clear();
+    });
+}
+
 struct Renderer {
     gop: uefi::boot::ScopedProtocol<GraphicsOutput>,
     screen_width: usize,
@@ -533,36 +566,8 @@ impl Renderer {
             )
         }
         .map_err(|error| format!("could not open Graphics Output Protocol: {error:?}"))?;
-        // Firmware often boots GOP in a 4:3/5:4 default mode (e.g.
-        // 1024x768) even on a 16:9 panel, which letterboxes every 16:9
-        // video with big black bars. Enumerate modes, log them, and set
-        // the largest 16:9 mode up to 1920x1080 (native panel class);
-        // fall back to the largest mode overall. Letterboxing then only
-        // happens when the source ratio really differs from the screen.
-        let mut mode_list = String::new();
-        let mut best: Option<(uefi::proto::console::gop::Mode, usize, usize)> = None;
-        for mode in gop.modes() {
-            let (w, h) = mode.info().resolution();
-            if !mode_list.is_empty() { mode_list.push(' '); }
-            mode_list.push_str(&format!("{w}x{h}"));
-            let is_16_9 = w * 9 == h * 16;
-            let score = if is_16_9 && w <= 1920 { w } else if is_16_9 { 1 } else { 0 };
-            let better = match &best {
-                None => score > 0,
-                Some((_, bw, _)) => score > *bw && score > 0,
-            };
-            if better { best = Some((mode, score, h)); }
-        }
-        uefi::println!("[gop] modes: {mode_list}");
-        if let Some((mode, _, _)) = best {
-            let (w, h) = mode.info().resolution();
-            if gop.current_mode_info().resolution() != (w, h) {
-                match gop.set_mode(&mode) {
-                    Ok(()) => uefi::println!("[gop] set mode {w}x{h}"),
-                    Err(error) => uefi::println!("[gop] set mode {w}x{h} failed: {error:?}"),
-                }
-            }
-        }
+        // Native mode was set before the picker; this is a no-op then.
+        set_native_gop_mode_on(&mut gop);
         let mode_info = gop.current_mode_info();
         let (screen_width, screen_height) = mode_info.resolution();
         // A/B switch: direct framebuffer measured ~31ms/frame in v29
@@ -575,7 +580,6 @@ impl Renderer {
             PixelFormat::Rgb => (gop.frame_buffer().as_mut_ptr(), mode_info.stride(), Some(false)),
             _ => (core::ptr::null_mut(), screen_width, None),
         };
-        uefi::println!("[v37] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
         let black = vec![BltPixel::new(0, 0, 0); screen_width * screen_height];
         gop.blt(BltOp::BufferToVideo {
             buffer: &black,
@@ -584,11 +588,8 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        uefi::println!("[v37] arena prewarm start");
         arena::prewarm(4);
-        uefi::println!("[v37] arena ready, starting MP workers...");
         let workers = mp::Workers::start();
-        uefi::println!("[v37] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
             vp9_mt::set_executor(mp::submit);
@@ -939,7 +940,6 @@ fn play_video(
     } else {
         1
     };
-    uefi::println!("[v37] frame-threaded decode threads={decode_threads}");
     let video_packets: Vec<_> = media
         .packets
         .iter()
@@ -953,7 +953,6 @@ fn play_video(
     let mut packet_index = 0usize;
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
-    uefi::println!("[v37] pre-decode start");
     while frame_queue.len() < 16 && packet_index < video_packets.len() {
         decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue)?;
         packet_index += 1;
@@ -968,7 +967,6 @@ fn play_video(
     if frame_queue.is_empty() {
         return Err(String::from("video decoder produced no frames"));
     }
-    uefi::println!("[v37] pre-decode done queue={} packet={}", frame_queue.len(), packet_index);
     let first_pts_us = frame_queue.front().map(|frame| frame.pts_us).unwrap_or(0);
     // media_time_us = clock.elapsed_us() + offset_us
     let mut offset_us: i64 = first_pts_us;
@@ -976,7 +974,6 @@ fn play_video(
         Some(device) => device.register_ap_pump(),
         None => false,
     };
-    uefi::println!("[v37] audio dedicated AP pump={audio_ap}");
     if let Some(source) = log {
         let _ = append_audio_log(source, &format!("audio_ap_pump={audio_ap}\n"));
     }
@@ -995,6 +992,7 @@ fn play_video(
     let mut next_log_us = 0;
     let mut max_late_us = 0;
     let mut cancelled = false;
+    let mut play_error: Option<String> = None;
     let mut paused = false;
     let mut volume: i32 = 100;
     let mut muted = false;
@@ -1124,7 +1122,10 @@ fn play_video(
                         }
                     }
                     let cancelled = mp::quiesce_jobs();
-                    decoder.seek_reset()?;
+                    if let Err(error) = decoder.seek_reset() {
+                        play_error = Some(error);
+                        break 'playback;
+                    }
                     frame_queue.clear();
                     decoder_flushed = false;
                     packet_index = key_index;
@@ -1177,7 +1178,10 @@ fn play_video(
                     break 'playback;
                 }
                 let _ = mp::quiesce_jobs();
-                decoder.seek_reset()?;
+                if let Err(error) = decoder.seek_reset() {
+                    play_error = Some(error);
+                    break 'playback;
+                }
                 frame_queue.clear();
                 decoder_flushed = false;
                 packet_index = key_index;
@@ -1215,7 +1219,10 @@ fn play_video(
                     break 'playback;
                 }
                 let _ = mp::quiesce_jobs();
-                decoder.seek_reset()?;
+                if let Err(error) = decoder.seek_reset() {
+                    play_error = Some(error);
+                    break 'playback;
+                }
                 frame_queue.clear();
                 decoder_flushed = false;
                 packet_index = key_index;
@@ -1233,7 +1240,10 @@ fn play_video(
         }
         while frame_queue.len() < 16 && packet_index < video_packets.len() {
             let decode_t0 = rdtsc();
-            decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue)?;
+            if let Err(error) = decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue) {
+                play_error = Some(error);
+                break 'playback;
+            }
             decode_us += rdtsc().saturating_sub(decode_t0).saturating_mul(1_000_000)
                 / clock.ticks_per_second;
             packet_index += 1;
@@ -1303,7 +1313,10 @@ fn play_video(
             Some((text, expiry)) if now < *expiry || paused => Some(text.as_str()),
             _ => None,
         };
-        renderer.render(&frame, overlay_text)?;
+        if let Err(error) = renderer.render(&frame, overlay_text) {
+            play_error = Some(error);
+            break 'playback;
+        }
         last_blit = Some(now);
         rendered += 1;
         if let Some(device) = audio_device.as_deref_mut() {
@@ -1343,9 +1356,11 @@ fn play_video(
         );
     }
     renderer.workers.stop();
-    uefi::println!("Playback finished: {rendered} frames rendered, {skipped} skipped. Returning to file picker...");
-    boot::stall(Duration::from_secs(1));
-    Ok(())
+    // Errors return to the picker (with a notice), never exit the app.
+    match play_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// True when a control key is waiting. The key is consumed into a

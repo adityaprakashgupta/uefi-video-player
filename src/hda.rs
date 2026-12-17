@@ -326,12 +326,29 @@ impl Hda {
 
     pub fn set_volume(&mut self, percent: u32) {
         self.volume.store(percent.min(100), Ordering::Release);
-        if !self.paused.load(Ordering::Acquire) && self.started.load(Ordering::Acquire) {
-            // Refill so the change is audible now, not after the ring.
-            let played = self.played_frame();
-            self.paused.store(true, Ordering::Release);
-            self.refill_ring(played);
+        if self.paused.load(Ordering::Acquire) || !self.started.load(Ordering::Acquire) {
+            return;
         }
+        // Rewrite only the descriptors ahead of the one hardware is
+        // reading, with exactly the frames they already hold, at the
+        // new volume. The old refill restarted the whole 2.7s ring
+        // from the played frame, so every volume press replayed the
+        // ring and lip sync fell seconds behind the video.
+        self.lock_pump();
+        let queued_end = self.next_frame.load(Ordering::Acquire);
+        let current = (self.read32(self.stream_offset + 0x04) as usize / BUFFER_BYTES)
+            % DESCRIPTOR_COUNT;
+        // Skip current and next descriptor: hardware may enter the
+        // next one while we rewrite. Change is audible ~170ms later.
+        for step in 2..DESCRIPTOR_COUNT {
+            let descriptor = (current + step) % DESCRIPTOR_COUNT;
+            let start = queued_end
+                .saturating_sub((DESCRIPTOR_COUNT - step) * FRAMES_PER_DESCRIPTOR);
+            self.next_frame.store(start, Ordering::Release);
+            self.fill_descriptor(descriptor);
+        }
+        self.next_frame.store(queued_end, Ordering::Release);
+        self.unlock_pump();
     }
 
     fn initialize(&mut self) -> Result<String, ()> {
