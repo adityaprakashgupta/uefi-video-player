@@ -172,7 +172,10 @@ fn run() -> Result<(), String> {
                     boot::stall(Duration::from_secs(3));
                 }
             }
-            None => return Ok(()),
+            None => {
+                mp::shutdown();
+                return Ok(());
+            }
         }
     }
 }
@@ -530,6 +533,36 @@ impl Renderer {
             )
         }
         .map_err(|error| format!("could not open Graphics Output Protocol: {error:?}"))?;
+        // Firmware often boots GOP in a 4:3/5:4 default mode (e.g.
+        // 1024x768) even on a 16:9 panel, which letterboxes every 16:9
+        // video with big black bars. Enumerate modes, log them, and set
+        // the largest 16:9 mode up to 1920x1080 (native panel class);
+        // fall back to the largest mode overall. Letterboxing then only
+        // happens when the source ratio really differs from the screen.
+        let mut mode_list = String::new();
+        let mut best: Option<(uefi::proto::console::gop::Mode, usize, usize)> = None;
+        for mode in gop.modes() {
+            let (w, h) = mode.info().resolution();
+            if !mode_list.is_empty() { mode_list.push(' '); }
+            mode_list.push_str(&format!("{w}x{h}"));
+            let is_16_9 = w * 9 == h * 16;
+            let score = if is_16_9 && w <= 1920 { w } else if is_16_9 { 1 } else { 0 };
+            let better = match &best {
+                None => score > 0,
+                Some((_, bw, _)) => score > *bw && score > 0,
+            };
+            if better { best = Some((mode, score, h)); }
+        }
+        uefi::println!("[gop] modes: {mode_list}");
+        if let Some((mode, _, _)) = best {
+            let (w, h) = mode.info().resolution();
+            if gop.current_mode_info().resolution() != (w, h) {
+                match gop.set_mode(&mode) {
+                    Ok(()) => uefi::println!("[gop] set mode {w}x{h}"),
+                    Err(error) => uefi::println!("[gop] set mode {w}x{h} failed: {error:?}"),
+                }
+            }
+        }
         let mode_info = gop.current_mode_info();
         let (screen_width, screen_height) = mode_info.resolution();
         // A/B switch: direct framebuffer measured ~31ms/frame in v29
@@ -586,9 +619,15 @@ impl Renderer {
     /// clear left console text under the video; call this once playback
     /// is ready so the first frame starts from a clean screen.
     fn clear(&mut self) {
-        let black = vec![BltPixel::new(0, 0, 0); self.screen_width * self.screen_height];
+        // Reuse the pixel buffer instead of allocating a fresh
+        // full-screen Vec on every picker play.
+        if self.pixels.len() != self.screen_width * self.screen_height {
+            self.pixels = vec![BltPixel::new(0, 0, 0); self.screen_width * self.screen_height];
+        } else {
+            self.pixels.fill(BltPixel::new(0, 0, 0));
+        }
         let _ = self.gop.blt(BltOp::BufferToVideo {
-            buffer: &black,
+            buffer: &self.pixels,
             src: BltRegion::Full,
             dest: (0, 0),
             dims: (self.screen_width, self.screen_height),
@@ -709,9 +748,16 @@ impl Renderer {
             .gop
             .blt(BltOp::BufferToVideo {
                 buffer: &self.pixels,
-                src: BltRegion::Full,
-                dest: (0, 0),
-                dims: (self.screen_width, self.screen_height),
+                src: BltRegion::SubRectangle {
+                    coords: (self.offset_x, self.offset_y),
+                    px_stride: self.screen_width,
+                },
+                // Rectangle Blt, not full-screen: full-screen Blt every
+                // frame saturated the BSP (convert+blit over the 16.7ms
+                // budget at 1080p60, audio ring looped). Bars were
+                // cleared once by clear() before playback.
+                dest: (self.offset_x, self.offset_y),
+                dims: (self.target_width, self.target_height),
             })
             .map_err(|error| format!("GOP blit failed: {error:?}"));
         let t2 = rdtsc();
@@ -784,9 +830,12 @@ impl Renderer {
         );
         let _ = self.gop.blt(BltOp::BufferToVideo {
             buffer: &self.pixels,
-            src: BltRegion::Full,
-            dest: (0, 0),
-            dims: (self.screen_width, self.screen_height),
+            src: BltRegion::SubRectangle {
+                coords: (self.offset_x, self.offset_y),
+                px_stride: self.screen_width,
+            },
+            dest: (self.offset_x, self.offset_y),
+            dims: (self.target_width, self.target_height),
         });
     }
 }
@@ -883,7 +932,7 @@ fn play_video(
     let mut clock = Clock::calibrate();
     let mut renderer = Renderer::new(clock.ticks_per_second)?;
     if let Some(source) = log {
-        let _ = append_audio_log(source, &format!("MP cores={} workers={} status={}\n", renderer.workers.total_cores, renderer.workers.count, renderer.workers.status));
+        let _ = append_audio_log(source, &format!("MP cores={} workers={} status={} screen={}x{}\n", renderer.workers.total_cores, renderer.workers.count, renderer.workers.status, renderer.screen_width, renderer.screen_height));
     }
     let decode_threads = if renderer.workers.count > 0 {
         renderer.workers.total_cores.min(8)
