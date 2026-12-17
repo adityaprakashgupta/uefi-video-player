@@ -48,10 +48,9 @@ fn main() -> Status {
     // the machine mid-playback (video freezes, audio loops in the DMA
     // ring, then Windows boots). Disable it for the whole session.
     let _ = boot::set_watchdog_timer(0, 0x10000, None);
-    // Native GOP mode before the picker, so the picker itself is high
-    // resolution and playback never switches mode (no flash, no
-    // diagnostic text flashing between picker and video).
-    set_native_gop_mode();
+    // No GOP mode set anywhere: firmware native mode only, exactly as
+    // the pre-picker build. Setting a mode dropped this firmware to a
+    // low-resolution letterboxed mode for picker and video alike.
     match run() {
         Ok(()) => Status::SUCCESS,
         Err(message) => {
@@ -198,7 +197,6 @@ fn run() -> Result<(), String> {
                 };
             }
             None => {
-                mp::shutdown();
                 return Ok(());
             }
         }
@@ -491,52 +489,6 @@ fn load_video_file(file: &VideoFile) -> Result<(String, Vec<u8>, Handle), String
     Ok((file.display.clone(), data, file.source))
 }
 
-/// Open GOP shared (GetProtocol) and set the native mode. Called once
-/// at startup, before the picker, so picker and playback share one
-/// high-resolution mode with no switching flash.
-fn set_native_gop_mode() {
-    let Ok(handle) = boot::get_handle_for_protocol::<GraphicsOutput>() else { return };
-    // SAFETY: handle came from get_handle_for_protocol for this protocol.
-    if let Ok(mut gop) = unsafe {
-        boot::open_protocol::<GraphicsOutput>(
-            OpenProtocolParams { handle, agent: boot::image_handle(), controller: None },
-            OpenProtocolAttributes::GetProtocol,
-        )
-    } {
-        set_native_gop_mode_on(&mut gop);
-    }
-}
-
-fn set_native_gop_mode_on(gop: &mut uefi::boot::ScopedProtocol<GraphicsOutput>) {
-    // Firmware often boots GOP in a 4:3/5:4 default mode (e.g.
-    // 1024x768) even on a 16:9 panel, which letterboxes every 16:9
-    // video and makes picker text huge. Set the largest 16:9 mode up
-    // to 1920x1080 (native panel class).
-    let mut best: Option<uefi::proto::console::gop::Mode> = None;
-    let mut best_w = 0usize;
-    for mode in gop.modes() {
-        let (w, h) = mode.info().resolution();
-        if w * 9 == h * 16 && w <= 1920 && w > best_w {
-            best_w = w;
-            best = Some(mode);
-        }
-    }
-    if let Some(mode) = best {
-        if gop.current_mode_info().resolution() != mode.info().resolution() {
-            let _ = gop.set_mode(&mode);
-        }
-    }
-    // Do NOT set a console text mode here. On this firmware
-    // stdout.set_mode() switches the GOP back to the low-resolution
-    // mode associated with the text grid (1024x768): picker and video
-    // both went low-resolution with black bars, a regression from
-    // the build that only set the GOP mode. The console follows the
-    // GOP mode on its own; just clear it.
-    uefi::system::with_stdout(|stdout| {
-        let _ = stdout.clear();
-    });
-}
-
 struct Renderer {
     gop: uefi::boot::ScopedProtocol<GraphicsOutput>,
     screen_width: usize,
@@ -578,8 +530,8 @@ impl Renderer {
             )
         }
         .map_err(|error| format!("could not open Graphics Output Protocol: {error:?}"))?;
-        // Native mode was set before the picker; this is a no-op then.
-        set_native_gop_mode_on(&mut gop);
+        // Firmware native mode, untouched (pre-picker behaviour). Log
+        // the mode list once for evidence, never set a mode.
         let mut gop_modes = String::new();
         for mode in gop.modes() {
             let (w, h) = mode.info().resolution();
@@ -605,7 +557,7 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        arena::prewarm(8);
+        arena::prewarm(4);
         let workers = mp::Workers::start();
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
@@ -638,15 +590,9 @@ impl Renderer {
     /// clear left console text under the video; call this once playback
     /// is ready so the first frame starts from a clean screen.
     fn clear(&mut self) {
-        // Reuse the pixel buffer instead of allocating a fresh
-        // full-screen Vec on every picker play.
-        if self.pixels.len() != self.screen_width * self.screen_height {
-            self.pixels = vec![BltPixel::new(0, 0, 0); self.screen_width * self.screen_height];
-        } else {
-            self.pixels.fill(BltPixel::new(0, 0, 0));
-        }
+        let black = vec![BltPixel::new(0, 0, 0); self.screen_width * self.screen_height];
         let _ = self.gop.blt(BltOp::BufferToVideo {
-            buffer: &self.pixels,
+            buffer: &black,
             src: BltRegion::Full,
             dest: (0, 0),
             dims: (self.screen_width, self.screen_height),
@@ -680,12 +626,7 @@ impl Renderer {
             self.columns = (0..self.target_width)
                 .map(|x| x * source_width / self.target_width)
                 .collect();
-            // Full-screen buffer with the aspect-fitted frame letterboxed
-            // inside it. Blitting only the fitted rectangle at an offset
-            // left console text visible in the bars and depended on the
-            // firmware honouring the Blt destination offset; a full-screen
-            // Blt at (0,0) always covers the display with correct aspect.
-            self.pixels = vec![BltPixel::new(0, 0, 0); self.screen_width * self.screen_height];
+            self.pixels = vec![BltPixel::new(0, 0, 0); self.target_width * self.target_height];
         }
         let chroma_width = frame.chroma_width() as usize;
         let chroma_height = frame.chroma_height() as usize;
@@ -705,18 +646,7 @@ impl Renderer {
                 self.fb_stride,
                 bgr,
             ),
-            None => (
-                // SAFETY: offset + target dims are within the screen by
-                // construction of the aspect fit above.
-                unsafe {
-                    self.pixels
-                        .as_mut_ptr()
-                        .add(self.offset_y * self.screen_width + self.offset_x)
-                        .cast::<u32>()
-                },
-                self.screen_width,
-                true,
-            ),
+            None => (self.pixels.as_mut_ptr().cast::<u32>(), self.target_width, true),
         };
         let job = mp::Job {
             y: frame.y.as_ptr(),
@@ -756,25 +686,13 @@ impl Renderer {
             return Ok(());
         }
         if let Some(text) = overlay {
-            draw_overlay(
-                &mut self.pixels,
-                self.screen_width,
-                self.offset_y + self.target_height,
-                text,
-            );
+            draw_overlay(&mut self.pixels, self.target_width, self.target_height, text);
         }
         let result = self
             .gop
             .blt(BltOp::BufferToVideo {
                 buffer: &self.pixels,
-                src: BltRegion::SubRectangle {
-                    coords: (self.offset_x, self.offset_y),
-                    px_stride: self.screen_width,
-                },
-                // Rectangle Blt, not full-screen: full-screen Blt every
-                // frame saturated the BSP (convert+blit over the 16.7ms
-                // budget at 1080p60, audio ring looped). Bars were
-                // cleared once by clear() before playback.
+                src: BltRegion::Full,
                 dest: (self.offset_x, self.offset_y),
                 dims: (self.target_width, self.target_height),
             })
@@ -841,18 +759,10 @@ impl Renderer {
         if self.target_width == 0 || self.pixels.is_empty() {
             return;
         }
-        draw_overlay(
-            &mut self.pixels,
-            self.screen_width,
-            self.offset_y + self.target_height,
-            text,
-        );
+        draw_overlay(&mut self.pixels, self.target_width, self.target_height, text);
         let _ = self.gop.blt(BltOp::BufferToVideo {
             buffer: &self.pixels,
-            src: BltRegion::SubRectangle {
-                coords: (self.offset_x, self.offset_y),
-                px_stride: self.screen_width,
-            },
+            src: BltRegion::Full,
             dest: (self.offset_x, self.offset_y),
             dims: (self.target_width, self.target_height),
         });
