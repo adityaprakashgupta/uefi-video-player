@@ -240,7 +240,11 @@ extern "efiapi" fn worker(_arg: *mut c_void) {
 fn worker_loop() {
     crate::enable_sse_avx();
     STARTED.fetch_add(1, Ordering::AcqRel);
-    let mut seen = 0u32;
+    // Start from the current generation. GENERATION is not reset between
+    // picker plays, so seen=0 made restarted workers immediately run
+    // process_rows() on the previous file's stale frame/pixel pointers,
+    // corrupting memory and panicking during the next playback.
+    let mut seen = GENERATION.load(Ordering::Acquire);
     let mut idle = 0u32;
     let mut audio_role = false;
     loop {
@@ -412,6 +416,15 @@ impl Workers {
     }
 
     pub fn stop(&self) {
+        // Cancel queued decode jobs and clear the conversion job so no
+        // restarted worker can touch the previous file's buffers.
+        quiesce_jobs();
+        JOB_TARGET_W.store(0, Ordering::Release);
+        JOB_TARGET_H.store(0, Ordering::Release);
+        JOB_Y.store(0, Ordering::Release);
+        JOB_PIXELS.store(0, Ordering::Release);
+        clear_audio_pump();
+        AUDIO_CLAIMED.store(false, Ordering::Release);
         if self.count == 0 {
             return;
         }

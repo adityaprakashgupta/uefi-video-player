@@ -48,8 +48,15 @@ fn class_size(layout: &Layout) -> usize {
     need.next_power_of_two()
 }
 
-/// Pre-warm arena chunks on the BSP before AP workers start.
+static PREWARMED: AtomicBool = AtomicBool::new(false);
+
+/// Pre-warm arena chunks on the BSP before AP workers start. Only the
+/// first playback pre-warms: refill abandons the old chunk remainder, so
+/// pre-warming on every picker play leaked a 64 MiB chunk each time.
 pub fn prewarm(chunks: usize) {
+    if PREWARMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     for _ in 0..chunks {
         lock();
         // SAFETY: lock held, STATE only touched under lock.
