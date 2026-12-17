@@ -53,8 +53,10 @@ fn main() -> Status {
     // low-resolution letterboxed mode for picker and video alike.
     match run() {
         Ok(()) => Status::SUCCESS,
-        Err(message) => {
-            uefi::println!("Error: {message}");
+        Err(_message) => {
+            // No stdout writes anywhere: uefi::println! panics when the
+            // console write fails, which is how playback ended in a
+            // "Failed to write to stdout" panic. Errors go to the log.
             boot::stall(Duration::from_secs(10));
             Status::ABORTED
         }
@@ -84,6 +86,17 @@ pub(crate) fn enable_sse_avx() -> &'static str {
             return "SSSE3";
         }
         "SSE2"
+    }
+}
+
+/// Panic handler that never touches stdout. The uefi crate handler
+/// prints through the console and itself panicked with "Failed to
+/// write to stdout" once GOP had taken over the display.
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    loop {
+        // SAFETY: halt until interrupt; nothing else is safe here.
+        unsafe { asm!("hlt", options(nomem, nostack)) };
     }
 }
 
@@ -237,41 +250,65 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>) ->
     // it) so they cannot immediately exit the picker.
     while read_key().is_some() {}
     const PAGE: usize = 18;
-    let draw = |selected: usize| {
-        // Clear via GOP Blt, never stdout.clear(): on this firmware
-        // the console clear switches GOP from the native 1920x1080
-        // mode (first in gop_modes) down to 1024x768, which is why
-        // picker and video both went low-resolution with black bars
-        // even though a native mode was set before the picker.
-        clear_screen_gop();
-        uefi::println!("UEFI Video Player - select a file");
-        uefi::println!("Up/Down: move | Enter: play | Esc: exit");
-        uefi::println!();
-        let start = selected.saturating_sub(PAGE - 1).min(files.len().saturating_sub(PAGE));
-        for (index, file) in files.iter().enumerate().skip(start).take(PAGE) {
-            let cursor = if index == selected { ">" } else { " " };
-            uefi::println!(
-                "{cursor} {:<40} {:>8.1} MB",
-                file.display,
-                file.size as f64 / 1_000_000.0
-            );
-        }
-        uefi::println!("{} file(s)", files.len());
-        if let Some(notice) = notice {
-            uefi::println!("{notice}");
-        }
+    const LIST_ROW: usize = 3;
+    // Fixed-row rendering: every line is written at an absolute cursor
+    // position and padded, and a move redraws only the two selection
+    // lines. The old draw cleared the screen through GOP and then
+    // printed the whole list with println!, but the console cursor was
+    // never reset, so each redraw started where the last ended and the
+    // text bounced and overlapped. println! also panics when a console
+    // write fails; these writes ignore errors instead.
+    fn draw_line(row: usize, text: &str) {
+        use core::fmt::Write as _;
+        uefi::system::with_stdout(|stdout| {
+            let _ = stdout.set_cursor_position(0, row);
+            let _ = write!(stdout, "{text:<100}");
+            let _ = stdout.set_cursor_position(0, row);
+        });
+    }
+    let page_start = |selected: usize| {
+        selected.saturating_sub(PAGE - 1).min(files.len().saturating_sub(PAGE))
     };
-    draw(*selected);
+    let line_for = |index: usize, selected: usize| {
+        let file = &files[index];
+        let cursor = if index == selected { ">" } else { " " };
+        format!("{cursor} {:<40} {:>8.1} MB", file.display, file.size as f64 / 1_000_000.0)
+    };
+    let draw_all = |selected: usize| {
+        clear_screen_gop();
+        draw_line(0, "UEFI Video Player - select a file");
+        draw_line(1, "Up/Down: move | Enter: play | Esc: exit");
+        draw_line(2, "");
+        let start = page_start(selected);
+        for slot in 0..PAGE {
+            let index = start + slot;
+            if index < files.len() {
+                draw_line(LIST_ROW + slot, &line_for(index, selected));
+            } else {
+                draw_line(LIST_ROW + slot, "");
+            }
+        }
+        draw_line(LIST_ROW + PAGE, &format!("{} file(s)", files.len()));
+        draw_line(LIST_ROW + PAGE + 1, notice.unwrap_or(""));
+    };
+    draw_all(*selected);
     loop {
         match read_key() {
             Some(Key::Special(ScanCode::ESCAPE)) => return None,
-            Some(Key::Special(ScanCode::UP)) => {
-                *selected = selected.checked_sub(1).unwrap_or(files.len() - 1);
-                draw(*selected);
-            }
-            Some(Key::Special(ScanCode::DOWN)) => {
-                *selected = (*selected + 1) % files.len();
-                draw(*selected);
+            Some(Key::Special(direction @ (ScanCode::UP | ScanCode::DOWN))) => {
+                let old = *selected;
+                let old_start = page_start(old);
+                *selected = if direction == ScanCode::UP {
+                    old.checked_sub(1).unwrap_or(files.len() - 1)
+                } else {
+                    (old + 1) % files.len()
+                };
+                if page_start(*selected) == old_start {
+                    draw_line(LIST_ROW + old - old_start, &line_for(old, *selected));
+                    draw_line(LIST_ROW + *selected - old_start, &line_for(*selected, *selected));
+                } else {
+                    draw_all(*selected);
+                }
             }
             Some(Key::Printable(ch)) => match char::from(ch) {
                 '\r' | '\n' => return Some(*selected),
