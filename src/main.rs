@@ -212,15 +212,38 @@ fn read_key() -> Option<Key> {
     uefi::system::with_stdin(|stdin| stdin.read_key().ok().flatten())
 }
 
+fn clear_screen_gop() {
+    let Ok(handle) = boot::get_handle_for_protocol::<GraphicsOutput>() else { return };
+    // SAFETY: handle came from get_handle_for_protocol for this protocol.
+    if let Ok(mut gop) = unsafe {
+        boot::open_protocol::<GraphicsOutput>(
+            OpenProtocolParams { handle, agent: boot::image_handle(), controller: None },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    } {
+        let (w, h) = gop.current_mode_info().resolution();
+        let black = vec![BltPixel::new(0, 0, 0); w * h];
+        let _ = gop.blt(BltOp::BufferToVideo {
+            buffer: &black,
+            src: BltRegion::Full,
+            dest: (0, 0),
+            dims: (w, h),
+        });
+    }
+}
+
 fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>) -> Option<usize> {
     // Drain keys queued during playback (including the Esc that stopped
     // it) so they cannot immediately exit the picker.
     while read_key().is_some() {}
     const PAGE: usize = 18;
     let draw = |selected: usize| {
-        uefi::system::with_stdout(|stdout| {
-            let _ = stdout.clear();
-        });
+        // Clear via GOP Blt, never stdout.clear(): on this firmware
+        // the console clear switches GOP from the native 1920x1080
+        // mode (first in gop_modes) down to 1024x768, which is why
+        // picker and video both went low-resolution with black bars
+        // even though a native mode was set before the picker.
+        clear_screen_gop();
         uefi::println!("UEFI Video Player - select a file");
         uefi::println!("Up/Down: move | Enter: play | Esc: exit");
         uefi::println!();
