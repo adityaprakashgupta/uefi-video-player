@@ -18,16 +18,30 @@ const BUCKETS: usize = 40; // size classes 16 .. 2^43
 /// Allocations at or above this go straight to UEFI pages on the BSP.
 /// The arena chunk is 64 MiB, so a 110 MiB file buffer (128 MiB size
 /// class) previously overflowed the chunk and corrupted memory.
-const LARGE_THRESHOLD: usize = 4 * 1024 * 1024;
+/// 8 MiB, not 4: a 1080p luma plane is ~2 MiB, a 4 MiB size class, and
+/// frame buffers are allocated on AP decode workers, which must never
+/// call Boot Services. They belong in the arena.
+const LARGE_THRESHOLD: usize = 8 * 1024 * 1024;
 
 struct State {
     bump: usize,
     bump_end: usize,
     free: [usize; BUCKETS],
+    /// Chunks obtained on the BSP by prewarm(), waiting to become the
+    /// bump chunk. refill() only pops from here, so an allocation on
+    /// an AP core never calls Boot Services.
+    reserve: [usize; 16],
+    reserve_count: usize,
 }
 
 static LOCK: AtomicBool = AtomicBool::new(false);
-static mut STATE: State = State { bump: 0, bump_end: 0, free: [0; BUCKETS] };
+static mut STATE: State = State {
+    bump: 0,
+    bump_end: 0,
+    free: [0; BUCKETS],
+    reserve: [0; 16],
+    reserve_count: 0,
+};
 
 fn lock() {
     while LOCK.swap(true, Ordering::AcqRel) {
@@ -48,39 +62,59 @@ fn class_size(layout: &Layout) -> usize {
     need.next_power_of_two()
 }
 
-static PREWARMED: AtomicBool = AtomicBool::new(false);
-
-/// Pre-warm arena chunks on the BSP before AP workers start. Only the
-/// first playback pre-warms: refill abandons the old chunk remainder, so
-/// pre-warming on every picker play leaked a 64 MiB chunk each time.
+/// Top up the chunk reserve on the BSP before playback. Called on
+/// every picker play: the first play's decoding (plus a decoder
+/// recreation per seek) drains the bump chunk, and without fresh
+/// reserve chunks the next play's AP allocations had nowhere to go.
+/// Topping up only allocates the missing chunks, so repeated calls
+/// do not leak.
 pub fn prewarm(chunks: usize) {
-    if PREWARMED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    for _ in 0..chunks {
+    loop {
         lock();
         // SAFETY: lock held, STATE only touched under lock.
-        unsafe {
-            if STATE.bump_end - STATE.bump < CHUNK_BYTES / 2 {
-                refill(&mut *core::ptr::addr_of_mut!(STATE));
+        let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+        if state.reserve_count >= chunks.min(state.reserve.len()) {
+            unlock();
+            return;
+        }
+        // Allocate outside the lock would race other allocators on the
+        // reserve count; allocate_pages on the BSP under the lock is
+        // what the old refill did, but now it only happens here, on
+        // the BSP, before workers decode.
+        match boot::allocate_pages(
+            AllocateType::AnyPages,
+            MemoryType::LOADER_DATA,
+            CHUNK_BYTES / 4096,
+        ) {
+            Ok(ptr) => {
+                state.reserve[state.reserve_count] = ptr.as_ptr() as usize;
+                state.reserve_count += 1;
+                unlock();
+            }
+            Err(_) => {
+                unlock();
+                return;
             }
         }
-        unlock();
     }
 }
 
+/// Make a reserve chunk the bump chunk. No Boot Services call: this
+/// runs on whichever core allocates, including AP decode workers.
+/// The old refill called allocate_pages here; when the bump chunk ran
+/// out mid-decode on an AP (second picker play, after seeks), that
+/// Boot Services call from an AP hung the machine: video frozen,
+/// audio pump AP still running, keys dead.
 fn refill(state: &mut State) -> bool {
-    let pages = CHUNK_BYTES / 4096;
-    match boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages) {
-        Ok(ptr) => {
-            // Keep the tail of the old chunk usable via its free bucket is
-            // complex; simply abandon the remainder (bounded waste).
-            state.bump = ptr.as_ptr() as usize;
-            state.bump_end = state.bump + CHUNK_BYTES;
-            true
-        }
-        Err(_) => false,
+    if state.reserve_count == 0 {
+        return false;
     }
+    state.reserve_count -= 1;
+    // The old chunk remainder is abandoned (bounded waste); its freed
+    // blocks stay reachable through the free lists.
+    state.bump = state.reserve[state.reserve_count];
+    state.bump_end = state.bump + CHUNK_BYTES;
+    true
 }
 
 pub struct ArenaAllocator;
