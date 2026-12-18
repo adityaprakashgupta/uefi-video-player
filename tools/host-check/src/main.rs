@@ -21,7 +21,9 @@ fn main() {
     let pcm = audio::decode_audio(&media).unwrap();
     let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
     println!("pcm_samples={} seconds={:.2} peak={}", pcm.len(), pcm.len() as f64 / 96000.0, peak);
-    let mut decoder = video::make_decoder(&media.video_codec, 1).unwrap();
+    let threads: usize = std::env::var("THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut decoder = video::make_decoder(&media.video_codec, threads).unwrap();
+    let decode_start = std::time::Instant::now();
     let mut frames = 0;
     let mut hash: u64 = 0xcbf29ce484222325;
     let mut mix = |hash: &mut u64, frame: &video::VideoFrame| {
@@ -51,7 +53,8 @@ fn main() {
             first = Some(frame);
         }
     }
-    println!("frames={} dims={}x{} hash={:016x}", frames, dims.0, dims.1, hash);
+    let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+    println!("frames={} dims={}x{} hash={:016x} decode_ms={:.1} ms_per_frame={:.2} threads={}", frames, dims.0, dims.1, hash, decode_ms, decode_ms / frames.max(1) as f64, threads);
     if let Some(frame) = first {
         // Convert the centre pixel through the renderer's converter.
         let bps = frame.bytes_per_sample();
