@@ -952,7 +952,7 @@ fn play_video(
         // BSP tops the arena reserve up between packets: AP decode
         // workers cannot call Boot Services to refill it themselves,
         // and an AP allocation failure deadlocks the picture pipeline.
-        arena::prewarm(6);
+        arena::prewarm(10);
         decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue)?;
         packet_index += 1;
     }
@@ -1239,7 +1239,7 @@ fn play_video(
         }
         // Keep the arena reserve topped up from the BSP before
         // submitting more decode work (see prefill loop).
-        arena::prewarm(6);
+        arena::prewarm(10);
         while frame_queue.len() < 16 && packet_index < video_packets.len() {
             let decode_t0 = rdtsc();
             if let Err(error) = decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue) {
@@ -1328,11 +1328,11 @@ fn play_video(
             if now >= next_log_us {
                 let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_reserve_chunks={} arena_bump_kib={} arena_alloc_failures={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_reserve_chunks={} arena_reserve_mib={} arena_bump_kib={} arena_alloc_failures={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
                     decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000,
-                    arena.reserve_chunks, arena.bump_remaining / 1024, arena.alloc_failures
+                    arena.reserve_chunks, arena.reserve_bytes / (1024 * 1024), arena.bump_remaining / 1024, arena.alloc_failures
                 );
                 if append_audio_log(source, &line).is_none() {
                     log = None;

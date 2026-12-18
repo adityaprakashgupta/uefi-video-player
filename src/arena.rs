@@ -35,10 +35,21 @@ const BUCKETS: usize = 40; // size classes 16 .. 2^43
 /// Allocations at or above this go straight to UEFI pages on the BSP.
 /// The arena chunk is 64 MiB, so a 110 MiB file buffer (128 MiB size
 /// class) previously overflowed the chunk and corrupted memory.
-/// 8 MiB, not 4: a 1080p luma plane is ~2 MiB, a 4 MiB size class, and
-/// frame buffers are allocated on AP decode workers, which must never
-/// call Boot Services. They belong in the arena.
-const LARGE_THRESHOLD: usize = 8 * 1024 * 1024;
+/// 32 MiB, not 8: frame buffers are allocated on AP decode workers,
+/// which must never call Boot Services, and a growing Vec on an AP
+/// (slice backup clone, packet store) can cross an 8 MiB class
+/// boundary mid-decode. Only the file, PCM and packet-store buffers
+/// reach 32 MiB, and those are allocated and freed on the BSP.
+const LARGE_THRESHOLD: usize = 32 * 1024 * 1024;
+/// Buddy coalescing merges freed blocks back up to this size. A
+/// low-resolution play splits the 4 MiB-class blocks a 1080p play
+/// freed into 1 MiB and smaller pieces; without coalescing the next
+/// 1080p play finds no intact 4 MiB block, drains the reserve chunk
+/// by chunk, and an AP allocation failure hangs the picture pipeline
+/// (log sequence 1080p ok, 720p ok, 360p ok, 1080p freeze at 5 s).
+/// Capped at the bootstrap buffer size so buddy arithmetic stays
+/// inside one aligned region.
+const COALESCE_MAX: usize = 8 * 1024 * 1024;
 
 struct State {
     bump: usize,
@@ -169,11 +180,20 @@ pub fn snapshot() -> Stats {
 /// next play's AP allocations had nowhere to go. Topping up only
 /// allocates the missing chunks, so repeated calls do not leak.
 pub fn prewarm(chunks: usize) -> Stats {
+    // Target is bytes, not chunk count: when a 64 MiB contiguous
+    // chunk allocation fails, allocate_chunk falls back to 16/4 MiB
+    // chunks, and a count-based target then reports a full reserve
+    // that holds a fraction of the expected memory.
+    let target_bytes = chunks * CHUNK_BYTES;
     loop {
         lock();
         // SAFETY: lock held, STATE only touched under lock.
         let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
-        if state.reserve_count >= chunks.min(state.reserve.len()) {
+        let reserve_bytes: usize = state.reserve[..state.reserve_count]
+            .iter()
+            .map(|&(_, bytes)| bytes)
+            .sum();
+        if reserve_bytes >= target_bytes || state.reserve_count >= state.reserve.len() {
             let out = stats(state);
             unlock();
             return out;
@@ -293,21 +313,27 @@ unsafe impl GlobalAlloc for ArenaAllocator {
         } else if split != 0 {
             split
         } else {
-            if state.bump_end - state.bump < size && !refill(state) {
-                state.alloc_failures += 1;
-                unlock();
-                return null_mut();
+            // Bump blocks are aligned to their size class so buddy
+            // coalescing on free can find the pair block by address
+            // (ptr ^ size). Chunk bases are only page-aligned, so
+            // without this a 4 MiB block could start at a 1 MiB
+            // offset and merging would overlap live blocks.
+            let mut aligned = (state.bump + size - 1) & !(size - 1);
+            // A fallback chunk (16/4 MiB, page-aligned base) may be
+            // too small once alignment is applied; keep refilling
+            // while reserve chunks remain instead of failing.
+            let mut refills = 0;
+            while aligned + size > state.bump_end {
+                if refills > 16 || !refill(state) {
+                    state.alloc_failures += 1;
+                    unlock();
+                    return null_mut();
+                }
+                refills += 1;
+                aligned = (state.bump + size - 1) & !(size - 1);
             }
-            if state.bump_end - state.bump < size {
-                // Refill gave a chunk smaller than the request (only
-                // possible from the bootstrap buffer near exhaustion).
-                state.alloc_failures += 1;
-                unlock();
-                return null_mut();
-            }
-            let ptr = state.bump;
-            state.bump += size;
-            ptr
+            state.bump = aligned + size;
+            aligned
         };
         unlock();
         ptr as *mut u8
@@ -326,15 +352,52 @@ unsafe impl GlobalAlloc for ArenaAllocator {
             }
             return;
         }
-        let index = bucket(size);
+        let mut index = bucket(size);
         if index >= BUCKETS {
             return;
         }
         lock();
         // SAFETY: lock held; block is at least 16 bytes, holds next pointer.
         let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
-        unsafe { *(ptr as *mut usize) = state.free[index] };
-        state.free[index] = ptr as usize;
+        // Buddy coalescing: if the pair block is free, merge and
+        // retry one class up. This is what restores intact 4 MiB
+        // blocks after a low-resolution play split them into small
+        // pieces; splitting without coalescing is one-way, so every
+        // low -> high resolution transition drained fresh reserve
+        // chunks until an AP allocation failed and hung playback.
+        // Blocks are size-class aligned (see bump allocation), so
+        // the buddy address is ptr ^ size. Only blocks at least
+        // 4 KiB coalesce; smaller lists are long and the scan runs
+        // under the lock on APs.
+        let mut block = ptr as usize;
+        let mut block_size = size;
+        // Bootstrap buffer is only page-aligned, so its blocks are
+        // not buddy pairs; never coalesce them.
+        let bootstrap_base = core::ptr::addr_of_mut!(BOOTSTRAP) as usize;
+        let in_bootstrap = (bootstrap_base..bootstrap_base + BOOTSTRAP_BYTES).contains(&block);
+        while !in_bootstrap && block_size >= 4096 && block_size < COALESCE_MAX {
+            let buddy = block ^ block_size;
+            let mut link = &mut state.free[index];
+            let mut found = false;
+            while *link != 0 {
+                if *link == buddy {
+                    // SAFETY: free block holds its next pointer.
+                    *link = unsafe { *(buddy as *const usize) };
+                    found = true;
+                    break;
+                }
+                // SAFETY: free block holds its next pointer.
+                link = unsafe { &mut *(*link as *mut usize) };
+            }
+            if !found {
+                break;
+            }
+            block = block.min(buddy);
+            block_size *= 2;
+            index += 1;
+        }
+        unsafe { *(block as *mut usize) = state.free[index] };
+        state.free[index] = block;
         unlock();
     }
 }
