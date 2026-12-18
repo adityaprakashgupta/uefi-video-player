@@ -283,6 +283,52 @@ fn filter_predict(
     let h_taps = taps.get(xoff).ok_or_else(|| internal("bad x fraction"))?;
     let v_taps = taps.get(yoff).ok_or_else(|| internal("bad y fraction"))?;
 
+    // Identity fast paths. Row 0 of both filter tables is
+    // {0, 0, 128, 0, 0, 0} and (p * 128 + 64) >> 7 == p for every
+    // p in 0..=255, so a zero fraction on an axis is an exact copy
+    // along that axis. Whole-pixel blocks (the common ZEROMV case)
+    // become row copies; a single zero axis skips one whole pass.
+    // The bounds contract above is unchanged.
+    if xoff == 0 && yoff == 0 {
+        for row in 0..h {
+            let src_start = src_off + row * src_stride;
+            let dst_start = row * dst_stride;
+            dst[dst_start..dst_start + w]
+                .copy_from_slice(&src[src_start..src_start + w]);
+        }
+        return Ok(());
+    }
+    if xoff == 0 {
+        for row in 0..h {
+            let dst_start = row * dst_stride;
+            for col in 0..w {
+                let mut sum = 0i32;
+                for (tap, coeff) in v_taps.iter().enumerate() {
+                    sum += i32::from(
+                        src[src_off + (row + tap) * src_stride - 2 * src_stride + col],
+                    ) * coeff;
+                }
+                dst[dst_start + col] = round_shift_clamp(sum);
+            }
+        }
+        return Ok(());
+    }
+    if yoff == 0 {
+        for row in 0..h {
+            let start = src_off + row * src_stride - 2;
+            let src_row = &src[start..start + w + 5];
+            let dst_start = row * dst_stride;
+            for col in 0..w {
+                let mut sum = 0i32;
+                for (tap, coeff) in h_taps.iter().enumerate() {
+                    sum += i32::from(src_row[col + tap]) * coeff;
+                }
+                dst[dst_start + col] = round_shift_clamp(sum);
+            }
+        }
+        return Ok(());
+    }
+
     // --- pass 1: horizontal, h + 5 rows into the intermediate buffer ---
     // The intermediate is `unsigned char` in the reference decoder, so the
     // clamp here is part of the arithmetic, not a safety net.

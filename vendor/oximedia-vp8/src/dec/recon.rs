@@ -7,8 +7,25 @@
 #[allow(unused_imports)]
 use alloc::{borrow::ToOwned, format, string::{String, ToString}, vec, vec::Vec};
 use super::predict::{predict_block, predict_subblock, SubBlockEdge};
-use super::transform::{add_residual, idct4x4, iwht4x4};
+use super::transform::{add_residual, add_residual_dc, idct4x4, idct4x4_dc, iwht4x4};
 use super::Decoder;
+
+
+/// Inverse-transform and add one 4x4 residual block, skipping the
+/// transform entirely for all-zero blocks and using the DC-only
+/// shortcut when only coefficient 0 is non-zero. Both are exact:
+/// idct4x4 of zeros is zeros, and idct4x4_dc is the closed form.
+fn add_block(plane: &mut [u8], off: usize, stride: usize, coeffs: &[i32; 16]) {
+    if coeffs[1..].iter().all(|&c| c == 0) {
+        if coeffs[0] != 0 {
+            add_residual_dc(plane, off, stride, idct4x4_dc(coeffs[0]));
+        }
+        return;
+    }
+    let mut blk = *coeffs;
+    idct4x4(&mut blk);
+    add_residual(plane, off, stride, &blk);
+}
 
 impl Decoder<'_> {
     /// Reconstructs a whole-16x16-predicted luma macroblock.
@@ -70,10 +87,8 @@ impl Decoder<'_> {
         for r in 0..4 {
             for col in 0..4 {
                 let sb = r * 4 + col;
-                let mut blk = coeffs[sb];
-                idct4x4(&mut blk);
                 let sb_off = off + r * 4 * stride + col * 4;
-                add_residual(&mut self.planes.y, sb_off, stride, &blk);
+                add_block(&mut self.planes.y, sb_off, stride, &coeffs[sb]);
             }
         }
     }
@@ -133,9 +148,7 @@ impl Decoder<'_> {
                     usize::from(bmodes[sb]),
                     &edge,
                 );
-                let mut blk = coeffs[sb];
-                idct4x4(&mut blk);
-                add_residual(&mut self.planes.y, sb_off, stride, &blk);
+                add_block(&mut self.planes.y, sb_off, stride, &coeffs[sb]);
             }
         }
     }
@@ -246,10 +259,8 @@ impl Decoder<'_> {
             for r in 0..2 {
                 for col in 0..2 {
                     let sb = base + r * 2 + col;
-                    let mut blk = coeffs[sb];
-                    idct4x4(&mut blk);
                     let sb_off = off + r * 4 * stride + col * 4;
-                    add_residual(plane, sb_off, stride, &blk);
+                    add_block(plane, sb_off, stride, &coeffs[sb]);
                 }
             }
         }
