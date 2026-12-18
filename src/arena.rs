@@ -43,7 +43,7 @@ const BUCKETS: usize = 40; // size classes 16 .. 2^43
 /// file froze at "audio decode start"). Frame planes allocated on
 /// AP decode workers stay at or below 4 MiB class, so only BSP
 /// buffers (file, PCM) take this path.
-const LARGE_THRESHOLD: usize = 8 * 1024 * 1024;
+const LARGE_THRESHOLD: usize = 4 * 1024 * 1024;
 /// Buddy coalescing merges freed blocks back up to this size. A
 /// low-resolution play splits the 4 MiB-class blocks a 1080p play
 /// freed into 1 MiB and smaller pieces; without coalescing the next
@@ -52,7 +52,7 @@ const LARGE_THRESHOLD: usize = 8 * 1024 * 1024;
 /// (log sequence 1080p ok, 720p ok, 360p ok, 1080p freeze at 5 s).
 /// Capped at the bootstrap buffer size so buddy arithmetic stays
 /// inside one aligned region.
-const COALESCE_MAX: usize = 8 * 1024 * 1024;
+const COALESCE_MAX: usize = 4 * 1024 * 1024;
 
 struct State {
     bump: usize,
@@ -64,7 +64,7 @@ struct State {
     /// live count is zero, so long-lived picker allocations that
     /// share the heap with play allocations are never reclaimed
     /// from under their owners.
-    chunks: [(usize, usize, usize); 256],
+    chunks: [(usize, usize, usize); 1024],
     chunk_count: usize,
     chunk_hint: usize,
     bootstrap_live: usize,
@@ -81,7 +81,7 @@ static mut STATE: State = State {
     bump: 0,
     bump_end: 0,
     free: [0; BUCKETS],
-    chunks: [(0, 0, 0); 256],
+    chunks: [(0, 0, 0); 1024],
     chunk_count: 0,
     chunk_hint: 0,
     bootstrap_live: 0,
@@ -337,7 +337,7 @@ fn refill(state: &mut State) -> bool {
 /// holding live allocations (the picker file list) are kept, with
 /// their free blocks, exactly as they are.
 pub fn reset_between_plays() -> Stats {
-    let mut reclaim = [(0usize, 0usize); 256];
+    let mut reclaim = [(0usize, 0usize); 1024];
     let mut reclaim_count = 0usize;
     let bootstrap_base = core::ptr::addr_of_mut!(BOOTSTRAP) as usize;
     lock();
@@ -508,7 +508,8 @@ unsafe impl GlobalAlloc for ArenaAllocator {
             // (ptr ^ size). Chunk bases are only page-aligned, so
             // without this a 4 MiB block could start at a 1 MiB
             // offset and merging would overlap live blocks.
-            let mut aligned = (state.bump + size - 1) & !(size - 1);
+            let align = size.min(COALESCE_MAX);
+            let mut aligned = (state.bump + align - 1) & !(align - 1);
             // A fallback chunk (16/4 MiB, page-aligned base) may be
             // too small once alignment is applied; keep refilling
             // while reserve chunks remain instead of failing.
@@ -520,7 +521,7 @@ unsafe impl GlobalAlloc for ArenaAllocator {
                     return null_mut();
                 }
                 refills += 1;
-                aligned = (state.bump + size - 1) & !(size - 1);
+                aligned = (state.bump + align - 1) & !(align - 1);
             }
             state.bump = aligned + size;
             aligned
