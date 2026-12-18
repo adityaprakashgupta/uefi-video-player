@@ -55,6 +55,16 @@ struct State {
     bump: usize,
     bump_end: usize,
     free: [usize; BUCKETS],
+    /// Every chunk ever obtained from firmware, (base, bytes, live
+    /// allocations). This registry is what makes a between-plays
+    /// reset safe: a chunk may be returned to firmware only when its
+    /// live count is zero, so long-lived picker allocations that
+    /// share the heap with play allocations are never reclaimed
+    /// from under their owners.
+    chunks: [(usize, usize, usize); 256],
+    chunk_count: usize,
+    chunk_hint: usize,
+    bootstrap_live: usize,
     /// Chunks obtained on the BSP by prewarm(), waiting to become the
     /// bump chunk, with their sizes (fallback chunks are smaller).
     reserve: [(usize, usize); 64],
@@ -68,6 +78,10 @@ static mut STATE: State = State {
     bump: 0,
     bump_end: 0,
     free: [0; BUCKETS],
+    chunks: [(0, 0, 0); 256],
+    chunk_count: 0,
+    chunk_hint: 0,
+    bootstrap_live: 0,
     reserve: [(0, 0); 64],
     reserve_count: 0,
     bootstrap_used: false,
@@ -141,6 +155,52 @@ fn allocate_chunk() -> Option<(usize, usize)> {
     None
 }
 
+fn register_chunk(state: &mut State, base: usize, bytes: usize) {
+    if state.chunk_count < state.chunks.len() {
+        state.chunks[state.chunk_count] = (base, bytes, 0);
+        state.chunk_count += 1;
+    }
+    // Registry full: the chunk stays untracked and is simply never
+    // reclaimed, which is the pre-reset behaviour, not corruption.
+}
+
+fn chunk_index(state: &mut State, ptr: usize) -> Option<usize> {
+    // Hint first: decode allocations cluster in the current bump
+    // chunk, and this runs under the lock on AP workers.
+    let hint = state.chunk_hint;
+    if hint < state.chunk_count {
+        let (base, bytes, _) = state.chunks[hint];
+        if (base..base + bytes).contains(&ptr) {
+            return Some(hint);
+        }
+    }
+    let found = state.chunks[..state.chunk_count]
+        .iter()
+        .position(|&(base, bytes, _)| (base..base + bytes).contains(&ptr));
+    if let Some(index) = found {
+        state.chunk_hint = index;
+    }
+    found
+}
+
+fn note_alloc(state: &mut State, ptr: usize) {
+    let bootstrap_base = core::ptr::addr_of_mut!(BOOTSTRAP) as usize;
+    if (bootstrap_base..bootstrap_base + BOOTSTRAP_BYTES).contains(&ptr) {
+        state.bootstrap_live += 1;
+    } else if let Some(index) = chunk_index(state, ptr) {
+        state.chunks[index].2 += 1;
+    }
+}
+
+fn note_free(state: &mut State, ptr: usize) {
+    let bootstrap_base = core::ptr::addr_of_mut!(BOOTSTRAP) as usize;
+    if (bootstrap_base..bootstrap_base + BOOTSTRAP_BYTES).contains(&ptr) {
+        state.bootstrap_live = state.bootstrap_live.saturating_sub(1);
+    } else if let Some(index) = chunk_index(state, ptr) {
+        state.chunks[index].2 = state.chunks[index].2.saturating_sub(1);
+    }
+}
+
 /// Reserve accounting for the log, so chunk/reserve arithmetic is
 /// visible instead of guessed after a failure.
 pub struct Stats {
@@ -149,6 +209,9 @@ pub struct Stats {
     pub bump_remaining: usize,
     pub bootstrap_used: bool,
     pub alloc_failures: usize,
+    pub reclaimed_chunks: usize,
+    pub reclaimed_bytes: usize,
+    pub live_chunks: usize,
 }
 
 fn stats(state: &State) -> Stats {
@@ -161,6 +224,9 @@ fn stats(state: &State) -> Stats {
         bump_remaining: state.bump_end.saturating_sub(state.bump),
         bootstrap_used: state.bootstrap_used,
         alloc_failures: state.alloc_failures,
+        reclaimed_chunks: 0,
+        reclaimed_bytes: 0,
+        live_chunks: state.chunk_count,
     }
 }
 
@@ -202,6 +268,7 @@ pub fn prewarm(chunks: usize) -> Stats {
         // AP allocations spin briefly instead of racing the count.
         match allocate_chunk() {
             Some(chunk) => {
+                register_chunk(state, chunk.0, chunk.1);
                 state.reserve[state.reserve_count] = chunk;
                 state.reserve_count += 1;
                 unlock();
@@ -233,6 +300,7 @@ fn refill(state: &mut State) -> bool {
     }
     if on_bsp() {
         if let Some((base, bytes)) = allocate_chunk() {
+            register_chunk(state, base, bytes);
             state.bump = base;
             state.bump_end = base + bytes;
             return true;
@@ -246,6 +314,98 @@ fn refill(state: &mut State) -> bool {
         return true;
     }
     false
+}
+
+/// Reset the arena between picker plays. Call only on the BSP after
+/// the workers have stopped and the play's allocations are dropped.
+///
+/// Multi-play state was the root of the picker-era freezes: the
+/// reserve (640 MiB after a play) stayed held while the next file
+/// and its PCM tried to allocate large contiguous firmware pages,
+/// and fragmented free lists from a low-resolution play starved the
+/// next 1080p play. Reclaiming every chunk with no live allocations
+/// returns that memory to firmware and drops the free blocks that
+/// pointed into it, so the next play starts like the first. Chunks
+/// holding live allocations (the picker file list) are kept, with
+/// their free blocks, exactly as they are.
+pub fn reset_between_plays() -> Stats {
+    let mut reclaim = [(0usize, 0usize); 256];
+    let mut reclaim_count = 0usize;
+    let bootstrap_base = core::ptr::addr_of_mut!(BOOTSTRAP) as usize;
+    lock();
+    // SAFETY: lock held.
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    let mut kept = 0usize;
+    for index in 0..state.chunk_count {
+        let (base, bytes, live) = state.chunks[index];
+        if live == 0 {
+            reclaim[reclaim_count] = (base, bytes);
+            reclaim_count += 1;
+        } else {
+            state.chunks[kept] = (base, bytes, live);
+            kept += 1;
+        }
+    }
+    state.chunk_count = kept;
+    state.chunk_hint = 0;
+    let in_reclaimed = |ptr: usize| {
+        reclaim[..reclaim_count]
+            .iter()
+            .any(|&(base, bytes)| (base..base + bytes).contains(&ptr))
+    };
+    // Reserve chunks are all live-free by construction; drop the
+    // reclaimed ones from the reserve list.
+    let mut reserve_kept = 0usize;
+    for index in 0..state.reserve_count {
+        let chunk = state.reserve[index];
+        if !in_reclaimed(chunk.0) {
+            state.reserve[reserve_kept] = chunk;
+            reserve_kept += 1;
+        }
+    }
+    state.reserve_count = reserve_kept;
+    // Bootstrap buffer resets only when nothing live sits in it.
+    let reset_bootstrap = state.bootstrap_live == 0;
+    if reset_bootstrap {
+        state.bootstrap_used = false;
+    }
+    let in_reset_bootstrap = |ptr: usize| {
+        reset_bootstrap
+            && (bootstrap_base..bootstrap_base + BOOTSTRAP_BYTES).contains(&ptr)
+    };
+    if in_reclaimed(state.bump) || in_reset_bootstrap(state.bump) {
+        state.bump = 0;
+        state.bump_end = 0;
+    }
+    // Drop free blocks pointing into reclaimed memory; keeping one
+    // would hand out firmware pages that no longer belong to us.
+    for bucket in state.free.iter_mut() {
+        let mut link = bucket;
+        while *link != 0 {
+            // SAFETY: free block holds its next pointer.
+            let next = unsafe { *(*link as *const usize) };
+            if in_reclaimed(*link) || in_reset_bootstrap(*link) {
+                *link = next;
+            } else {
+                // SAFETY: free block holds its next pointer.
+                link = unsafe { &mut *(*link as *mut usize) };
+            }
+        }
+    }
+    let mut out = stats(state);
+    out.reclaimed_chunks = reclaim_count;
+    out.reclaimed_bytes = reclaim[..reclaim_count].iter().map(|&(_, b)| b).sum();
+    unlock();
+    // Return pages outside the lock; the chunks are already removed
+    // from every allocator structure, so nothing can reuse them.
+    for &(base, bytes) in &reclaim[..reclaim_count] {
+        if let Some(ptr) = core::ptr::NonNull::new(base as *mut u8) {
+            // SAFETY: chunk came from allocate_pages with bytes/4096
+            // pages and has no live allocations.
+            let _ = unsafe { boot::free_pages(ptr, bytes / 4096) };
+        }
+    }
+    out
 }
 
 pub struct ArenaAllocator;
@@ -335,6 +495,7 @@ unsafe impl GlobalAlloc for ArenaAllocator {
             state.bump = aligned + size;
             aligned
         };
+        note_alloc(state, ptr);
         unlock();
         ptr as *mut u8
     }
@@ -369,6 +530,7 @@ unsafe impl GlobalAlloc for ArenaAllocator {
         // the buddy address is ptr ^ size. Only blocks at least
         // 4 KiB coalesce; smaller lists are long and the scan runs
         // under the lock on APs.
+        note_free(state, ptr as usize);
         let mut block = ptr as usize;
         let mut block_size = size;
         // Bootstrap buffer is only page-aligned, so its blocks are
@@ -377,6 +539,12 @@ unsafe impl GlobalAlloc for ArenaAllocator {
         let in_bootstrap = (bootstrap_base..bootstrap_base + BOOTSTRAP_BYTES).contains(&block);
         while !in_bootstrap && block_size >= 4096 && block_size < COALESCE_MAX {
             let buddy = block ^ block_size;
+            // Never merge across a chunk boundary: reset_between_plays
+            // reclaims whole chunks, and a merged block spanning two
+            // chunks would point into reclaimed firmware pages.
+            if chunk_index(state, block) != chunk_index(state, buddy) {
+                break;
+            }
             let mut link = &mut state.free[index];
             let mut found = false;
             while *link != 0 {

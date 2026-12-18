@@ -198,7 +198,27 @@ fn run() -> Result<(), String> {
                     file.source,
                     &format!("\n=== PLAY {} ({} bytes) ===\n", file.display, file.size),
                 );
-                notice = match play_file(file) {
+                let result = play_file(file);
+                // Workers are stopped inside play_file. Reclaim every
+                // arena chunk with no live allocations before the
+                // next file loads: holding the previous play's
+                // 640 MiB reserve while the next file and PCM
+                // allocate large firmware pages is what froze the
+                // second play in audio decode, and fragmented free
+                // lists starved low -> high resolution transitions.
+                let arena = arena::reset_between_plays();
+                let _ = append_audio_log(
+                    file.source,
+                    &format!(
+                        "arena reset reclaimed_chunks={} reclaimed_mib={} live_chunks={} reserve_mib={} alloc_failures={}\n",
+                        arena.reclaimed_chunks,
+                        arena.reclaimed_bytes / (1024 * 1024),
+                        arena.live_chunks,
+                        arena.reserve_bytes / (1024 * 1024),
+                        arena.alloc_failures
+                    ),
+                );
+                notice = match result {
                     Ok(()) => None,
                     Err(message) => {
                         let _ = append_audio_log(
