@@ -202,7 +202,7 @@ fn run() -> Result<(), String> {
                 // Workers are stopped inside play_file. Reclaim every
                 // arena chunk with no live allocations before the
                 // next file loads: holding the previous play's
-                // 640 MiB reserve while the next file and PCM
+                // arena reserve while the next file and PCM
                 // allocate large firmware pages is what froze the
                 // second play in audio decode, and fragmented free
                 // lists starved low -> high resolution transitions.
@@ -637,13 +637,13 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        // Ten chunks (640 MiB) of reserve, topped up here after the
-        // file and PCM are already in RAM. Four chunks starved the
-        // second picker play of the 1080p original: since the large
-        // threshold rose to 8 MiB, luma planes (4 MiB class) come
-        // from the arena, and the prefill peak drained the reserve,
-        // an AP allocation failed and panicked that core, and the
-        // BSP hung waiting for picture rows that never publish.
+        // Ten chunks (160 MiB) of reserve, topped up here after the
+        // file and PCM are already in RAM, for AP decode allocations
+        // (luma planes are 4 MiB class) that cannot call Boot
+        // Services. This used to reserve 640 MiB by a stale target
+        // formula; allocating and later freeing that much fragmented
+        // firmware memory until the next play's large allocation
+        // failed in audio decode.
         arena::prewarm(10);
         let workers = mp::Workers::start();
         if workers.count > 0 {
