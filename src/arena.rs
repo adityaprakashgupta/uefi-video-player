@@ -26,10 +26,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use uefi::boot::{self, AllocateType, MemoryType};
 
-const CHUNK_BYTES: usize = 64 * 1024 * 1024;
+const CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// Smaller chunks tried when a full chunk allocation fails, so a
 /// fragmented memory map degrades the reserve instead of emptying it.
-const CHUNK_FALLBACKS: [usize; 3] = [CHUNK_BYTES, 16 * 1024 * 1024, 4 * 1024 * 1024];
+const CHUNK_FALLBACKS: [usize; 3] = [CHUNK_BYTES, 4 * 1024 * 1024, 1024 * 1024];
 const BOOTSTRAP_BYTES: usize = 8 * 1024 * 1024;
 const BUCKETS: usize = 40; // size classes 16 .. 2^43
 /// Allocations at or above this go straight to UEFI pages on the BSP.
@@ -57,7 +57,7 @@ struct State {
     free: [usize; BUCKETS],
     /// Chunks obtained on the BSP by prewarm(), waiting to become the
     /// bump chunk, with their sizes (fallback chunks are smaller).
-    reserve: [(usize, usize); 16],
+    reserve: [(usize, usize); 64],
     reserve_count: usize,
     bootstrap_used: bool,
     alloc_failures: usize,
@@ -68,7 +68,7 @@ static mut STATE: State = State {
     bump: 0,
     bump_end: 0,
     free: [0; BUCKETS],
-    reserve: [(0, 0); 16],
+    reserve: [(0, 0); 64],
     reserve_count: 0,
     bootstrap_used: false,
     alloc_failures: 0,
@@ -184,7 +184,7 @@ pub fn prewarm(chunks: usize) -> Stats {
     // chunk allocation fails, allocate_chunk falls back to 16/4 MiB
     // chunks, and a count-based target then reports a full reserve
     // that holds a fraction of the expected memory.
-    let target_bytes = chunks * CHUNK_BYTES;
+    let target_bytes = chunks * 64 * 1024 * 1024;
     loop {
         lock();
         // SAFETY: lock held, STATE only touched under lock.
@@ -324,7 +324,7 @@ unsafe impl GlobalAlloc for ArenaAllocator {
             // while reserve chunks remain instead of failing.
             let mut refills = 0;
             while aligned + size > state.bump_end {
-                if refills > 16 || !refill(state) {
+                if refills > 64 || !refill(state) {
                     state.alloc_failures += 1;
                     unlock();
                     return null_mut();
