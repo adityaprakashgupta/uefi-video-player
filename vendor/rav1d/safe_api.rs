@@ -1,8 +1,11 @@
 //! Small safe wrapper over the internal rav1d API for the player.
 //!
-//! Single-threaded only: `n_threads` is fixed at 1, which keeps the
-//! decoder on the calling core (no worker threads are spawned in
-//! that mode). Packets are whole AV1 temporal units as stored in
+//! `n_threads` above 1 enables tile/sbrow threading
+//! (`max_frame_delay` stays 1, so decode is synchronous and no
+//! frame threading happens); workers run on the host spawner
+//! registered through `crate::shim::thread::set_spawner`. Without
+//! a spawner the thread count is clamped to 1. Packets are whole
+//! AV1 temporal units as stored in
 //! MKV/WebM/MP4; pictures come out in display order with the
 //! timestamp of the packet that carried them.
 
@@ -45,8 +48,17 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new() -> Result<Self, String> {
+        Self::with_threads(1)
+    }
+
+    pub fn with_threads(threads: usize) -> Result<Self, String> {
+        let threads = if crate::shim::thread::has_spawner() {
+            threads.clamp(1, 8)
+        } else {
+            1
+        };
         let settings = Rav1dSettings {
-            n_threads: 1,
+            n_threads: threads as i32,
             max_frame_delay: 1,
             apply_grain: true,
             logger: None,

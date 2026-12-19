@@ -116,7 +116,7 @@ pub fn make_decoder(
         VideoCodec::H264 { avcc } => Box::new(H264Decoder::new(avcc.clone(), threads)?),
         VideoCodec::Vp9 => Box::new(Vp9Decoder::new(threads)),
         VideoCodec::Vp8 => Box::new(Vp8Decoder::new()),
-        VideoCodec::Av1 { config_obus } => Box::new(Av1Decoder::new(config_obus.clone())?),
+        VideoCodec::Av1 { config_obus } => Box::new(Av1Decoder::new(config_obus.clone(), threads)?),
         VideoCodec::Mpeg2 { config } => Box::new(Mpeg2Decoder::new(config.clone())?),
         VideoCodec::Mpeg4 { config } => Box::new(Mpeg4Decoder::new(config.clone())?),
     })
@@ -438,9 +438,10 @@ impl VideoDecoder for Vp8Decoder {
 }
 
 /// AV1 through the vendored `rav1d` decoder (dav1d Rust port),
-/// scalar kernels, single-threaded: rav1d's worker threads are std
-/// threads, which do not exist here, so `n_threads` stays 1 and
-/// decoding runs on the calling core. Packets are whole temporal
+/// scalar kernels, tile/sbrow threading on the host spawner
+/// (dedicated MP AP slots in the player, std threads in the host
+/// check) with `max_frame_delay = 1` so decode stays synchronous.
+/// Packets are whole temporal
 /// units as stored in MKV/WebM/MP4; the sequence header from the
 /// container configuration is fed on init and on every seek reset.
 struct Av1Decoder {
@@ -450,10 +451,10 @@ struct Av1Decoder {
 }
 
 impl Av1Decoder {
-    fn new(config_obus: Vec<u8>) -> Result<Self, String> {
+    fn new(config_obus: Vec<u8>, threads: usize) -> Result<Self, String> {
         let mut decoder = Self {
             config_obus,
-            inner: rav1d::safe_api::Decoder::new()?,
+            inner: rav1d::safe_api::Decoder::with_threads(threads)?,
             ready: VecDeque::new(),
         };
         decoder.feed_config()?;
@@ -535,11 +536,11 @@ impl VideoDecoder for Av1Decoder {
     }
 
     fn seek_reset(&mut self) -> Result<(), String> {
-        // Fresh decoder built before the old one drops, the same
-        // order as the other adapters; the caller quiesces decode
-        // jobs first (AV1 decode is single-core here anyway).
-        let inner = rav1d::safe_api::Decoder::new()?;
-        self.inner = inner;
+        // Flush in place: tile workers stay alive across seeks, so
+        // no respawn and no transient double worker set. Decode is
+        // synchronous (max_frame_delay = 1), so no frame is in
+        // flight at a seek point.
+        self.inner.flush();
         self.ready.clear();
         self.feed_config()
     }

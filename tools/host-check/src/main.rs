@@ -12,7 +12,13 @@ mod video;
 
 use video::VideoDecoder;
 
+fn std_spawner(job: Box<dyn FnOnce() + Send>) -> bool {
+    std::thread::spawn(job);
+    true
+}
+
 fn main() {
+    rav1d::shim::thread::set_spawner(std_spawner);
     let path = std::env::args().nth(1).expect("usage: host-check VIDEO.MP4");
     let data = std::fs::read(&path).unwrap();
     let name = std::path::Path::new(&path).file_name().unwrap().to_string_lossy();

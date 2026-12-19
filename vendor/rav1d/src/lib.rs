@@ -759,11 +759,21 @@ impl Rav1dContext {
             return;
         }
         let ttd = &*self.task_thread;
-        let _task_thread_lock = ttd.lock.lock();
-        for tc in self.tc.iter() {
-            tc.thread_data.die.set(true);
+        {
+            let _task_thread_lock = ttd.lock.lock();
+            for tc in self.tc.iter() {
+                tc.thread_data.die.set(true);
+            }
+            ttd.cond.notify_all();
         }
-        ttd.cond.notify_all();
+        // Join: on the UEFI AP slots the workers must have exited
+        // (and freed their slots) before the pool stops or a new
+        // decoder spawns its own set.
+        for tc in self.tc.iter() {
+            if let crate::src::internal::Rav1dContextTaskType::Worker(handle) = &tc.task {
+                handle.wait();
+            }
+        }
     }
 }
 
