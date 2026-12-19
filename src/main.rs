@@ -959,7 +959,7 @@ fn play_video(
     }
     let mut decoder = video::make_decoder(&media.video_codec, decode_threads)?;
     if let Some(source) = log {
-        let _ = append_audio_log(source, "decoder created, prefill start\n");
+        let _ = append_audio_log(source, &format!("decoder created, rav1d_workers_claimed={}, prefill start\n", mp::rav1d_claimed_count()));
     }
     let mut decode_us: u64 = 0;
     let mut packet_index = 0usize;
