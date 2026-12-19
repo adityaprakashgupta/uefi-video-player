@@ -94,12 +94,18 @@ struct Rav1dSlot {
     // 0 = free, 1 = being filled, 2 = ready, 3 = claimed/running
     state: AtomicUsize,
     job: UnsafeCell<Option<Box<dyn FnOnce() + Send>>>,
+    // Firmware AP stacks are small (tens of KiB); rav1d's worker
+    // call depth overflows them, which hung prefill with a blank
+    // screen. Each slot carries an 8 MiB stack allocated on the
+    // BSP at submit time; the claiming AP switches to it.
+    stack: UnsafeCell<Option<alloc::vec::Vec<u8>>>,
 }
 unsafe impl Sync for Rav1dSlot {}
 static RAV1D_SLOT_LIST: [Rav1dSlot; RAV1D_SLOTS] = [const {
     Rav1dSlot {
         state: AtomicUsize::new(0),
         job: UnsafeCell::new(None),
+        stack: UnsafeCell::new(None),
     }
 }; RAV1D_SLOTS];
 
@@ -114,7 +120,10 @@ pub fn submit_rav1d(job: Box<dyn FnOnce() + Send>) -> bool {
             .is_ok()
         {
             // SAFETY: state 1 is exclusively ours until we publish 2.
-            unsafe { *slot.job.get() = Some(job) };
+            unsafe {
+                *slot.job.get() = Some(job);
+                *slot.stack.get() = Some(alloc::vec![0u8; 8 * 1024 * 1024]);
+            }
             slot.state.store(2, Ordering::Release);
             return true;
         }
@@ -122,7 +131,7 @@ pub fn submit_rav1d(job: Box<dyn FnOnce() + Send>) -> bool {
     false
 }
 
-fn claim_rav1d_slot() -> Option<(usize, Box<dyn FnOnce() + Send>)> {
+fn claim_rav1d_slot() -> Option<(usize, Box<dyn FnOnce() + Send>, alloc::vec::Vec<u8>)> {
     for (index, slot) in RAV1D_SLOT_LIST.iter().enumerate() {
         if slot
             .state
@@ -132,10 +141,57 @@ fn claim_rav1d_slot() -> Option<(usize, Box<dyn FnOnce() + Send>)> {
             // SAFETY: state 3 is exclusively ours; the submitter
             // published the job before storing state 2.
             let job = unsafe { (*slot.job.get()).take() };
-            return job.map(|job| (index, job));
+            let stack = unsafe { (*slot.stack.get()).take() };
+            if let (Some(job), Some(stack)) = (job, stack) {
+                return Some((index, job, stack));
+            }
+            return None;
         }
     }
     None
+}
+
+extern "C" fn run_rav1d_job(job: *mut core::ffi::c_void) {
+    // SAFETY: job is a leaked Box<Box<dyn FnOnce() + Send>>.
+    let job = unsafe { Box::from_raw(job.cast::<Box<dyn FnOnce() + Send>>()) };
+    (*job)();
+}
+
+/// Run `job` on the slot's own 8 MiB stack, then switch back.
+/// The stack Vec stays alive in this frame (on the firmware
+/// stack) until the job returns.
+fn run_on_slot_stack(job: Box<dyn FnOnce() + Send>, stack: alloc::vec::Vec<u8>) {
+    let job = Box::into_raw(Box::new(job)).cast::<core::ffi::c_void>();
+    // 16-byte aligned top, with a red-zone-free margin below it.
+    let top = (stack.as_ptr() as usize + stack.len()) & !0xf;
+    let saved: usize;
+    // SAFETY: top is inside the live stack allocation; run_rav1d_job
+    // returns normally, after which the firmware stack is restored
+    // before anything touches it again. Callee-saved registers are
+    // preserved by the called function per the SysV ABI, and the
+    // compiler is told rax/rcx/rdx/rsi/rdi/r8-r11 are clobbered.
+    unsafe {
+        core::arch::asm!(
+            "mov {saved}, rsp",
+            "mov rsp, {top}",
+            "call {func}",
+            "mov rsp, {saved}",
+            saved = out(reg) saved,
+            top = in(reg) top,
+            func = in(reg) run_rav1d_job as usize,
+            in("rdi") job,
+            lateout("rax") _,
+            lateout("rcx") _,
+            lateout("rdx") _,
+            lateout("rsi") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r10") _,
+            lateout("r11") _,
+        );
+    }
+    let _ = saved;
+    drop(stack);
 }
 
 fn release_rav1d_slot(index: usize) {
@@ -372,13 +428,11 @@ fn worker_loop() {
             // Back off: checking the job lock every spin from 15 APs
             // contends with the BSP. Poll it every 256 pauses.
             idle = idle.wrapping_add(1);
-            if idle % 64 == 0 {
-                if let Some((slot, job)) = claim_rav1d_slot() {
-                    idle = 0;
-                    job();
-                    release_rav1d_slot(slot);
-                    continue;
-                }
+            if let Some((slot, job, stack)) = claim_rav1d_slot() {
+                idle = 0;
+                run_on_slot_stack(job, stack);
+                release_rav1d_slot(slot);
+                continue;
             }
             if idle % 256 == 0 {
                 if let Some(job) = pop_job() {

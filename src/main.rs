@@ -954,7 +954,13 @@ fn play_video(
     if video_packets.is_empty() {
         return Err(String::from("container has no video packets"));
     }
+    if let Some(source) = log {
+        let _ = append_audio_log(source, &format!("decoder create threads={decode_threads}\n"));
+    }
     let mut decoder = video::make_decoder(&media.video_codec, decode_threads)?;
+    if let Some(source) = log {
+        let _ = append_audio_log(source, "decoder created, prefill start\n");
+    }
     let mut decode_us: u64 = 0;
     let mut packet_index = 0usize;
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
@@ -962,6 +968,9 @@ fn play_video(
     while frame_queue.len() < 16 && packet_index < video_packets.len() {
         decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue)?;
         packet_index += 1;
+        if let Some(source) = log {
+            let _ = append_audio_log(source, &format!("prefill packet={packet_index} frames={}\n", frame_queue.len()));
+        }
     }
     if frame_queue.is_empty() {
         decoder.flush();
