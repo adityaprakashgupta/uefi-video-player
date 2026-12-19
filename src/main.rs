@@ -46,7 +46,7 @@ fn main() -> Status {
     // No GOP mode set anywhere: firmware native mode only, exactly as
     // the pre-picker build. Setting a mode dropped this firmware to a
     // low-resolution letterboxed mode for picker and video alike.
-    match run() {
+    match run_on_large_stack() {
         Ok(()) => Status::SUCCESS,
         Err(_message) => {
             // No stdout writes anywhere: uefi::println! panics when the
@@ -55,6 +55,58 @@ fn main() -> Status {
             boot::stall(Duration::from_secs(10));
             Status::ABORTED
         }
+    }
+}
+
+extern "C" fn run_entry() -> usize {
+    usize::from(run().is_ok())
+}
+
+/// Run the whole player on a 32 MiB stack. The UEFI specification
+/// only guarantees a 128 KiB BSP stack, while rav1d context
+/// construction and frame init use well over that (host-check with
+/// a 128 KiB main stack aborts with stack overflow on the 1080p
+/// AV1 test file). On the laptop that overflow hit the firmware
+/// guard page during AV1 prefill: blank screen, no frame, while
+/// every other codec played. The AP tile workers already have
+/// their own large stacks; the BSP now does too.
+fn run_on_large_stack() -> Result<(), String> {
+    const STACK_BYTES: usize = 32 * 1024 * 1024;
+    let stack = boot::allocate_pages(
+        boot::AllocateType::AnyPages,
+        boot::MemoryType::LOADER_DATA,
+        STACK_BYTES / 4096,
+    )
+    .map_err(|_| String::from("could not allocate main stack"))?;
+    let top = (stack.as_ptr() as usize + STACK_BYTES) & !0xf;
+    let ok: usize;
+    // SAFETY: top is inside the live stack allocation; run_entry
+    // returns normally and the firmware stack is restored from the
+    // callee-saved rbx before anything touches it again. Microsoft
+    // x64 ABI: 32-byte shadow space, rax/rcx/rdx/r8-r11 caller-saved.
+    unsafe {
+        asm!(
+            "mov rbx, rsp",
+            "mov rsp, {top}",
+            "sub rsp, 32",
+            "call {func}",
+            "mov rsp, rbx",
+            top = in(reg) top,
+            func = in(reg) run_entry as usize,
+            out("rax") ok,
+            lateout("rcx") _,
+            lateout("rdx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r10") _,
+            lateout("r11") _,
+        );
+    }
+    let _ = unsafe { boot::free_pages(stack, STACK_BYTES / 4096) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(String::from("player failed"))
     }
 }
 
