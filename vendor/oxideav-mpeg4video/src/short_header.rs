@@ -49,7 +49,7 @@ use crate::block::{
     pattern_code,
 };
 use crate::frame_decode::PVopMbContent;
-use crate::idct::idct_8x8;
+use crate::idct::BlockTransform;
 use crate::inverse_quant::{InverseQuantContext, inverse_quant_method2};
 use crate::macroblock::{
     DerivedMbType, MCBPC_I, MCBPC_P, decode_cbpy4, decode_mcbpc, dquant_value,
@@ -466,7 +466,7 @@ fn intra_block(
             short_video_header: true,
         },
     );
-    Ok(idct_8x8(&f, 8))
+    Ok(BlockTransform::VariantRc.apply(&f, 8))
 }
 
 /// Decode the macroblock layer of one short-header picture from a
@@ -596,7 +596,7 @@ pub fn decode_short_header_macroblocks(
                     ac_pred_flag: false,
                     alternate_vertical_scan: false,
                     intra_mismatch_exempt: false,
-                    transform: crate::idct::BlockTransform::SPEC,
+                    transform: crate::idct::BlockTransform::VariantRc,
                 };
                 let mut residual = InterMacroblock::zero();
                 for (i, &is_coded) in coded.iter().enumerate() {
