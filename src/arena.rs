@@ -18,16 +18,20 @@ const BUCKETS: usize = 40; // size classes 16 .. 2^43
 /// Allocations at or above this go straight to UEFI pages on the BSP.
 /// The arena chunk is 64 MiB, so a 110 MiB file buffer (128 MiB size
 /// class) previously overflowed the chunk and corrupted memory.
-const LARGE_THRESHOLD: usize = 4 * 1024 * 1024;
+const LARGE_THRESHOLD: usize = 32 * 1024 * 1024;
+const RESERVE_SLOTS: usize = 24;
 
 struct State {
     bump: usize,
     bump_end: usize,
     free: [usize; BUCKETS],
+    reserve: [usize; RESERVE_SLOTS],
+    reserve_count: usize,
+    bsp_apic: u32,
 }
 
 static LOCK: AtomicBool = AtomicBool::new(false);
-static mut STATE: State = State { bump: 0, bump_end: 0, free: [0; BUCKETS] };
+static mut STATE: State = State { bump: 0, bump_end: 0, free: [0; BUCKETS], reserve: [0; RESERVE_SLOTS], reserve_count: 0, bsp_apic: u32::MAX };
 
 fn lock() {
     while LOCK.swap(true, Ordering::AcqRel) {
@@ -66,10 +70,11 @@ pub fn snapshot() -> Snapshot {
     lock();
     // SAFETY: lock held.
     let bump_remaining = unsafe { STATE.bump_end - STATE.bump };
+    let reserve_chunks = unsafe { STATE.reserve_count };
     unlock();
     Snapshot {
-        reserve_chunks: 0,
-        reserve_bytes: 0,
+        reserve_chunks,
+        reserve_bytes: reserve_chunks * CHUNK_BYTES,
         bump_remaining,
         bootstrap_used: false,
         alloc_failures: 0,
@@ -98,26 +103,51 @@ pub fn reset_between_plays() -> Reset {
     }
 }
 
-/// Pre-warm arena chunks on the BSP before AP workers start.
+fn apic_id() -> u32 {
+    // SAFETY: CPUID leaf 1 is available on every x86_64.
+    core::arch::x86_64::__cpuid(1).ebx >> 24
+}
+
+/// Record the BSP and fill the chunk reserve. Must run on the BSP
+/// before AP workers start. The old prewarm only refilled the bump
+/// chunk, so the reserve never existed: when the bump ran out
+/// during AV1 prefill, whichever core held the arena lock called
+/// Boot Services allocate_pages. On an AP that hangs the machine
+/// on a blank screen. Refill now pops a reserve chunk and never
+/// calls Boot Services off the BSP.
 pub fn prewarm(chunks: usize) {
-    for _ in 0..chunks {
-        lock();
-        // SAFETY: lock held, STATE only touched under lock.
-        unsafe {
-            if STATE.bump_end - STATE.bump < CHUNK_BYTES / 2 {
-                refill(&mut *core::ptr::addr_of_mut!(STATE));
+    lock();
+    // SAFETY: lock held, STATE only touched under lock.
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    state.bsp_apic = apic_id();
+    while state.reserve_count < chunks.min(RESERVE_SLOTS) {
+        match boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, CHUNK_BYTES / 4096) {
+            Ok(ptr) => {
+                state.reserve[state.reserve_count] = ptr.as_ptr() as usize;
+                state.reserve_count += 1;
             }
+            Err(_) => break,
         }
-        unlock();
     }
+    if state.bump_end - state.bump < CHUNK_BYTES / 2 {
+        refill(state);
+    }
+    unlock();
 }
 
 fn refill(state: &mut State) -> bool {
-    let pages = CHUNK_BYTES / 4096;
-    match boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages) {
+    if state.reserve_count > 0 {
+        state.reserve_count -= 1;
+        state.bump = state.reserve[state.reserve_count];
+        state.bump_end = state.bump + CHUNK_BYTES;
+        return true;
+    }
+    // Reserve empty: only the BSP may call Boot Services.
+    if apic_id() != state.bsp_apic {
+        return false;
+    }
+    match boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, CHUNK_BYTES / 4096) {
         Ok(ptr) => {
-            // Keep the tail of the old chunk usable via its free bucket is
-            // complex; simply abandon the remainder (bounded waste).
             state.bump = ptr.as_ptr() as usize;
             state.bump_end = state.bump + CHUNK_BYTES;
             true
@@ -159,12 +189,16 @@ unsafe impl GlobalAlloc for ArenaAllocator {
             state.free[index] = unsafe { *(ptr as *const usize) };
             ptr
         } else {
-            if state.bump_end - state.bump < size && !refill(state) {
-                unlock();
-                return null_mut();
+            let align = layout.align().min(4096);
+            let aligned = (state.bump + align - 1) & !(align - 1);
+            if state.bump_end < aligned || state.bump_end - aligned < size {
+                if !refill(state) {
+                    unlock();
+                    return null_mut();
+                }
             }
-            let ptr = state.bump;
-            state.bump += size;
+            let ptr = (state.bump + align - 1) & !(align - 1);
+            state.bump = ptr + size;
             ptr
         };
         unlock();

@@ -38,6 +38,9 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
+    // Record the BSP and fill the arena reserve before any AP can
+    // allocate: AP cores must never call Boot Services.
+    arena::prewarm(16);
     // Firmware arms a 5-minute watchdog before starting a boot option.
     // A picker session plus a long video exceeds it, and expiry resets
     // the machine mid-playback (video freezes, audio loops in the DMA
@@ -81,18 +84,17 @@ fn run_on_large_stack() -> Result<(), String> {
     let top = (stack.as_ptr() as usize + STACK_BYTES) & !0xf;
     let ok: usize;
     // SAFETY: top is inside the live stack allocation; run_entry
-    // returns normally and the firmware stack is restored from the
-    // callee-saved rbx before anything touches it again. Microsoft
+    // returns normally and the firmware stack is restored from r10 before anything touches it again. Microsoft
     // x64 ABI: 32-byte shadow space, rax/rcx/rdx/r8-r11 caller-saved.
     unsafe {
         asm!(
-            "mov rbx, rsp",
-            "mov rsp, {top}",
+            "mov r10, rsp",
+            "mov rsp, r8",
             "sub rsp, 32",
-            "call {func}",
-            "mov rsp, rbx",
-            top = in(reg) top,
-            func = in(reg) run_entry as usize,
+            "call r9",
+            "mov rsp, r10",
+            in("r8") top,
+            in("r9") run_entry as usize,
             out("rax") ok,
             lateout("rcx") _,
             lateout("rdx") _,
@@ -686,7 +688,7 @@ impl Renderer {
         .map_err(|error| format!("could not clear display: {error:?}"))?;
         // Pre-picker behaviour: prewarm four 64 MiB chunks on the BSP
         // before AP workers start, after file and PCM are in RAM.
-        arena::prewarm(4);
+        arena::prewarm(16);
         let workers = mp::Workers::start();
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
