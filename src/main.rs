@@ -38,13 +38,13 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    // Record the BSP and take a 2 GiB arena pool upfront, before the
-    // picker or any file load fragments firmware memory: AP cores
-    // must never call Boot Services, and late 64 MiB contiguous
-    // allocations fail after many plays (reserve drained 1024 -> 64
-    // MiB in the last play, then video froze while audio played).
-    // The laptop has 16 GiB; holding 2 GiB for the session is fine.
-    arena::prewarm(32);
+    // OS-style memory ownership: read the firmware memory map and
+    // claim an 8-12 GiB pool upfront (leaving firmware a reserve),
+    // before the picker or any file load. Every Rust allocation is
+    // then served by our own allocator; AP cores never call Boot
+    // Services, and the playback epoch resets between files so
+    // fragmentation cannot accumulate across plays.
+    arena::init_pool();
     // Firmware arms a 5-minute watchdog before starting a boot option.
     // A picker session plus a long video exceeds it, and expiry resets
     // the machine mid-playback (video freezes, audio loops in the DMA
@@ -264,17 +264,24 @@ struct VideoFile {
 }
 
 fn run() -> Result<(), String> {
+    // The picker file list lives for the whole session: allocate it
+    // in the permanent region, outside the per-play epoch.
+    arena::set_permanent_mode(true);
     let files = scan_video_files();
+    arena::set_permanent_mode(false);
     if let Some(first) = files.first() {
         let arena = arena::snapshot();
         let _ = append_audio_log(
             first.source,
             &format!(
-                "arena reserve_chunks={} reserve_bytes={} bump_remaining={} bootstrap_used={} alloc_failures={}\n",
-                arena.reserve_chunks,
-                arena.reserve_bytes,
-                arena.bump_remaining,
-                arena.bootstrap_used,
+                "memory pool_mib={} conventional_mib={} firmware_reserve_mib={} permanent_mib={} permanent_used_kib={} epoch_cursor_mib={} live_allocations={} alloc_failures={}\n",
+                arena.pool_bytes / (1024 * 1024),
+                arena.conventional_bytes / (1024 * 1024),
+                arena.firmware_reserve_bytes / (1024 * 1024),
+                arena.permanent_bytes / (1024 * 1024),
+                arena.permanent_used / 1024,
+                arena.epoch_cursor_bytes / (1024 * 1024),
+                arena.live_allocations,
                 arena.alloc_failures
             ),
         );
@@ -299,25 +306,36 @@ fn run() -> Result<(), String> {
                     &format!("\n=== PLAY {} ({} bytes) ===\n", file.display, file.size),
                 );
                 let result = play_file(file);
-                // Workers are stopped inside play_file. Reclaim every
-                // arena chunk with no live allocations before the
-                // next file loads: holding the previous play's
-                // arena reserve while the next file and PCM
-                // allocate large firmware pages is what froze the
-                // second play in audio decode, and fragmented free
-                // lists starved low -> high resolution transitions.
-                let arena = arena::reset_between_plays();
+                // Workers, decoder and audio are stopped inside
+                // play_file. Wait for any AV1 slot or job to drain,
+                // then reset the playback epoch: fragmentation from
+                // this codec cannot starve the next file. Live
+                // allocations (picker, codec tables, the error
+                // string below) are survivor-reserved by the reset.
+                mp::clear_audio_pump();
+                for _ in 0..500 {
+                    if mp::rav1d_claimed_count() == 0 && mp::active_jobs() == 0 {
+                        break;
+                    }
+                    boot::stall(Duration::from_millis(10));
+                }
+                let arena = if mp::rav1d_claimed_count() == 0 && mp::active_jobs() == 0 {
+                    arena::reset_between_plays()
+                } else {
+                    arena::reset_skipped()
+                };
                 let _ = append_audio_log(
                     file.source,
                     &format!(
-                        "arena reset reclaimed_chunks={} reclaimed_mib={} live_chunks={} reserve_mib={} alloc_failures={}\n",
-                        arena.reclaimed_chunks,
-                        arena.reclaimed_bytes / (1024 * 1024),
-                        arena.live_chunks,
+                        "memory reset skipped={} pool_mib={} survivor_segments={} survivor_kib={} alloc_failures={}\n",
+                        arena.skipped,
                         arena.reserve_bytes / (1024 * 1024),
+                        arena.survivor_segments,
+                        arena.survivor_bytes / 1024,
                         arena.alloc_failures
                     ),
                 );
+                arena::set_permanent_mode(true);
                 notice = match result {
                     Ok(()) => None,
                     Err(message) => {
@@ -328,6 +346,7 @@ fn run() -> Result<(), String> {
                         Some(format!("Error playing {}: {message}", file.display))
                     }
                 };
+                arena::set_permanent_mode(false);
             }
             None => {
                 return Ok(());
@@ -492,7 +511,7 @@ fn play_file(file: &VideoFile) -> Result<(), String> {
     marker(source, "[v37] HDA init done");
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
-    marker(source, "[v37] playback start (arena prewarm + MP inside)");
+    marker(source, "[v37] playback start (memory pool + MP inside)");
     let result = play_video(&media, audio_device.as_mut(), logging.then_some(source));
     if logging {
         if let Err(error) = &result {
@@ -742,9 +761,8 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        // Pre-picker behaviour: prewarm four 64 MiB chunks on the BSP
-        // before AP workers start, after file and PCM are in RAM.
-        arena::prewarm(32);
+        // The memory pool was claimed at entry; workers allocate
+        // only from it and never call Boot Services.
         let workers = mp::Workers::start();
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
@@ -1463,17 +1481,13 @@ fn play_video(
         }
         if let Some(source) = log {
             if now >= next_log_us {
-                // BSP top-up: AP workers must never find the reserve
-                // empty, their allocation would fail and freeze video
-                // while audio keeps playing.
-                arena::prewarm(32);
                 let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_reserve_chunks={} arena_reserve_mib={} arena_bump_kib={} arena_alloc_failures={} arena_chunks={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
                     decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000,
-                    arena.reserve_chunks, arena.reserve_bytes / (1024 * 1024), arena.bump_remaining / 1024, arena.alloc_failures, arena.live_chunks
+                    arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch
                 );
                 if append_audio_log(source, &line).is_none() {
                     log = None;

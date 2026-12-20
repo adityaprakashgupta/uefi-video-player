@@ -210,6 +210,7 @@ fn release_rav1d_slot(index: usize) {
 }
 
 fn finish_job() { JOB_ACTIVE.fetch_sub(1, Ordering::AcqRel); }
+pub fn active_jobs() -> usize { JOB_ACTIVE.load(Ordering::Acquire) }
 /// Cancel queued decode jobs and wait for in-flight ones to finish.
 /// Must be called before dropping/recreating the decoder on seek, so no
 /// AP job touches the old decoder's pictures afterwards. Returns how many
@@ -470,11 +471,12 @@ pub struct Workers {
     pub count: usize,
     pub total_cores: usize,
     pub status: String,
+    stopped: core::cell::Cell<bool>,
 }
 
 impl Workers {
     pub fn start() -> Self {
-        let fallback = |status: String| Self { count: 0, total_cores: 1, status };
+        let fallback = |status: String| Self { count: 0, total_cores: 1, status, stopped: core::cell::Cell::new(true) };
         let handle = match boot::get_handle_for_protocol::<MpServices>() {
             Ok(handle) => handle,
             Err(error) => return fallback(format!("get_handle failed: {error:?}")),
@@ -502,6 +504,7 @@ impl Workers {
                 count: 0,
                 total_cores: count.enabled.max(1),
                 status: format!("only {} enabled processor(s)", count.enabled),
+                stopped: core::cell::Cell::new(true),
             };
         }
         // Non-blocking StartupAllAPs: WaitEvent is signalled when every AP
@@ -531,6 +534,7 @@ impl Workers {
                     count: started,
                     total_cores: count.enabled,
                     status: format!("startup_all_aps ok, {started}/{} APs entered worker loop", count.enabled - 1),
+                    stopped: core::cell::Cell::new(false),
                 }
             }
             Err(error) => fallback(format!("startup_all_aps failed: {error:?}")),
@@ -594,7 +598,7 @@ impl Workers {
         // the current GENERATION (see worker_loop) and from waiting
         // here until every AP has actually exited before returning,
         // so a restart can never race the previous play's workers.
-        if self.count == 0 {
+        if self.count == 0 || self.stopped.replace(true) {
             return;
         }
         quiesce_jobs();
@@ -607,5 +611,13 @@ impl Workers {
             }
             boot::stall(core::time::Duration::from_millis(10));
         }
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        // Early error returns from play_video must not leave APs
+        // spinning into the next play or the epoch reset.
+        self.stop();
     }
 }
