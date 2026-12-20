@@ -1113,7 +1113,7 @@ pub struct ScratchInterIntra {
 // Larger of the two between `ScratchInter` and `ScratchInterIntra`.
 const SCRATCH_SIZE: usize = mem::size_of::<ScratchInter>();
 #[derive(FromZeroes)]
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct TaskContextScratch([u8; SCRATCH_SIZE]);
 
 impl TaskContextScratch {
