@@ -298,7 +298,7 @@ fn run() -> Result<(), String> {
     let mut selected = 0usize;
     let mut notice: Option<String> = None;
     loop {
-        match pick_file(&files, &mut selected, notice.as_deref()) {
+        match pick_file(&files, &mut selected, notice.as_deref(), files[0].source) {
             Some(index) => {
                 let file = &files[index];
                 let _ = append_audio_log(
@@ -385,7 +385,8 @@ fn clear_screen_gop() {
     }
 }
 
-fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>) -> Option<usize> {
+fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, log_source: Handle) -> Option<usize> {
+    let _ = append_audio_log(log_source, "picker enter\n");
     // Drain keys queued during playback (including the Esc that stopped
     // it) so they cannot immediately exit the picker.
     for _ in 0..64 {
@@ -393,6 +394,7 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>) ->
             break;
         }
     }
+    let _ = append_audio_log(log_source, "picker keys drained\n");
     const PAGE: usize = 18;
     const LIST_ROW: usize = 3;
     // Fixed-row rendering: every line is written at an absolute cursor
@@ -406,7 +408,7 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>) ->
         use core::fmt::Write as _;
         uefi::system::with_stdout(|stdout| {
             let _ = stdout.set_cursor_position(0, row);
-            let _ = write!(stdout, "{text:<100}");
+            let _ = write!(stdout, "{text:<160}");
             let _ = stdout.set_cursor_position(0, row);
         });
     }
@@ -419,7 +421,6 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>) ->
         format!("{cursor} {:<40} {:>8.1} MB", file.display, file.size as f64 / 1_000_000.0)
     };
     let draw_all = |selected: usize| {
-        clear_screen_gop();
         draw_line(0, "UEFI Video Player - select a file");
         draw_line(1, "Up/Down: move | Enter: play | Esc: exit");
         draw_line(2, "");
@@ -434,8 +435,10 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>) ->
         }
         draw_line(LIST_ROW + PAGE, &format!("{} file(s)", files.len()));
         draw_line(LIST_ROW + PAGE + 1, notice.unwrap_or(""));
+        for row in LIST_ROW + PAGE + 2..50 { draw_line(row, ""); }
     };
     draw_all(*selected);
+    let _ = append_audio_log(log_source, "picker drawn\n");
     loop {
         match read_key() {
             Some(Key::Special(ScanCode::ESCAPE)) => return None,
