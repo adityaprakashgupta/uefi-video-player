@@ -439,13 +439,13 @@ fn worker_loop() {
             // Back off: checking the job lock every spin from 15 APs
             // contends with the BSP. Poll it every 256 pauses.
             idle = idle.wrapping_add(1);
-            if let Some((slot, job, stack)) = claim_rav1d_slot() {
-                idle = 0;
-                run_on_slot_stack(job, stack);
-                release_rav1d_slot(slot);
-                continue;
-            }
             if idle % 256 == 0 {
+                if let Some((slot, job, stack)) = claim_rav1d_slot() {
+                    idle = 0;
+                    run_on_slot_stack(job, stack);
+                    release_rav1d_slot(slot);
+                    continue;
+                }
                 if let Some(job) = pop_job() {
                     idle = 0;
                     job();
