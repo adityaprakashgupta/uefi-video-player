@@ -1456,6 +1456,10 @@ fn play_video(
         }
         if let Some(source) = log {
             if now >= next_log_us {
+                // BSP top-up: AP workers must never find the reserve
+                // empty, their allocation would fail and freeze video
+                // while audio keeps playing.
+                arena::prewarm(16);
                 let arena = arena::snapshot();
                 let line = format!(
                     "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_reserve_chunks={} arena_reserve_mib={} arena_bump_kib={} arena_alloc_failures={} arena_chunks={}\n",

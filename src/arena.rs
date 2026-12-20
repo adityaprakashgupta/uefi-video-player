@@ -184,12 +184,38 @@ unsafe impl GlobalAlloc for ArenaAllocator {
         lock();
         // SAFETY: lock held.
         let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+        // Exact bucket first, then split a larger free block: after
+        // many picker plays the free lists hold blocks of other
+        // codecs' size classes, and without splitting every 1080p
+        // plane burns fresh bump until the reserve drains to zero
+        // and an AP allocation fails (log 2026-12-28: reserve
+        // 832 MiB -> 0 in six seconds, then freeze).
+        let mut split_from = None;
+        if state.free[index] == 0 {
+            for bigger in index + 1..BUCKETS {
+                if state.free[bigger] != 0 {
+                    split_from = Some(bigger);
+                    break;
+                }
+            }
+        }
         let ptr = if state.free[index] != 0 {
             let ptr = state.free[index];
             state.free[index] = unsafe { *(ptr as *const usize) };
             ptr
+        } else if let Some(mut bigger) = split_from {
+            let ptr = state.free[bigger];
+            state.free[bigger] = unsafe { *(ptr as *const usize) };
+            while bigger > index {
+                bigger -= 1;
+                let half = 16usize << bigger;
+                let remainder = ptr + half;
+                unsafe { *(remainder as *mut usize) = state.free[bigger] };
+                state.free[bigger] = remainder;
+            }
+            ptr
         } else {
-            let align = layout.align().min(4096);
+            let align = layout.align().min(4096).max(size.min(4096));
             let aligned = (state.bump + align - 1) & !(align - 1);
             if state.bump_end < aligned || state.bump_end - aligned < size {
                 if !refill(state) {
