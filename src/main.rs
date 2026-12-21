@@ -63,7 +63,14 @@ fn main() -> Status {
             // this: the allocator falls back to the bootstrap
             // region once the pool is released.
             arena::release_pool();
-            Status::SUCCESS
+            // Do not return SUCCESS to the boot manager: on this
+            // firmware a successful return from a boot-menu entry
+            // stops boot processing on a blank screen with just a
+            // cursor instead of moving on to the next boot option
+            // (Windows). A warm reset re-enters the normal boot
+            // order, which boots Windows exactly as it did before
+            // the pendrive was picked from the boot menu.
+            uefi::runtime::reset(uefi::runtime::ResetType::WARM, Status::SUCCESS, None);
         }
         Err(_message) => {
             // No stdout writes anywhere: uefi::println! panics when the
@@ -382,7 +389,7 @@ fn run() -> Result<(), String> {
                 let _ = append_audio_log(
                     files[0].source,
                     &format!(
-                        "exit esc workers_started={} workers_exited={} rav1d_claimed={} active_jobs={} returning to firmware\n",
+                        "exit esc workers_started={} workers_exited={} rav1d_claimed={} active_jobs={} warm reset to boot order\n",
                         mp::workers_started(),
                         mp::workers_exited(),
                         mp::rav1d_claimed_count(),
