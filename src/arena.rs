@@ -70,6 +70,13 @@ struct State {
     permanent_cursor: usize,
     extents: [Extent; MAX_EXTENTS],
     extent_count: usize,
+    // Original firmware allocations behind the extents, kept so
+    // release_pool can hand every page back on exit. The extents
+    // themselves cannot be freed directly: the permanent region
+    // is carved out of the largest one, shifting its start off
+    // the allocation boundary.
+    allocations: [(usize, usize); MAX_EXTENTS],
+    allocation_count: usize,
     current_extent: usize,
     free: [usize; BUCKETS],
     reserved: [(usize, usize); MAX_RESERVED],
@@ -98,6 +105,8 @@ impl State {
             permanent_cursor: 0,
             extents: [Extent::EMPTY; MAX_EXTENTS],
             extent_count: 0,
+            allocations: [(0, 0); MAX_EXTENTS],
+            allocation_count: 0,
             current_extent: 0,
             free: [0; BUCKETS],
             reserved: [(0, 0); MAX_RESERVED],
@@ -591,6 +600,9 @@ fn install_extents(
     if count == 0 || pool_bytes == 0 {
         return false;
     }
+    state.allocation_count = extents.len().min(MAX_EXTENTS);
+    state.allocations[..state.allocation_count]
+        .copy_from_slice(&extents[..state.allocation_count]);
     state.extent_count = count;
     state.pool_bytes = pool_bytes;
     state.conventional_bytes = conventional_bytes;
@@ -770,6 +782,55 @@ pub fn init_pool() {}
 pub fn prewarm(_chunks: usize) {
     init_pool();
 }
+
+/// Hand every pool page back to the firmware. Called once on the
+/// way out, after the player has returned and the large stack is
+/// freed. The pool is 8-12 GiB of LOADER_DATA; returning to the
+/// boot manager with it still allocated left the firmware almost
+/// no conventional memory and Esc from the picker froze instead
+/// of showing the boot menu (log: workers 15/15 exited, rav1d
+/// claimed=0, watchdog off, heartbeats running, then nothing).
+///
+/// After this call the allocator falls back to the bootstrap
+/// region, and deallocating a pool pointer is a no-op, so the
+/// few values still alive in the caller cannot touch freed
+/// memory. No allocation-heavy work may follow it.
+#[cfg(target_os = "uefi")]
+pub fn release_pool() {
+    let mut ranges = [(0usize, 0usize); MAX_EXTENTS];
+    let count;
+    lock();
+    let state = state();
+    count = state.allocation_count;
+    ranges[..count].copy_from_slice(&state.allocations[..count]);
+    state.allocation_count = 0;
+    state.extent_count = 0;
+    state.initialized = false;
+    state.permanent_start = 0;
+    state.permanent_end = 0;
+    state.permanent_cursor = 0;
+    state.segment_counts = 0;
+    state.segment_count = 0;
+    state.free = [0; BUCKETS];
+    state.pool_bytes = 0;
+    unlock();
+    for &(start, end) in &ranges[..count] {
+        if end > start {
+            // SAFETY: start/end are exactly the ranges
+            // init_pool allocated with allocate_pages, page
+            // aligned, and nothing may use them after release.
+            let _ = unsafe {
+                boot::free_pages(
+                    core::ptr::NonNull::new(start as *mut u8).unwrap(),
+                    (end - start) / PAGE_BYTES,
+                )
+            };
+        }
+    }
+}
+
+#[cfg(not(target_os = "uefi"))]
+pub fn release_pool() {}
 
 pub struct ArenaAllocator;
 
