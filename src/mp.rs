@@ -211,6 +211,8 @@ fn release_rav1d_slot(index: usize) {
 
 fn finish_job() { JOB_ACTIVE.fetch_sub(1, Ordering::AcqRel); }
 pub fn active_jobs() -> usize { JOB_ACTIVE.load(Ordering::Acquire) }
+pub fn workers_started() -> usize { STARTED.load(Ordering::Acquire) }
+pub fn workers_exited() -> usize { EXITED.load(Ordering::Acquire) }
 /// Cancel queued decode jobs and wait for in-flight ones to finish.
 /// Must be called before dropping/recreating the decoder on seek, so no
 /// AP job touches the old decoder's pictures afterwards. Returns how many

@@ -20,7 +20,7 @@ use core::time::Duration;
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, SearchType};
 use uefi::prelude::*;
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, PixelFormat};
-use uefi::proto::console::text::{Key, ScanCode};
+use uefi::proto::console::text::{Color, Key, ScanCode};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, FileType};
 use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::{cstr16, CString16};
@@ -386,7 +386,23 @@ fn clear_screen_gop() {
 }
 
 fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, log_source: Handle) -> Option<usize> {
-    let _ = append_audio_log(log_source, "picker enter\n");
+    // Re-assert the watchdog disable on every picker entry and log
+    // the result: the entry-point call's status was ignored, and an
+    // idle picker froze after two long plays (~270 s of playback,
+    // right at the firmware 5-minute watchdog). If this firmware
+    // re-arms it or the first disable failed, this catches it.
+    let watchdog = boot::set_watchdog_timer(0, 0x10000, None);
+    let _ = append_audio_log(
+        log_source,
+        &format!(
+            "picker enter watchdog_off={} workers_started={} workers_exited={} rav1d_claimed={} active_jobs={}\n",
+            watchdog.is_ok(),
+            mp::workers_started(),
+            mp::workers_exited(),
+            mp::rav1d_claimed_count(),
+            mp::active_jobs()
+        ),
+    );
     // Drain keys queued during playback (including the Esc that stopped
     // it) so they cannot immediately exit the picker.
     for _ in 0..64 {
@@ -395,25 +411,43 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, lo
         }
     }
     let _ = append_audio_log(log_source, "picker keys drained\n");
-    const PAGE: usize = 18;
+    // Draw exactly inside the console's real text grid. The previous
+    // draw padded every line to 160 chars and blanked rows up to 50
+    // regardless of the mode: on an 80-column / 25-row console each
+    // line wrapped onto the next rows and the blanking scrolled the
+    // screen, which is the bounce and overlap seen after the GOP
+    // clear was removed. Padding to columns-1 also avoids the last
+    // cell, whose write scrolls some firmware consoles.
+    let (cols, rows) = uefi::system::with_stdout(|stdout| {
+        let _ = stdout.set_color(Color::White, Color::Black);
+        let _ = stdout.enable_cursor(false);
+        match stdout.current_mode() {
+            Ok(Some(mode)) => (mode.columns(), mode.rows()),
+            _ => (80, 25),
+        }
+    });
+    let cols = cols.clamp(40, 240);
+    let rows = rows.clamp(10, 80);
     const LIST_ROW: usize = 3;
-    // Fixed-row rendering: every line is written at an absolute cursor
-    // position and padded, and a move redraws only the two selection
-    // lines. The old draw cleared the screen through GOP and then
-    // printed the whole list with println!, but the console cursor was
-    // never reset, so each redraw started where the last ended and the
-    // text bounced and overlapped. println! also panics when a console
-    // write fails; these writes ignore errors instead.
-    fn draw_line(row: usize, text: &str) {
+    let page = 18usize.min(rows.saturating_sub(LIST_ROW + 3)).max(1);
+    fn draw_line(row: usize, text: &str, cols: usize) {
         use core::fmt::Write as _;
+        let width = cols - 1;
+        let mut line = String::new();
+        for ch in text.chars().take(width) {
+            line.push(ch);
+        }
+        while line.chars().count() < width {
+            line.push(' ');
+        }
         uefi::system::with_stdout(|stdout| {
             let _ = stdout.set_cursor_position(0, row);
-            let _ = write!(stdout, "{text:<160}");
+            let _ = write!(stdout, "{line}");
             let _ = stdout.set_cursor_position(0, row);
         });
     }
     let page_start = |selected: usize| {
-        selected.saturating_sub(PAGE - 1).min(files.len().saturating_sub(PAGE))
+        selected.saturating_sub(page - 1).min(files.len().saturating_sub(page))
     };
     let line_for = |index: usize, selected: usize| {
         let file = &files[index];
@@ -421,28 +455,40 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, lo
         format!("{cursor} {:<40} {:>8.1} MB", file.display, file.size as f64 / 1_000_000.0)
     };
     let draw_all = |selected: usize| {
-        draw_line(0, "UEFI Video Player - select a file");
-        draw_line(1, "Up/Down: move | Enter: play | Esc: exit");
-        draw_line(2, "");
+        draw_line(0, "UEFI Video Player - select a file", cols);
+        draw_line(1, "Up/Down: move | Enter: play | Esc: exit", cols);
+        draw_line(2, "", cols);
         let start = page_start(selected);
-        for slot in 0..PAGE {
+        for slot in 0..page {
             let index = start + slot;
             if index < files.len() {
-                draw_line(LIST_ROW + slot, &line_for(index, selected));
+                draw_line(LIST_ROW + slot, &line_for(index, selected), cols);
             } else {
-                draw_line(LIST_ROW + slot, "");
+                draw_line(LIST_ROW + slot, "", cols);
             }
         }
-        draw_line(LIST_ROW + PAGE, &format!("{} file(s)", files.len()));
-        draw_line(LIST_ROW + PAGE + 1, notice.unwrap_or(""));
-        for row in LIST_ROW + PAGE + 2..50 { draw_line(row, ""); }
+        draw_line(LIST_ROW + page, &format!("{} file(s)", files.len()), cols);
+        draw_line(LIST_ROW + page + 1, notice.unwrap_or(""), cols);
+        for row in LIST_ROW + page + 2..rows {
+            draw_line(row, "", cols);
+        }
     };
     draw_all(*selected);
-    let _ = append_audio_log(log_source, "picker drawn\n");
-    loop {
+    let _ = append_audio_log(
+        log_source,
+        &format!("picker drawn cols={cols} rows={rows} page={page}\n"),
+    );
+    // Idle loop: poll keys, and every ~10 s re-disable the watchdog
+    // and leave a heartbeat in the log, so an idle freeze shows
+    // exactly how long the picker stayed alive and whether the
+    // watchdog disable is being accepted.
+    let mut idle_polls = 0u32;
+    let mut heartbeats = 0u32;
+    let result = loop {
         match read_key() {
-            Some(Key::Special(ScanCode::ESCAPE)) => return None,
+            Some(Key::Special(ScanCode::ESCAPE)) => break None,
             Some(Key::Special(direction @ (ScanCode::UP | ScanCode::DOWN))) => {
+                idle_polls = 0;
                 let old = *selected;
                 let old_start = page_start(old);
                 *selected = if direction == ScanCode::UP {
@@ -451,19 +497,37 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, lo
                     (old + 1) % files.len()
                 };
                 if page_start(*selected) == old_start {
-                    draw_line(LIST_ROW + old - old_start, &line_for(old, *selected));
-                    draw_line(LIST_ROW + *selected - old_start, &line_for(*selected, *selected));
+                    draw_line(LIST_ROW + old - old_start, &line_for(old, *selected), cols);
+                    draw_line(LIST_ROW + *selected - old_start, &line_for(*selected, *selected), cols);
                 } else {
                     draw_all(*selected);
                 }
             }
-            Some(Key::Printable(ch)) => match char::from(ch) {
-                '\r' | '\n' => return Some(*selected),
-                _ => {}
-            },
-            _ => boot::stall(Duration::from_millis(20)),
+            Some(Key::Printable(ch)) if matches!(char::from(ch), '\r' | '\n') => {
+                break Some(*selected);
+            }
+            _ => {
+                idle_polls += 1;
+                if idle_polls >= 500 {
+                    idle_polls = 0;
+                    heartbeats += 1;
+                    let watchdog = boot::set_watchdog_timer(0, 0x10000, None);
+                    let _ = append_audio_log(
+                        log_source,
+                        &format!(
+                            "picker idle heartbeat={heartbeats} watchdog_off={}\n",
+                            watchdog.is_ok()
+                        ),
+                    );
+                }
+                boot::stall(Duration::from_millis(20));
+            }
         }
-    }
+    };
+    uefi::system::with_stdout(|stdout| {
+        let _ = stdout.enable_cursor(true);
+    });
+    result
 }
 
 fn play_file(file: &VideoFile) -> Result<(), String> {
