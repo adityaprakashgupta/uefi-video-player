@@ -364,25 +364,78 @@ fn read_key() -> Option<Key> {
     uefi::system::with_stdin(|stdin| stdin.read_key().ok().flatten())
 }
 
-fn clear_screen_gop() {
-    let Ok(handle) = boot::get_handle_for_protocol::<GraphicsOutput>() else { return };
+/// Clear every pixel before the picker draws. The text grid does not
+/// cover the whole framebuffer (right margin, bottom strip, and the
+/// last column the picker deliberately avoids), so blanking text
+/// rows alone leaves the video's last frame visible around the menu.
+///
+/// Deliberately not BltOp::VideoFill: that was the suspect when the
+/// picker froze on return from playback, and it is the one GOP path
+/// playback itself never exercises. The direct framebuffer fill
+/// makes no firmware call at all; the BltOnly/Bitmask fallback uses
+/// BufferToVideo strips, the same Blt operation the renderer already
+/// runs every frame. Start/done log lines bracket the clear so a
+/// freeze here leaves evidence instead of a guess.
+fn clear_screen_gop(log_source: Handle) {
+    let Ok(handle) = boot::get_handle_for_protocol::<GraphicsOutput>() else {
+        let _ = append_audio_log(log_source, "picker clear skipped: no GOP handle\n");
+        return;
+    };
     // SAFETY: handle came from get_handle_for_protocol for this protocol.
-    if let Ok(mut gop) = unsafe {
+    let Ok(mut gop) = (unsafe {
         boot::open_protocol::<GraphicsOutput>(
             OpenProtocolParams { handle, agent: boot::image_handle(), controller: None },
             OpenProtocolAttributes::GetProtocol,
         )
-    } {
-        let (w, h) = gop.current_mode_info().resolution();
-        // VideoFill, not a full-screen Vec: allocating ~8 MiB here
-        // after an AV1 play hung the picker on return (second AV1
-        // play finished, arena reset logged, then screen stuck).
-        let _ = gop.blt(BltOp::VideoFill {
-            color: BltPixel::new(0, 0, 0),
-            dest: (0, 0),
-            dims: (w, h),
-        });
-    }
+    }) else {
+        let _ = append_audio_log(log_source, "picker clear skipped: GOP open failed\n");
+        return;
+    };
+    let mode = gop.current_mode_info();
+    let (w, h) = mode.resolution();
+    let stride = mode.stride();
+    let format = mode.pixel_format();
+    let _ = append_audio_log(
+        log_source,
+        &format!("picker clear start {w}x{h} stride={stride} format={format:?}\n"),
+    );
+    let method = match format {
+        PixelFormat::Rgb | PixelFormat::Bgr => {
+            // Zero is black in both 32-bit formats (reserved byte 0).
+            // Volatile writes: the framebuffer is device memory.
+            let base = gop.frame_buffer().as_mut_ptr().cast::<u32>();
+            for y in 0..h {
+                // SAFETY: y < h and x < w <= stride, so the offset is
+                // inside the framebuffer the mode describes.
+                let row = unsafe { base.add(y * stride) };
+                for x in 0..w {
+                    unsafe { core::ptr::write_volatile(row.add(x), 0) };
+                }
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            "framebuffer"
+        }
+        _ => {
+            // BltOnly / Bitmask: no direct framebuffer. Black strips
+            // through BufferToVideo, reusing one small buffer instead
+            // of a full-screen allocation.
+            const STRIP_ROWS: usize = 64;
+            let strip = vec![BltPixel::new(0, 0, 0); w * STRIP_ROWS];
+            let mut y = 0;
+            while y < h {
+                let rows = STRIP_ROWS.min(h - y);
+                let _ = gop.blt(BltOp::BufferToVideo {
+                    buffer: &strip[..w * rows],
+                    src: BltRegion::Full,
+                    dest: (0, y),
+                    dims: (w, rows),
+                });
+                y += rows;
+            }
+            "blt-strips"
+        }
+    };
+    let _ = append_audio_log(log_source, &format!("picker clear done method={method}\n"));
 }
 
 fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, log_source: Handle) -> Option<usize> {
@@ -473,6 +526,11 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, lo
             draw_line(row, "", cols);
         }
     };
+    // Full-pixel clear first so no last-frame remnants survive
+    // outside the text grid, then draw the menu over it. Only on
+    // picker entry: page changes redraw text rows, which already
+    // blank every row they touch.
+    clear_screen_gop(log_source);
     draw_all(*selected);
     let _ = append_audio_log(
         log_source,
