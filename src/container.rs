@@ -5,46 +5,62 @@ use broadcast_matroska::reader::{Mode, Reader, Source, Step};
 use shiguredo_mp4::boxes::SampleEntry;
 use shiguredo_mp4::demux::{Input, Mp4FileDemuxer};
 
-use crate::media::{AudioCodec, Media, Packet, PacketKind, VideoCodec};
+use crate::media::{AudioCodec, Media, Packet, PacketKind, PacketSource, VideoCodec};
 
-pub fn demux(data: &[u8], filename: &str) -> Result<Media, String> {
+/// Index a media file without loading it: walk the container
+/// structure through random-access reads and return codec info
+/// plus one metadata entry per packet (offset/length/PTS/keyframe).
+/// Packet payloads stay on disk and are read on demand during
+/// playback, so file size no longer bounds memory.
+pub fn demux(source: &mut dyn PacketSource, filename: &str) -> Result<Media, String> {
     let lower = filename.to_ascii_lowercase();
-    if lower.ends_with(".avi") || data.starts_with(b"RIFF") {
-        demux_avi(data)
-    } else if lower.ends_with(".mkv") || lower.ends_with(".webm") || data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
-        demux_mkv(data)
+    let mut magic = [0u8; 12];
+    let read = source.read_at(0, &mut magic)?;
+    let magic = &magic[..read];
+    if lower.ends_with(".avi") || magic.starts_with(b"RIFF") {
+        demux_avi(source)
+    } else if lower.ends_with(".mkv") || lower.ends_with(".webm") || magic.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        demux_mkv(source)
     } else {
-        demux_mp4(data)
+        demux_mp4(source)
     }
 }
 
-fn demux_mp4(data: &[u8]) -> Result<Media, String> {
+fn demux_mp4(source: &mut dyn PacketSource) -> Result<Media, String> {
+    // The demuxer only ever asks for the ftyp and moov boxes; the
+    // moov sample tables are the packet index, so feeding exactly
+    // the requested ranges keeps mdat payloads on disk. A moov for
+    // a multi-hour file is tens of megabytes at most; cap it so a
+    // corrupt box size cannot request the whole movie.
+    const MAX_MOOV_BYTES: u64 = 256 * 1024 * 1024;
     let mut demuxer = Mp4FileDemuxer::new();
-    demuxer.handle_input(Input {
-        position: 0,
-        data,
-    });
+    let mut buffer: Vec<u8> = Vec::new();
     while let Some(required) = demuxer.required_input() {
-        let start = required.position as usize;
-        if start >= data.len() {
+        if required.position >= source.len() {
             break;
         }
-        let end = required
-            .size
-            .map(|size| start.saturating_add(size).min(data.len()))
-            .unwrap_or(data.len());
+        let available = source.len() - required.position;
+        let size = required.size.map(|size| size as u64).unwrap_or(available);
+        if size > MAX_MOOV_BYTES {
+            return Err(format!("MP4 metadata box is {size} bytes, refusing to load it"));
+        }
+        let size = size.min(available) as usize;
+        source.read_range_into(required.position, size, &mut buffer)?;
         demuxer.handle_input(Input {
             position: required.position,
-            data: &data[start..end],
+            data: &buffer,
         });
     }
+    drop(buffer);
 
     #[derive(Clone)]
     struct RawPacket {
         track_id: u32,
         pts_us: i64,
         duration_us: u64,
-        data: Vec<u8>,
+        offset: u64,
+        len: u32,
+        keyframe: bool,
     }
 
     let mut entries: Vec<(u32, SampleEntry)> = Vec::new();
@@ -60,11 +76,9 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
                 entries.push((sample.track.track_id, entry.clone()));
             }
         }
-        let start = sample.data_offset as usize;
-        let end = start.saturating_add(sample.data_size);
-        let Some(sample_data) = data.get(start..end) else {
-            return Err(format!("MP4 sample lies outside the file"));
-        };
+        if sample.data_offset.saturating_add(sample.data_size as u64) > source.len() {
+            return Err(String::from("MP4 sample lies outside the file"));
+        }
         let timescale = i64::from(sample.track.timescale.get());
         let pts_ticks = (sample.timestamp as i64)
             .saturating_add(sample.composition_time_offset.unwrap_or(0));
@@ -78,7 +92,10 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
             track_id: sample.track.track_id,
             pts_us,
             duration_us,
-            data: sample_data.to_vec(),
+            offset: sample.data_offset,
+            len: u32::try_from(sample.data_size)
+                .map_err(|_| String::from("MP4 sample is larger than 4 GiB"))?,
+            keyframe: sample.keyframe,
         });
     }
 
@@ -259,9 +276,11 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
             };
             Some(Packet {
                 kind,
+                keyframe: packet.keyframe,
                 pts_us: packet.pts_us,
-                duration_us: packet.duration_us,
-                data: packet.data,
+                duration_us: packet.duration_us.min(u64::from(u32::MAX)) as u32,
+                offset: packet.offset,
+                len: packet.len,
             })
         })
         .collect();
@@ -297,12 +316,10 @@ fn reconstruct_avcc(avcc: &shiguredo_mp4::boxes::AvccBox) -> Vec<u8> {
     out
 }
 
-fn demux_mkv(data: &[u8]) -> Result<Media, String> {
+fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
     let limits = Limits::for_file_pipeline(broadcast_core::Profile::Device);
     let mut reader = Reader::new(
-        Source::Seekable {
-            len: data.len() as u64,
-        },
+        Source::Seekable { len: source.len() },
         Mode::Permissive,
         limits,
     );
@@ -321,11 +338,19 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
         track: u64,
         pts_us: i64,
         duration_us: u64,
-        data: Vec<u8>,
+        offset: u64,
+        len: u32,
+        keyframe: bool,
     }
 
     let mut tracks: Vec<Track> = Vec::new();
     let mut raw_packets = Vec::new();
+    // Reused supply buffer: the reader asks for element headers and
+    // small master elements (Info/Tracks/Cues), never whole
+    // clusters, so this stays header-sized. The cap turns a corrupt
+    // element size into an error instead of a whole-file load.
+    const MAX_SUPPLY_BYTES: u64 = 64 * 1024 * 1024;
+    let mut supply: Vec<u8> = Vec::new();
 
     loop {
         match reader
@@ -333,15 +358,18 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
             .map_err(|error| format!("MKV demux failed: {error}"))?
         {
             Step::Need(range) => {
-                let start = range.offset() as usize;
-                let end = start.saturating_add(range.len() as usize).min(data.len());
-                let bytes = if start < data.len() {
-                    &data[start..end]
-                } else {
-                    &[]
-                };
+                if range.len() > MAX_SUPPLY_BYTES {
+                    return Err(format!(
+                        "MKV element at {} is {} bytes, refusing to load it",
+                        range.offset(),
+                        range.len()
+                    ));
+                }
+                let available = source.len().saturating_sub(range.offset());
+                let size = range.len().min(available) as usize;
+                source.read_range_into(range.offset(), size, &mut supply)?;
                 reader
-                    .supply(range.offset(), bytes)
+                    .supply(range.offset(), &supply)
                     .map_err(|error| format!("MKV reader supply failed: {error}"))?;
             }
             Step::Tracks { tracks: found, .. } => {
@@ -358,25 +386,32 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
                     .collect();
             }
             Step::Block(block) => {
-                let start = block.frame.offset() as usize;
-                let end = start.saturating_add(block.frame.len() as usize);
-                let Some(frame) = data.get(start..end) else {
+                if block.frame.offset().saturating_add(block.frame.len()) > source.len() {
                     return Err(String::from("MKV frame lies outside the file"));
-                };
+                }
                 let default_duration_us = tracks
                     .iter()
                     .find(|track| track.number == block.track)
                     .and_then(|track| track.default_duration_ns)
                     .map(|ns| ns / 1_000)
                     .unwrap_or(0);
+                let base_pts_us =
+                    block.timestamp_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64 / 1_000;
                 raw_packets.push(RawPacket {
                     track: block.track,
-                    pts_us: block.timestamp_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64 / 1_000,
+                    // Laced frames share the block timestamp; their
+                    // cadence is the track default duration.
+                    pts_us: base_pts_us
+                        + i64::try_from(block.lace_index).unwrap_or(0)
+                            * i64::try_from(default_duration_us).unwrap_or(0),
                     duration_us: block
                         .duration
                         .map(|duration| duration.saturating_mul(1_000))
                         .unwrap_or(default_duration_us),
-                    data: frame.to_vec(),
+                    offset: block.frame.offset(),
+                    len: u32::try_from(block.frame.len())
+                        .map_err(|_| String::from("MKV frame is larger than 4 GiB"))?,
+                    keyframe: block.keyframe,
                 });
             }
             Step::Done => break,
@@ -549,9 +584,11 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
             };
             Some(Packet {
                 kind,
+                keyframe: packet.keyframe,
                 pts_us: packet.pts_us,
-                duration_us: packet.duration_us,
-                data: packet.data,
+                duration_us: packet.duration_us.min(u64::from(u32::MAX)) as u32,
+                offset: packet.offset,
+                len: packet.len,
             })
         })
         .collect();
@@ -696,7 +733,7 @@ fn esds_decoder_specific_info(payload: &[u8]) -> Option<Vec<u8>> {
 /// MPEG-1/2) and one audio stream (MP3, AC-3, AAC or PCM) from the
 /// `movi` list. OpenDML `AVIX` segments are read as further RIFF
 /// chunks after the first.
-fn demux_avi(data: &[u8]) -> Result<Media, String> {
+fn demux_avi(source: &mut dyn PacketSource) -> Result<Media, String> {
     fn u32le(data: &[u8], offset: usize) -> u32 {
         u32::from_le_bytes([
             data[offset],
@@ -717,9 +754,19 @@ fn demux_avi(data: &[u8]) -> Result<Media, String> {
         rate: u32,
         strf: Vec<u8>,
     }
+    struct RawPacket {
+        stream: usize,
+        kind: PacketKind,
+        pts_us: i64,
+        duration_us: u64,
+        offset: u64,
+        len: u32,
+        keyframe: bool,
+    }
 
+    let file_len = source.len();
     let mut streams: Vec<Stream> = Vec::new();
-    let mut packets: Vec<Packet> = Vec::new();
+    let mut raw_packets: Vec<RawPacket> = Vec::new();
     let mut video_stream = None;
     let mut audio_stream = None;
     let mut video_codec = None;
@@ -727,39 +774,52 @@ fn demux_avi(data: &[u8]) -> Result<Media, String> {
     let mut description = String::from("AVI:");
     // Frame counters per stream for PTS synthesis.
     let mut counters: Vec<u64> = Vec::new();
+    let mut header = [0u8; 8];
+    let mut body_buf: Vec<u8> = Vec::new();
 
-    // Walk RIFF chunks, descending into LISTs. Iterative with an
-    // explicit stack of (offset, end) ranges.
-    let mut stack: Vec<(usize, usize)> = alloc::vec![(0, data.len())];
+    // Walk RIFF chunks by offset arithmetic, reading only chunk
+    // headers and the small strh/strf bodies. Media chunk bodies
+    // are indexed, never read, so OpenDML segments of a multi-hour
+    // AVI cost no payload memory. Iterative with an explicit stack
+    // of (offset, end) ranges.
+    let mut stack: Vec<(u64, u64)> = alloc::vec![(0, file_len)];
     while let Some((mut offset, mut end)) = stack.pop() {
-        while offset + 8 <= end.min(data.len()) {
-            let id = &data[offset..offset + 4];
-            let size = u32le(data, offset + 4) as usize;
+        while offset + 8 <= end.min(file_len) {
+            source.read_exact_at(offset, &mut header)?;
+            let id = [header[0], header[1], header[2], header[3]];
+            let size = u64::from(u32le(&header, 4));
             let body = offset + 8;
-            let chunk_end = body.saturating_add(size).min(data.len());
-            match id {
+            let chunk_end = body.saturating_add(size).min(file_len);
+            let next = offset + 8 + size + (size & 1);
+            match &id {
                 b"RIFF" | b"LIST" if body + 4 <= chunk_end => {
-                    let list_type = &data[body..body + 4];
-                    if list_type == b"strl" {
+                    let mut list_type = [0u8; 4];
+                    source.read_exact_at(body, &mut list_type)?;
+                    if &list_type == b"strl" {
                         streams.push(Stream::default());
                         counters.push(0);
                     }
-                    stack.push((offset + 8 + size + (size & 1), end));
+                    stack.push((next, end));
                     end = chunk_end;
                     offset = body + 4;
                     continue;
                 }
                 b"strh" if body + 32 <= chunk_end => {
+                    source.read_range_into(body, 32, &mut body_buf)?;
                     if let Some(stream) = streams.last_mut() {
-                        stream.kind.copy_from_slice(&data[body..body + 4]);
-                        stream.handler.copy_from_slice(&data[body + 4..body + 8]);
-                        stream.scale = u32le(data, body + 20);
-                        stream.rate = u32le(data, body + 24);
+                        stream.kind.copy_from_slice(&body_buf[0..4]);
+                        stream.handler.copy_from_slice(&body_buf[4..8]);
+                        stream.scale = u32le(&body_buf, 20);
+                        stream.rate = u32le(&body_buf, 24);
                     }
                 }
                 b"strf" => {
+                    // BITMAPINFOHEADER/WAVEFORMATEX plus codec
+                    // private; a few hundred bytes in practice.
+                    let size = (chunk_end - body).min(64 * 1024) as usize;
+                    source.read_range_into(body, size, &mut body_buf)?;
                     if let Some(stream) = streams.last_mut() {
-                        stream.strf = data[body..chunk_end].to_vec();
+                        stream.strf = body_buf.clone();
                     }
                 }
                 _ => {
@@ -795,17 +855,39 @@ fn demux_avi(data: &[u8]) -> Result<Media, String> {
                                     chunk_us,
                                 )
                             };
-                            packets.push(Packet {
+                            // AVI chunk ids do not mark keyframes.
+                            // The first bytes of a video chunk carry
+                            // the picture start code (MPEG-4 VOP /
+                            // MPEG-2 picture), so classify from a
+                            // bounded head read instead of loading
+                            // the packet. `db` chunks are
+                            // uncompressed and always restartable.
+                            let keyframe = if kind == PacketKind::Video {
+                                if &id[2..4] == b"db" {
+                                    true
+                                } else {
+                                    let head = (chunk_end - body).min(1024) as usize;
+                                    source.read_range_into(body, head, &mut body_buf)?;
+                                    avi_head_is_keyframe(&body_buf)
+                                }
+                            } else {
+                                false
+                            };
+                            raw_packets.push(RawPacket {
+                                stream: index,
                                 kind,
                                 pts_us,
                                 duration_us,
-                                data: data[body..chunk_end].to_vec(),
+                                offset: body,
+                                len: u32::try_from(chunk_end - body)
+                                    .map_err(|_| String::from("AVI chunk is larger than 4 GiB"))?,
+                                keyframe,
                             });
                         }
                     }
                 }
             }
-            offset += 8 + size + (size & 1);
+            offset = next;
         }
     }
 
@@ -896,14 +978,25 @@ fn demux_avi(data: &[u8]) -> Result<Media, String> {
         }
     }
 
-    let (Some(_), Some(video_codec)) = (video_stream, video_codec) else {
+    let (Some(video_stream), Some(video_codec)) = (video_stream, video_codec) else {
         return Err(String::from(
             "AVI has no supported video stream (MPEG-4 Part 2 or MPEG-2 FourCC)",
         ));
     };
-    if audio_stream.is_none() {
-        packets.retain(|packet| packet.kind == PacketKind::Video);
-    }
+    let packets = raw_packets
+        .into_iter()
+        .filter(|packet| {
+            packet.stream == video_stream || Some(packet.stream) == audio_stream
+        })
+        .map(|packet| Packet {
+            kind: packet.kind,
+            keyframe: packet.keyframe,
+            pts_us: packet.pts_us,
+            duration_us: packet.duration_us.min(u64::from(u32::MAX)) as u32,
+            offset: packet.offset,
+            len: packet.len,
+        })
+        .collect();
 
     let mut media = Media {
         video_codec,
@@ -914,4 +1007,16 @@ fn demux_avi(data: &[u8]) -> Result<Media, String> {
     };
     media.finish();
     Ok(media)
+}
+
+/// Whether an AVI video chunk head starts a keyframe: MPEG-4
+/// I-VOP (start code 00 00 01 B6, coding type 0) or MPEG-1/2
+/// I-picture (00 00 01 00, coding type 1). The start code sits at
+/// or near the chunk start, behind at most a sequence/VOL header.
+fn avi_head_is_keyframe(head: &[u8]) -> bool {
+    head.windows(5)
+        .any(|window| window[..4] == [0, 0, 1, 0xb6] && window[4] >> 6 == 0)
+        || head
+            .windows(6)
+            .any(|window| window[..4] == [0, 0, 1, 0] && (window[5] >> 3) & 0x07 == 1)
 }
