@@ -17,6 +17,7 @@ symphonia-core = { path = "../../vendor/symphonia-core" }
 symphonia-codec-aac = { path = "../../vendor/symphonia-codec-aac" }
 symphonia-codec-vorbis = { path = "../../vendor/symphonia-codec-vorbis" }
 symphonia-codec-alac = { path = "../../vendor/symphonia-codec-alac" }
+oxideav-aac = { path = "../../vendor/oxideav-aac" }
 oxideav-ac3 = { path = "../../vendor/oxideav-ac3" }
 oxideav-dts = { path = "../../vendor/oxideav-dts" }
 vp9-mt = { path = "../../vendor/vp9-mt" }
@@ -60,5 +61,8 @@ codegen-units = 1
 opt-level = 3
 codegen-units = 1
 [profile.release.package.oxideav-mpeg12video]
+opt-level = 3
+codegen-units = 1
+[profile.release.package.oxideav-aac]
 opt-level = 3
 codegen-units = 1

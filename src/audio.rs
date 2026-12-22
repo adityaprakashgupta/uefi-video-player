@@ -28,11 +28,13 @@ pub const OUTPUT_CHANNELS: usize = 2;
 /// Packets go in one at a time; interleaved signed-16-bit PCM frames
 /// at the stream's native sample rate and channel count are appended
 /// to the caller's buffer. Downmixing to stereo and resampling to
-/// 48 kHz happen once, centrally, in [`convert_to_stereo_48k`] after
-/// [`AudioDecoder::finish`], so individual decoders never deal with
-/// the output format. (The vendored AC-3 decoder is the one
-/// exception: it returns A/52 LoRo stereo directly, so its adapter
-/// reports two channels.)
+/// 48 kHz happen once, centrally, in the producer's converter, so
+/// individual decoders never deal with the output format. (Two
+/// adapters are exceptions and report two channels: AC-3, whose
+/// decoder returns A/52 LoRo stereo directly, and AAC, whose
+/// adapter downmixes the canonical speaker order itself because
+/// the central converter's even/odd averaging would fold the LFE
+/// channel into one side and dilute the centre.)
 trait AudioDecoder {
     /// Native sample rate of the decoded PCM. Stream-based
     /// decoders only learn it once they have decoded a packet.
@@ -471,12 +473,22 @@ impl Stereo48k {
 
 fn make_decoder(codec: &AudioCodec) -> Result<Box<dyn AudioDecoder>, String> {
     Ok(match codec {
-        AudioCodec::Aac { extra_data } => Box::new(SymphoniaAdapter::<AacDecoder>::new(
-            extra_data,
-            CODEC_TYPE_AAC,
-            "AAC",
-            1024,
-        )?),
+        AudioCodec::Aac { extra_data } => {
+            // The vendored oxideav-aac decoder is primary: it covers
+            // HE-AAC (SBR/PS) and multichannel, which the Symphonia
+            // AAC decoder (LC, at most two channels) renders as
+            // silence. Symphonia stays as the setup fallback for
+            // configurations oxideav-aac rejects.
+            match AacAdapter::new(extra_data) {
+                Ok(adapter) => Box::new(adapter),
+                Err(_) => Box::new(SymphoniaAdapter::<AacDecoder>::new(
+                    extra_data,
+                    CODEC_TYPE_AAC,
+                    "AAC",
+                    1024,
+                )?),
+            }
+        }
         AudioCodec::Vorbis { extra_data } => Box::new(SymphoniaAdapter::<VorbisDecoder>::new(
             extra_data,
             CODEC_TYPE_VORBIS,
@@ -537,7 +549,136 @@ fn make_decoder(codec: &AudioCodec) -> Result<Box<dyn AudioDecoder>, String> {
     })
 }
 
-/// Adapter for the vendored Symphonia decoders (AAC, Vorbis, ALAC).
+/// Adapter for the vendored oxideav-aac decoder (AAC Main/LC/SSR/
+/// LTP, HE-AAC v1/v2, ER AAC, up to 7.1). It returns interleaved
+/// i16 in canonical speaker order (5.1 is `L, R, C, LFE, Ls, Rs`);
+/// this adapter downmixes to stereo with centre/surround at
+/// -3 dB, the LFE dropped and the mix normalised against
+/// clipping, and reports two channels, so the
+/// caller only resamples. A packet that fails to decode becomes
+/// one frame of silence (2048 frames for HE-AAC, 1024 for LC) so
+/// the audio stays in sync with the video.
+struct AacAdapter {
+    decoder: oxideav_aac::AacDecoder,
+    sample_rate: u32,
+    decoded_packets: usize,
+    last_error: String,
+}
+
+impl AacAdapter {
+    fn new(extra_data: &[u8]) -> Result<Self, String> {
+        let decoder = oxideav_aac::AacDecoder::new(extra_data)?;
+        Ok(Self {
+            sample_rate: decoder.sample_rate(),
+            decoder,
+            decoded_packets: 0,
+            last_error: String::new(),
+        })
+    }
+}
+
+impl AudioDecoder for AacAdapter {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> usize {
+        OUTPUT_CHANNELS
+    }
+
+    fn decode_packet(&mut self, _pts_us: i64, _duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String> {
+        match self.decoder.decode_packet(data) {
+            Ok((decoded, rate, channels)) => {
+                self.decoded_packets += 1;
+                self.sample_rate = rate;
+                downmix_aac_to_stereo(&decoded, channels, output);
+            }
+            Err(error) => {
+                self.last_error = error;
+                output.resize(
+                    output.len() + self.decoder.frame_len() * OUTPUT_CHANNELS,
+                    0,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _output: &mut Vec<i16>) -> Result<(), String> {
+        if self.decoded_packets == 0 {
+            return Err(format!("AAC decode failed: {}", self.last_error));
+        }
+        Ok(())
+    }
+}
+
+/// Downmix canonical-order AAC channels to stereo. Centre and
+/// surround channels fold in at 0.707 (-3 dB), the rear centre at
+/// 0.5, the LFE is dropped. Layouts by channel count follow the
+/// decoder's canonical order: 3 is `L, R, C`, 4 adds `Bc`, 5 is
+/// `L, R, C, Ls, Rs`, 6 (5.1) inserts `LFE` before the surrounds,
+/// 7 (6.1) adds `Bc`, 8 (7.1) is `L, R, C, LFE, Lc, Rc, Ls, Rs`.
+fn downmix_aac_to_stereo(native: &[i16], channels: usize, output: &mut Vec<i16>) {
+    if channels == 0 {
+        return;
+    }
+    // Fixed-point coefficients over 256: 181 is 0.707, 128 is 0.5.
+    // Each layout is normalised by its coefficient row sum (as
+    // ffmpeg and the AC-3 LoRo downmix do), so a full-scale
+    // correlated mix cannot clip.
+    const SIDE: i32 = 181;
+    const REAR: i32 = 128;
+    for frame in native.chunks_exact(channels) {
+        let at = |index: usize| i32::from(frame.get(index).copied().unwrap_or(0));
+        let (left, right, norm) = match channels {
+            1 => (at(0) * 256, at(0) * 256, 256),
+            2 => (at(0) * 256, at(1) * 256, 256),
+            3 => (at(0) * 256 + at(2) * SIDE, at(1) * 256 + at(2) * SIDE, 437),
+            4 => (
+                at(0) * 256 + at(2) * SIDE + at(3) * REAR,
+                at(1) * 256 + at(2) * SIDE + at(3) * REAR,
+                565,
+            ),
+            5 => (
+                at(0) * 256 + at(2) * SIDE + at(3) * SIDE,
+                at(1) * 256 + at(2) * SIDE + at(4) * SIDE,
+                618,
+            ),
+            6 => (
+                at(0) * 256 + at(2) * SIDE + at(4) * SIDE,
+                at(1) * 256 + at(2) * SIDE + at(5) * SIDE,
+                618,
+            ),
+            7 => (
+                at(0) * 256 + at(2) * SIDE + at(4) * REAR + at(5) * SIDE,
+                at(1) * 256 + at(2) * SIDE + at(4) * REAR + at(6) * SIDE,
+                746,
+            ),
+            8 => (
+                at(0) * 256 + at(2) * SIDE + at(4) * SIDE + at(6) * SIDE,
+                at(1) * 256 + at(2) * SIDE + at(5) * SIDE + at(7) * SIDE,
+                799,
+            ),
+            _ => {
+                // Unknown layout: even channels left, odd right.
+                let (mut left, mut right) = (0i32, 0i32);
+                for (index, sample) in frame.iter().enumerate() {
+                    if index % 2 == 0 {
+                        left += i32::from(*sample);
+                    } else {
+                        right += i32::from(*sample);
+                    }
+                }
+                (left * 128, right * 128, 256)
+            }
+        };
+        output.push((left / norm).clamp(-32_768, 32_767) as i16);
+        output.push((right / norm).clamp(-32_768, 32_767) as i16);
+    }
+}
+
+/// Adapter for the vendored Symphonia decoders (AAC fallback,
+/// Vorbis, ALAC).
 /// Output is interleaved i16 at the stream's own sample rate and
 /// channel count; the caller downmixes and resamples. A packet that
 /// fails to decode becomes `silence_frames` frames of silence so the

@@ -26,6 +26,11 @@ symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
 symphonia-codec-vorbis = { path = "vendor/symphonia-codec-vorbis" }
 symphonia-codec-alac = { path = "vendor/symphonia-codec-alac" }
 
+# Vendored oxideav-aac 0.2.1 (MIT) decoder-only, patched for no_std
+# UEFI. Primary AAC decoder: HE-AAC (SBR/PS) and multichannel, which
+# Symphonia AAC (LC, <=2ch) cannot decode; Symphonia is the fallback.
+oxideav-aac = { path = "vendor/oxideav-aac" }
+
 # Vendored oxideav-ac3 0.0.15 (MIT) decoder-only, patched for no_std UEFI.
 oxideav-ac3 = { path = "vendor/oxideav-ac3" }
 
@@ -83,5 +88,8 @@ codegen-units = 1
 opt-level = 3
 codegen-units = 1
 [profile.release.package.oxideav-mpeg12video]
+opt-level = 3
+codegen-units = 1
+[profile.release.package.oxideav-aac]
 opt-level = 3
 codegen-units = 1

@@ -113,6 +113,7 @@ dependencies = [
  "nanoaudio-flac",
  "nanoaudio-mp3",
  "nanoaudio-opus",
+ "oxideav-aac",
  "oxideav-ac3",
  "oxideav-dts",
  "oxideav-mpeg12video",
@@ -222,6 +223,13 @@ checksum = "bafbcaf2ed381cdf68ced4ed8d16517de90ffd7424e36f0b9e45d67fbe30b1f9"
 dependencies = [
  "libm",
  "portable-atomic",
+]
+
+[[package]]
+name = "oxideav-aac"
+version = "0.2.1"
+dependencies = [
+ "libm",
 ]
 
 [[package]]

@@ -201,6 +201,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-aac"
+version = "0.2.1"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "oxideav-ac3"
 version = "0.0.15"
 dependencies = [
@@ -526,6 +533,7 @@ dependencies = [
  "nanoaudio-flac",
  "nanoaudio-mp3",
  "nanoaudio-opus",
+ "oxideav-aac",
  "oxideav-ac3",
  "oxideav-dts",
  "oxideav-mpeg12video",
