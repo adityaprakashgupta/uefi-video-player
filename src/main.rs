@@ -317,7 +317,7 @@ fn run() -> Result<(), String> {
         // startup so a single boot records both AMD GPUs, their BARs,
         // IP-discovery bootstrap registers, and PSP status. It makes
         // no PCI writes and sends no PSP/SMU mailbox commands.
-        let _ = append_audio_log(first.source, &vcn_probe::probe_log());
+        let _ = append_audio_log(first.source, &vcn_probe::probe_log(read_vcn_firmware(first.source).as_deref()));
     }
     if files.is_empty() {
         return Err(String::from(
@@ -838,6 +838,28 @@ fn append_audio_log(source: Handle, message: &str) -> Option<()> {
     log.set_position(u64::MAX).ok()?;
     log.write(message.as_bytes()).ok()?;
     log.flush().ok()
+}
+
+fn read_vcn_firmware(source: Handle) -> Option<Vec<u8>> {
+    let mut fs = unsafe {
+        boot::open_protocol::<SimpleFileSystem>(
+            OpenProtocolParams { handle: source, agent: boot::image_handle(), controller: None },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }.ok()?;
+    let mut root = fs.open_volume().ok()?;
+    let handle = root.open(cstr16!("GREEN_SARDINE_VCN.BIN"), FileMode::Read, FileAttribute::empty()).ok()?;
+    let FileType::Regular(mut file) = handle.into_type().ok()? else { return None };
+    let size = file.get_boxed_info::<FileInfo>().ok()?.file_size() as usize;
+    if size == 0 || size > 1024 * 1024 { return None; }
+    let mut buf = alloc::vec![0u8; size];
+    let mut done = 0;
+    while done < size {
+        let n = file.read(&mut buf[done..]).ok()?;
+        if n == 0 { return None; }
+        done += n;
+    }
+    Some(buf)
 }
 
 fn is_video_name(name: &str) -> bool {

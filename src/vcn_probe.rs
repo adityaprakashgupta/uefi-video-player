@@ -184,7 +184,7 @@ fn gpu_name(device: u16) -> &'static str {
 /// Probe AMD display functions and return log text. This is deliberately
 /// independent of playback so one boot captures both GPUs before a file is
 /// selected, minimising restart cycles while the PoC is brought up.
-pub fn probe_log() -> String {
+pub fn probe_log(fw: Option<&[u8]>) -> String {
     let mut log = String::from(
         "vcn-probe start mode=stage2-smupower pci_writes=0 smu_messages=getversion+powerupvcn+powerdownvcn firmware_load=0 ring_submit=0\n",
     );
@@ -328,6 +328,7 @@ pub fn probe_log() -> String {
                     // register offsets above were verified against.
                     if device_id == 0x1638 {
                         log.push_str(&stage2_log(bar5, &blocks));
+                        log.push_str(&stage3_log(bar5, &blocks, fw));
                     }
                 } else {
                     log.push_str("vcn-probe discovery skipped reason=no-vram-aperture\n");
@@ -595,4 +596,160 @@ mod tests {
         assert_eq!(bar_address(0xef01, 0), 0xef00);
         assert_eq!(bar_kind(0), BarKind::Empty);
     }
+}
+
+// ---- Stage 3: PSP GPCOM ring, SETUP_TMR, LOAD_IP_FW (VCN) ----
+// Buffers live in the top of the 512 MiB VRAM carveout (below the IP
+// discovery TMR at the very top), addressed by MC address
+// fb_start+offset, written through the MM_INDEX window. Layout from
+// amdgpu psp_v12_0.c / psp_gfx_if.h: KM ring type 2, C2PMSG_69/70/71
+// ring addr/size, C2PMSG_64 command, C2PMSG_67 wptr, 64-byte frames,
+// 1024-byte cmd_resp with resp at +864.
+const VRAM_STAGE3_OFF: u64 = 480 << 20;
+const PSP_RING_OFF: u64 = VRAM_STAGE3_OFF;
+const PSP_RING_SIZE: u32 = 0x1_0000;
+const PSP_CMD_OFF: u64 = VRAM_STAGE3_OFF + 0x1_0000;
+const PSP_FENCE_OFF: u64 = VRAM_STAGE3_OFF + 0x1_1000;
+const VCN_FW_OFF: u64 = VRAM_STAGE3_OFF + 0x2_0000;
+const PSP_TMR_OFF: u64 = VRAM_STAGE3_OFF + 0x10_0000;
+const PSP_TMR_SIZE: u32 = 0x40_0000;
+const MP0_C2PMSG_64: u32 = 0x80;
+const MP0_C2PMSG_67: u32 = 0x83;
+const MP0_C2PMSG_69: u32 = 0x85;
+const MP0_C2PMSG_70: u32 = 0x86;
+const MP0_C2PMSG_71: u32 = 0x87;
+
+fn vram_write32(bar5: u64, offset: u64, value: u32) {
+    mmio_write32(bar5, 0x0, (offset as u32) | 0x8000_0000);
+    mmio_write32(bar5, 0x6, (offset >> 31) as u32);
+    mmio_write32(bar5, 0x1, value);
+}
+fn vram_read32(bar5: u64, offset: u64) -> u32 {
+    mmio_write32(bar5, 0x0, (offset as u32) | 0x8000_0000);
+    mmio_write32(bar5, 0x6, (offset >> 31) as u32);
+    mmio_read32(bar5, 0x1)
+}
+fn vram_write_bytes(bar5: u64, offset: u64, bytes: &[u8]) {
+    for (i, chunk) in bytes.chunks(4).enumerate() {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        vram_write32(bar5, offset + (i as u64) * 4, u32::from_le_bytes(word));
+    }
+}
+fn wait_bit31(bar5: u64, reg: u32) -> (bool, u32, u32) {
+    let mut polls = 0u32;
+    loop {
+        let v = mmio_read32(bar5, reg);
+        if v & 0x8000_0000 != 0 || polls >= 5_000_000 {
+            return (v & 0x8000_0000 != 0, v, polls);
+        }
+        polls += 1;
+        core::hint::spin_loop();
+    }
+}
+
+fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> String {
+    let mut log = String::new();
+    let (Some(mp0), Some(mmhub)) = (find_block(blocks, HW_ID_MP0), find_block(blocks, HW_ID_MMHUB))
+    else {
+        return "vcn-probe stage3 skipped reason=mp0-or-mmhub-missing\n".into();
+    };
+    let mp0_base = mp0.bases[0];
+    let fb_base = ((mmio_read32(bar5, mmhub.bases[0] + 0x82c) & 0x00ff_ffff) as u64) << 24;
+    let fb_top = ((mmio_read32(bar5, mmhub.bases[0] + 0x82d) & 0x00ff_ffff) as u64) << 24;
+    log.push_str(&format!(
+        "vcn-probe stage3 fb_base={fb_base:#x} fb_top={fb_top:#x} mp0_base={mp0_base:#x} c2pmsg64={:#010x} fw_bytes={}\n",
+        mmio_read32(bar5, mp0_base + MP0_C2PMSG_64),
+        fw.map(|f| f.len()).unwrap_or(0)
+    ));
+    if fb_base == 0 {
+        log.push_str("vcn-probe stage3 aborted reason=fb-base-zero\n");
+        return log;
+    }
+    // Zero ring/cmd/fence, copy firmware.
+    for off in (PSP_RING_OFF..PSP_FENCE_OFF + 0x1000).step_by(4) {
+        vram_write32(bar5, off, 0);
+    }
+    if let Some(fw) = fw {
+        vram_write_bytes(bar5, VCN_FW_OFF, fw);
+        let check = vram_read32(bar5, VCN_FW_OFF);
+        log.push_str(&format!("vcn-probe stage3 fw_copied first_word={check:#010x}\n"));
+    }
+    // Ring create (KM=2).
+    let ring_mc = fb_base + PSP_RING_OFF;
+    mmio_write32(bar5, mp0_base + MP0_C2PMSG_69, ring_mc as u32);
+    mmio_write32(bar5, mp0_base + MP0_C2PMSG_70, (ring_mc >> 32) as u32);
+    mmio_write32(bar5, mp0_base + MP0_C2PMSG_71, PSP_RING_SIZE);
+    mmio_write32(bar5, mp0_base + MP0_C2PMSG_64, 2 << 16);
+    let (ok, val, polls) = wait_bit31(bar5, mp0_base + MP0_C2PMSG_64);
+    log.push_str(&format!(
+        "vcn-probe stage3 ring_create ok={ok} c2pmsg64={val:#010x} polls={polls}\n"
+    ));
+    if !ok {
+        log.push_str("vcn-probe stage3 aborted reason=ring-create-timeout sos_maybe_not_loaded=1\n");
+        return log;
+    }
+    let mut wptr = 0u32;
+    let mut fence_val = 0u32;
+    let mut submit = |log: &mut String, name: &str, cmd_id: u32, fields: &[u32]| -> bool {
+        for off in (PSP_CMD_OFF..PSP_CMD_OFF + 1024).step_by(4) {
+            vram_write32(bar5, off, 0);
+        }
+        vram_write32(bar5, PSP_CMD_OFF, 1024);
+        vram_write32(bar5, PSP_CMD_OFF + 4, 1);
+        vram_write32(bar5, PSP_CMD_OFF + 8, cmd_id);
+        for (i, f) in fields.iter().enumerate() {
+            vram_write32(bar5, PSP_CMD_OFF + 28 + (i as u64) * 4, *f);
+        }
+        fence_val += 1;
+        let frame = PSP_RING_OFF + wptr as u64;
+        for off in (frame..frame + 64).step_by(4) {
+            vram_write32(bar5, off, 0);
+        }
+        let cmd_mc = fb_base + PSP_CMD_OFF;
+        let fence_mc = fb_base + PSP_FENCE_OFF;
+        vram_write32(bar5, frame, cmd_mc as u32);
+        vram_write32(bar5, frame + 4, (cmd_mc >> 32) as u32);
+        vram_write32(bar5, frame + 8, 1024);
+        vram_write32(bar5, frame + 12, fence_mc as u32);
+        vram_write32(bar5, frame + 16, (fence_mc >> 32) as u32);
+        vram_write32(bar5, frame + 20, fence_val);
+        wptr = (wptr + 64) % PSP_RING_SIZE;
+        mmio_write32(bar5, mp0_base + MP0_C2PMSG_67, wptr);
+        let mut polls = 0u32;
+        let mut got = 0u32;
+        while polls < 20_000_000 {
+            got = vram_read32(bar5, PSP_FENCE_OFF);
+            if got == fence_val {
+                break;
+            }
+            polls += 1;
+            core::hint::spin_loop();
+        }
+        let status = vram_read32(bar5, PSP_CMD_OFF + 864);
+        let fw_addr_lo = vram_read32(bar5, PSP_CMD_OFF + 864 + 8);
+        let fw_addr_hi = vram_read32(bar5, PSP_CMD_OFF + 864 + 12);
+        log.push_str(&format!(
+            "vcn-probe stage3 {name} fence_ok={} fence={got} polls={polls} resp_status={status:#x} fw_addr={fw_addr_hi:#x}_{fw_addr_lo:08x}\n",
+            got == fence_val
+        ));
+        got == fence_val && status == 0
+    };
+    let tmr_mc = fb_base + PSP_TMR_OFF;
+    if !submit(&mut log, "setup_tmr", 5, &[tmr_mc as u32, (tmr_mc >> 32) as u32, PSP_TMR_SIZE, 0, 0, 0]) {
+        log.push_str("vcn-probe stage3 aborted reason=setup-tmr-failed\n");
+        return log;
+    }
+    if let Some(fw) = fw {
+        let fw_mc = fb_base + VCN_FW_OFF;
+        // GFX_FW_TYPE_VCN = 13
+        if !submit(&mut log, "load_ip_fw_vcn", 6, &[fw_mc as u32, (fw_mc >> 32) as u32, fw.len() as u32, 13]) {
+            log.push_str("vcn-probe stage3 aborted reason=load-ip-fw-failed\n");
+            return log;
+        }
+        log.push_str("vcn-probe stage3 firmware_loaded=1 next=gmc-mmhub+vcn-start+ring-smoke\n");
+    } else {
+        log.push_str("vcn-probe stage3 firmware_missing=1 file=GREEN_SARDINE_VCN.BIN\n");
+    }
+    log
 }
