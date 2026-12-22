@@ -9,7 +9,12 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use uefi::boot::{self, EventType, Tpl};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use uefi::boot::{self, EventType, OpenProtocolAttributes, OpenProtocolParams, Tpl};
 use uefi::proto::console::gop::BltPixel;
 use uefi::proto::pi::mp::MpServices;
 
@@ -17,6 +22,23 @@ static GENERATION: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static NEXT_ROW: AtomicUsize = AtomicUsize::new(0);
+static STARTED: AtomicUsize = AtomicUsize::new(0);
+
+// General job queue for decode picture jobs submitted by the coordinator.
+struct JobQueue { lock: AtomicBool, jobs: UnsafeCell<Vec<Box<dyn FnOnce() + Send>>> }
+unsafe impl Sync for JobQueue {}
+static JOB_QUEUE: JobQueue = JobQueue { lock: AtomicBool::new(false), jobs: UnsafeCell::new(Vec::new()) };
+pub fn submit(job: Box<dyn FnOnce() + Send>) {
+    while JOB_QUEUE.lock.swap(true, Ordering::AcqRel) { core::hint::spin_loop(); }
+    unsafe { (*JOB_QUEUE.jobs.get()).push(job); }
+    JOB_QUEUE.lock.store(false, Ordering::Release);
+}
+fn pop_job() -> Option<Box<dyn FnOnce() + Send>> {
+    if JOB_QUEUE.lock.swap(true, Ordering::AcqRel) { return None; }
+    let job = unsafe { (*JOB_QUEUE.jobs.get()).pop() };
+    JOB_QUEUE.lock.store(false, Ordering::Release);
+    job
+}
 
 // Job parameters, published by the BSP before bumping GENERATION.
 static JOB_Y: AtomicUsize = AtomicUsize::new(0);
@@ -110,12 +132,17 @@ fn process_rows() {
 
 extern "efiapi" fn worker(_arg: *mut c_void) {
     crate::enable_sse_avx();
+    STARTED.fetch_add(1, Ordering::AcqRel);
     let mut seen = 0u32;
     loop {
         let generation = GENERATION.load(Ordering::Acquire);
         if generation == seen {
             if STOP.load(Ordering::Acquire) {
                 return;
+            }
+            if let Some(job) = pop_job() {
+                job();
+                continue;
             }
             core::hint::spin_loop();
             continue;
@@ -132,46 +159,70 @@ extern "efiapi" fn worker(_arg: *mut c_void) {
 pub struct Workers {
     pub count: usize,
     pub total_cores: usize,
+    pub status: String,
 }
 
 impl Workers {
     pub fn start() -> Self {
-        let fallback = Self {
-            count: 0,
-            total_cores: 1,
+        let fallback = |status: String| Self { count: 0, total_cores: 1, status };
+        let handle = match boot::get_handle_for_protocol::<MpServices>() {
+            Ok(handle) => handle,
+            Err(error) => return fallback(format!("get_handle failed: {error:?}")),
         };
-        let Ok(handle) = boot::get_handle_for_protocol::<MpServices>() else {
-            return fallback;
+        // GetProtocol, not Exclusive: firmware drivers already hold MP
+        // Services open, exclusive open returns ACCESS_DENIED (v25 bug:
+        // cores=1 workers=0, every failure was silent).
+        // SAFETY: protocol stays installed for the whole boot session and
+        // we leak the ScopedProtocol below.
+        let mp = match unsafe {
+            boot::open_protocol::<MpServices>(
+                OpenProtocolParams { handle, agent: boot::image_handle(), controller: None },
+                OpenProtocolAttributes::GetProtocol,
+            )
+        } {
+            Ok(mp) => mp,
+            Err(error) => return fallback(format!("open GetProtocol failed: {error:?}")),
         };
-        let Ok(mp) = boot::open_protocol_exclusive::<MpServices>(handle) else {
-            return fallback;
-        };
-        let Ok(count) = mp.get_number_of_processors() else {
-            return fallback;
+        let count = match mp.get_number_of_processors() {
+            Ok(count) => count,
+            Err(error) => return fallback(format!("get_number_of_processors failed: {error:?}")),
         };
         if count.enabled <= 1 {
             return Self {
                 count: 0,
                 total_cores: count.enabled.max(1),
+                status: format!("only {} enabled processor(s)", count.enabled),
             };
         }
-        // Event is signalled when every AP returns, i.e. after stop().
-        // Leak it deliberately: firmware owns it while workers run.
-        let Ok(event) = (unsafe {
+        // Non-blocking StartupAllAPs: WaitEvent is signalled when every AP
+        // returns, i.e. after stop(). Blocking mode would wait forever on
+        // persistent spin workers.
+        let event = match unsafe {
             boot::create_event(EventType::NOTIFY_WAIT, Tpl::CALLBACK, None, None)
-        }) else {
-            return fallback;
+        } {
+            Ok(event) => event,
+            Err(error) => return fallback(format!("create_event failed: {error:?}")),
         };
         STOP.store(false, Ordering::Release);
+        STARTED.store(0, Ordering::Release);
         match mp.startup_all_aps(false, worker, core::ptr::null_mut(), Some(event), None) {
             Ok(()) => {
                 core::mem::forget(mp);
+                // Verify APs actually entered the worker loop.
+                for _ in 0..200 {
+                    if STARTED.load(Ordering::Acquire) >= count.enabled - 1 {
+                        break;
+                    }
+                    boot::stall(core::time::Duration::from_millis(10));
+                }
+                let started = STARTED.load(Ordering::Acquire);
                 Self {
-                    count: count.enabled - 1,
+                    count: started,
                     total_cores: count.enabled,
+                    status: format!("startup_all_aps ok, {started}/{} APs entered worker loop", count.enabled - 1),
                 }
             }
-            Err(_) => fallback,
+            Err(error) => fallback(format!("startup_all_aps failed: {error:?}")),
         }
     }
 

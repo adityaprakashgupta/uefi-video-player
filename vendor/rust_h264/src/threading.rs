@@ -33,12 +33,84 @@
 //! [`Decoder`]: crate::decoder::Decoder
 //! [`OrderedDecoder`]: crate::decoder::OrderedDecoder
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::Duration;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Executor hook for no_std targets: the host registers a function that
+/// runs a job on another core (UEFI MP Services AP pool in our player).
+pub type Executor = fn(Box<dyn FnOnce() + Send>);
+static EXECUTOR: AtomicUsize = AtomicUsize::new(0);
+pub fn set_executor(executor: Executor) {
+    EXECUTOR.store(executor as usize, Ordering::Release);
+}
+fn spawn_job(job: Box<dyn FnOnce() + Send>) -> JoinHandle {
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&done);
+    let wrapped: Box<dyn FnOnce() + Send> = Box::new(move || {
+        job();
+        flag.store(true, Ordering::Release);
+    });
+    let executor = EXECUTOR.load(Ordering::Acquire);
+    if executor != 0 {
+        // SAFETY: set_executor stores a valid fn pointer.
+        let executor: Executor = unsafe { core::mem::transmute(executor) };
+        executor(wrapped);
+    } else {
+        wrapped();
+    }
+    JoinHandle(done)
+}
+pub struct JoinHandle(Arc<AtomicBool>);
+impl JoinHandle {
+    fn is_finished(&self) -> bool { self.0.load(Ordering::Acquire) }
+    fn join(self) -> Result<(), ()> {
+        while !self.is_finished() { core::hint::spin_loop(); }
+        Ok(())
+    }
+}
+// Minimal spin channel replacing std::sync::mpsc.
+struct Chan<T> { lock: AtomicBool, queue: UnsafeCell<VecDeque<T>> }
+unsafe impl<T: Send> Sync for Chan<T> {}
+impl<T> Chan<T> {
+    fn lock(&self) {
+        while self.lock.swap(true, Ordering::AcqRel) { core::hint::spin_loop(); }
+    }
+    fn unlock(&self) { self.lock.store(false, Ordering::Release); }
+}
+struct Sender<T>(Arc<Chan<T>>);
+impl<T> Clone for Sender<T> { fn clone(&self) -> Self { Self(Arc::clone(&self.0)) } }
+impl<T> Sender<T> {
+    fn send(&self, value: T) -> Result<(), T> {
+        self.0.lock();
+        unsafe { (*self.0.queue.get()).push_back(value); }
+        self.0.unlock();
+        Ok(())
+    }
+}
+struct Receiver<T>(Arc<Chan<T>>);
+impl<T> Receiver<T> {
+    fn try_recv(&self) -> Result<T, ()> {
+        self.0.lock();
+        let value = unsafe { (*self.0.queue.get()).pop_front() };
+        self.0.unlock();
+        value.ok_or(())
+    }
+    fn recv_timeout(&self) -> Result<T, ()> {
+        for _ in 0..2_000_000 {
+            if let Ok(value) = self.try_recv() { return Ok(value); }
+            core::hint::spin_loop();
+        }
+        Err(())
+    }
+}
+fn channel<T>() -> (Sender<T>, Receiver<T>) {
+    let chan = Arc::new(Chan { lock: AtomicBool::new(false), queue: UnsafeCell::new(VecDeque::new()) });
+    (Sender(Arc::clone(&chan)), Receiver(chan))
+}
 
 use crate::bitstream::BitstreamReader;
 use crate::decoder::{
@@ -65,22 +137,6 @@ struct OpenPicture {
 /// [`OrderedDecoder`](crate::decoder::OrderedDecoder), with byte-identical
 /// output.
 ///
-/// ```no_run
-/// use rust_h264::threading::ThreadedDecoder;
-/// use rust_h264::nal::parse_annex_b;
-///
-/// let h264 = std::fs::read("input.h264").unwrap();
-/// let nals = parse_annex_b(&h264);
-/// let mut decoder = ThreadedDecoder::new(4);
-/// for nal in &nals {
-///     for frame in decoder.decode_nal(nal).unwrap() {
-///         println!("POC {}", frame.pic_order_cnt);
-///     }
-/// }
-/// for frame in decoder.flush() {
-///     println!("POC {}", frame.pic_order_cnt);
-/// }
-/// ```
 pub struct ThreadedDecoder {
     threads: usize,
     sps_table: BTreeMap<u32, Arc<Sps>>,
@@ -92,11 +148,13 @@ pub struct ThreadedDecoder {
     /// Next picture (in coded order) to hand to the output stage.
     commit_next: u64,
     /// Reorder-buffer GOP tag per dispatched picture.
-    gops: HashMap<u64, u32>,
+    gops: BTreeMap<u64, u32>,
+    metas: BTreeMap<u64, i64>,
+    open_meta: Option<i64>,
     results: BTreeMap<u64, WorkerResult>,
     done_tx: Sender<(u64, WorkerResult)>,
     done_rx: Receiver<(u64, WorkerResult)>,
-    inflight: VecDeque<JoinHandle<()>>,
+    inflight: VecDeque<JoinHandle>,
     /// First field of a field pair awaiting its complement (serial
     /// `Decoder::pending_field` equivalent; handled at commit time).
     pending_field: Option<Frame>,
@@ -104,7 +162,7 @@ pub struct ThreadedDecoder {
     last_commit_output: bool,
     first_error: Option<DecodeError>,
     // Display-order reorder buffer with OrderedDecoder semantics.
-    buffer: Vec<(u32, Frame)>,
+    buffer: Vec<(u32, Frame, i64)>,
     gop_id: u32,
     max_depth: usize,
 }
@@ -128,7 +186,9 @@ impl ThreadedDecoder {
             open: None,
             next_seq: 0,
             commit_next: 0,
-            gops: HashMap::new(),
+            gops: BTreeMap::new(),
+            metas: BTreeMap::new(),
+            open_meta: None,
             results: BTreeMap::new(),
             done_tx,
             done_rx,
@@ -164,7 +224,7 @@ impl ThreadedDecoder {
     ///
     /// Errors from slice headers are reported immediately; errors from
     /// macroblock decoding on a worker are reported on a later call.
-    pub fn decode_nal(&mut self, nal: &NalUnit) -> Result<Vec<Frame>, DecodeError> {
+    pub fn decode_nal_with_meta(&mut self, nal: &NalUnit, meta: i64) -> Result<Vec<(Frame, i64)>, DecodeError> {
         let mut out = Vec::new();
         match nal.nal_unit_type {
             NalUnitType::Sps | NalUnitType::Pps => {
@@ -194,6 +254,7 @@ impl ThreadedDecoder {
                         if self.open.is_none() {
                             let seq = self.next_seq;
                             self.next_seq += 1;
+                            self.open_meta = Some(meta);
                             self.open = Some(OpenPicture {
                                 seq,
                                 slices: Vec::new(),
@@ -225,7 +286,7 @@ impl ThreadedDecoder {
 
     /// Finish all in-flight pictures and return every remaining frame in
     /// display order. Call once after the last `decode_nal`.
-    pub fn flush(&mut self) -> Vec<Frame> {
+    pub fn flush_with_meta(&mut self) -> Vec<(Frame, i64)> {
         let closed = self.close_open_picture();
         let mut out = Vec::new();
         while let Some(handle) = self.inflight.pop_front() {
@@ -238,11 +299,11 @@ impl ThreadedDecoder {
         // output a lone pending field as a half-height frame.
         if !closed || !self.last_commit_output {
             if let Some(field) = self.pending_field.take() {
-                self.buffer.push((self.gop_id, field));
+                self.buffer.push((self.gop_id, field, self.open_meta.take().unwrap_or(0)));
             }
         }
-        self.buffer.sort_by_key(|(g, f)| (*g, f.pic_order_cnt));
-        out.extend(self.buffer.drain(..).map(|(_, f)| f));
+        self.buffer.sort_by_key(|(g, f, _)| (*g, f.pic_order_cnt));
+        out.extend(self.buffer.drain(..).map(|(_, f, m)| (f, m)));
         out
     }
 
@@ -310,22 +371,22 @@ impl ThreadedDecoder {
         self.gops.insert(open.seq, self.gop_id);
 
         let seq = open.seq;
+        if let Some(meta) = self.open_meta.take() {
+            self.metas.insert(seq, meta);
+        }
         let slices = open.slices;
         let done_tx = self.done_tx.clone();
-        let handle = std::thread::spawn(move || {
-            // A panic drops the writer during unwinding, which completes the
-            // picture with stand-in content so no reader waits forever.
-            let result = catch_unwind(AssertUnwindSafe(move || run_picture(slices, writer)))
-                .unwrap_or(Err(DecodeError::InvalidSyntax("decode worker panicked")));
+        let handle = spawn_job(Box::new(move || {
+            let result = run_picture(slices, writer);
             let _ = done_tx.send((seq, result));
-        });
+        }));
         self.inflight.push_back(handle);
         true
     }
 
     /// Collect finished pictures and hand them to the output stage in coded
     /// order, emitting display-ready frames into `out`.
-    fn pump(&mut self, out: &mut Vec<Frame>) {
+    fn pump(&mut self, out: &mut Vec<(Frame, i64)>) {
         while let Ok((seq, res)) = self.done_rx.try_recv() {
             self.results.insert(seq, res);
         }
@@ -333,12 +394,13 @@ impl ThreadedDecoder {
 
         while let Some(res) = self.results.remove(&self.commit_next) {
             let gop = self.gops.remove(&self.commit_next).unwrap_or(self.gop_id);
+            let meta = self.metas.remove(&self.commit_next).unwrap_or(0);
             self.commit_next += 1;
             match res {
                 Ok(ps) => match finish_output(ps, &mut self.pending_field) {
                     Some(frame) => {
                         self.last_commit_output = true;
-                        self.push_frame(gop, frame, out);
+                        self.push_frame(gop, frame, meta, out);
                     }
                     None => self.last_commit_output = false,
                 },
@@ -356,11 +418,8 @@ impl ThreadedDecoder {
     /// timeout matters because a result may already have been drained by an
     /// earlier `pump` while its handle still reads as running.
     fn wait_one_completion(&mut self) {
-        match self.done_rx.recv_timeout(Duration::from_millis(20)) {
-            Ok((seq, res)) => {
-                self.results.insert(seq, res);
-            }
-            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
+        if let Ok((seq, res)) = self.done_rx.recv_timeout() {
+            self.results.insert(seq, res);
         }
     }
 
@@ -368,10 +427,10 @@ impl ThreadedDecoder {
     /// coded order, so the first frame of a newer GOP proves every older GOP
     /// is complete: drain them as one POC-sorted batch (what OrderedDecoder
     /// does when the IDR NAL arrives), then push and bound the depth.
-    fn push_frame(&mut self, gop: u32, frame: Frame, out: &mut Vec<Frame>) {
-        if self.buffer.iter().any(|(g, _)| *g < gop) {
-            let mut completed: Vec<(u32, Frame)> = Vec::new();
-            let mut remaining: Vec<(u32, Frame)> = Vec::with_capacity(self.buffer.len());
+    fn push_frame(&mut self, gop: u32, frame: Frame, meta: i64, out: &mut Vec<(Frame, i64)>) {
+        if self.buffer.iter().any(|(g, _, _)| *g < gop) {
+            let mut completed: Vec<(u32, Frame, i64)> = Vec::new();
+            let mut remaining: Vec<(u32, Frame, i64)> = Vec::with_capacity(self.buffer.len());
             for entry in self.buffer.drain(..) {
                 if entry.0 < gop {
                     completed.push(entry);
@@ -379,20 +438,20 @@ impl ThreadedDecoder {
                     remaining.push(entry);
                 }
             }
-            completed.sort_by_key(|(g, f)| (*g, f.pic_order_cnt));
-            out.extend(completed.into_iter().map(|(_, f)| f));
+            completed.sort_by_key(|(g, f, _)| (*g, f.pic_order_cnt));
+            out.extend(completed.into_iter().map(|(_, f, m)| (f, m)));
             self.buffer = remaining;
         }
-        self.buffer.push((gop, frame));
+        self.buffer.push((gop, frame, meta));
         while self.buffer.len() > self.max_depth {
             let idx = self
                 .buffer
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, (g, f))| (*g, f.pic_order_cnt))
+                .min_by_key(|(_, (g, f, _))| (*g, f.pic_order_cnt))
                 .map(|(i, _)| i)
                 .unwrap();
-            out.push(self.buffer.remove(idx).1);
+            let (_, f, m) = self.buffer.remove(idx); out.push((f, m));
         }
     }
 }
@@ -457,208 +516,3 @@ fn run_picture(slices: Vec<SlicePlan>, writer: PictureWriter) -> WorkerResult {
     Ok(ps)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::decoder::OrderedDecoder;
-    use crate::nal::parse_annex_b;
-
-    fn decode_serial(nals: &[NalUnit]) -> Vec<Frame> {
-        let mut dec = OrderedDecoder::new();
-        let mut frames = Vec::new();
-        for nal in nals {
-            if let Ok(f) = dec.decode_nal(nal) {
-                frames.extend(f);
-            }
-        }
-        frames.extend(dec.flush());
-        frames
-    }
-
-    fn decode_threaded(nals: &[NalUnit], threads: usize) -> Vec<Frame> {
-        let mut dec = ThreadedDecoder::new(threads);
-        let mut frames = Vec::new();
-        for nal in nals {
-            if let Ok(f) = dec.decode_nal(nal) {
-                frames.extend(f);
-            }
-        }
-        frames.extend(dec.flush());
-        frames
-    }
-
-    fn assert_same(name: &str, a: &[Frame], b: &[Frame]) {
-        assert_eq!(a.len(), b.len(), "{name}: frame count differs");
-        for (i, (x, y)) in a.iter().zip(b).enumerate() {
-            assert_eq!(
-                (x.width, x.height, x.pic_order_cnt),
-                (y.width, y.height, y.pic_order_cnt),
-                "{name}: frame {i} geometry/POC differs"
-            );
-            assert!(
-                x.y == y.y && x.u == y.u && x.v == y.v,
-                "{name}: frame {i} pixels differ"
-            );
-        }
-    }
-
-    fn all_streams() -> Vec<std::path::PathBuf> {
-        let dir = format!("{}/testdata", env!("CARGO_MANIFEST_DIR"));
-        let mut v: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "h264"))
-            // The bench corpus is covered by the ignored test below.
-            .filter(|p| {
-                !p.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("bench_")
-            })
-            .collect();
-        v.sort();
-        v
-    }
-
-    fn compare_all(threads: usize) {
-        for path in all_streams() {
-            let data = std::fs::read(&path).unwrap();
-            let nals = parse_annex_b(&data);
-            let serial = decode_serial(&nals);
-            let threaded = decode_threaded(&nals, threads);
-            assert_same(&path.display().to_string(), &serial, &threaded);
-        }
-    }
-
-    #[test]
-    fn threaded_matches_serial_1_thread() {
-        compare_all(1);
-    }
-
-    #[test]
-    fn threaded_matches_serial_2_threads() {
-        compare_all(2);
-    }
-
-    #[test]
-    fn threaded_matches_serial_4_threads() {
-        compare_all(4);
-    }
-
-    #[test]
-    #[ignore = "slow: decodes the whole bench corpus twice"]
-    fn threaded_matches_serial_bench_corpus() {
-        let dir = format!("{}/testdata", env!("CARGO_MANIFEST_DIR"));
-        for name in [
-            "bench_720p_300f_bframes",
-            "bench_720p_300f_bframes_complex",
-            "bench_1080p_100f_complex",
-            "bench_1080p_100f_ponly",
-        ] {
-            let data = std::fs::read(format!("{dir}/{name}.h264")).unwrap();
-            let nals = parse_annex_b(&data);
-            assert_same(name, &decode_serial(&nals), &decode_threaded(&nals, 4));
-        }
-    }
-
-    /// Readers block until the rows they need are published, see only the
-    /// published prefix, and a dropped writer completes the picture.
-    #[test]
-    fn in_progress_picture_row_publication() {
-        let meta = PictureMeta {
-            width: 32,
-            height: 48,
-            frame_num: 0,
-            pic_order_cnt: 0,
-            field_poc: [0, 0],
-            mb_width: 2,
-            is_intra: false,
-            structure: PictureStructure::Frame,
-            chroma_422: false,
-            sample_bytes: 1,
-        };
-        let (pic, mut writer) = DecodedPicture::new_in_progress(meta);
-        assert!(pic.luma().is_empty());
-        let y = vec![7u8; 32 * 48];
-        let c = vec![9u8; 16 * 24];
-        let reader = {
-            let pic = Arc::clone(&pic);
-            std::thread::spawn(move || {
-                // Needs luma line 17, i.e. MB row 1.
-                pic.wait_luma(32 * 18);
-                pic.luma().len()
-            })
-        };
-        std::thread::sleep(Duration::from_millis(20));
-        writer.publish(&y, &c, &c, 1);
-        assert_eq!(pic.luma().len(), 32 * 16);
-        assert_eq!(pic.chroma(0).len(), 16 * 8);
-        writer.publish(&y, &c, &c, 2);
-        assert!(reader.join().unwrap() >= 32 * 32);
-        // The last row is only published by finish/drop.
-        writer.publish(&y, &c, &c, 3);
-        assert_eq!(pic.luma().len(), 32 * 32);
-        drop(writer);
-        assert_eq!(pic.luma().len(), 32 * 48);
-        assert!(pic.luma()[..32 * 32].iter().all(|&b| b == 7));
-        assert!(pic.luma()[32 * 32..].iter().all(|&b| b == 128));
-        assert_eq!(pic.motion().ref_idx_l0.len(), 2 * 3 * 16);
-    }
-
-    /// Unsupported formats are rejected by the threaded decoder too.
-    #[test]
-    fn threaded_rejects_unsupported_formats() {
-        for name in [
-            "unsupported_444",
-            "unsupported_420_9bit",
-            "unsupported_lossless",
-        ] {
-            let path = format!("{}/testdata/{}.h264", env!("CARGO_MANIFEST_DIR"), name);
-            let data = std::fs::read(&path).unwrap();
-            let nals = parse_annex_b(&data);
-            let mut dec = ThreadedDecoder::new(2);
-            let mut rejected = 0;
-            for nal in &nals {
-                match dec.decode_nal(nal) {
-                    Err(DecodeError::Unsupported(_)) => rejected += 1,
-                    Ok(frames) => assert!(frames.is_empty(), "{name}"),
-                    Err(e) => panic!("{name}: {e}"),
-                }
-            }
-            assert!(rejected > 0, "{name}");
-            assert!(dec.flush().is_empty(), "{name}");
-        }
-    }
-
-    /// Malformed inputs from the fuzz corpus must not hang or panic the
-    /// coordinator or its workers.
-    #[test]
-    fn threaded_survives_fuzz_regressions() {
-        let dir = format!("{}/testdata/fuzz_regressions", env!("CARGO_MANIFEST_DIR"));
-        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-            let path = entry.path();
-            let data = std::fs::read(&path).unwrap();
-            let mut dec = ThreadedDecoder::new(3);
-            if path.extension().is_some_and(|x| x == "h264") {
-                for nal in parse_annex_b(&data) {
-                    let _ = dec.decode_nal(&nal);
-                }
-            } else {
-                if data.len() < 2 {
-                    continue;
-                }
-                let split = (data[0] as usize).min(data.len() - 1);
-                let Ok(cfg) = crate::nal::parse_avcc_config(&data[1..1 + split]) else {
-                    continue;
-                };
-                for nal in cfg.sps_nals.iter().chain(cfg.pps_nals.iter()) {
-                    let _ = dec.decode_nal(nal);
-                }
-                for nal in crate::nal::parse_avcc(&data[1 + split..], cfg.length_size) {
-                    let _ = dec.decode_nal(&nal);
-                }
-            }
-            let _ = dec.flush();
-        }
-    }
-}

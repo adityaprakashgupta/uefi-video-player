@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod ac97;
+mod arena;
 mod audio;
 mod container;
 mod hda;
@@ -15,7 +16,8 @@ use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use core::arch::asm;
 use core::time::Duration;
 
-use rust_h264::decoder::{ChromaFormat, Frame, OrderedDecoder};
+use rust_h264::decoder::{ChromaFormat, Frame};
+use rust_h264::threading::ThreadedDecoder;
 use rust_h264::nal::{parse_avcc, parse_avcc_config};
 use uefi::boot::{self, SearchType};
 use uefi::prelude::*;
@@ -48,8 +50,8 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v25 SIMD SSSE3+MP ({simd_mode})");
-    uefi::println!("[v25] entry ok, SSE enable ok");
+    uefi::println!("UEFI Video Player - BUILD v26 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
+    uefi::println!("[v26] entry ok, SSE enable ok");
     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
@@ -146,7 +148,7 @@ fn run() -> Result<(), String> {
         }
     };
     let mut report = format!(
-        "\n--- BUILD v25 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- BUILD v26 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
         media.duration_us,
         media.description,
         pcm.len()
@@ -183,7 +185,7 @@ fn run() -> Result<(), String> {
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
     if logging {
-        uefi::println!("Playback diagnostics saved to HDA25.LOG");
+        uefi::println!("Playback diagnostics saved to HDA26.LOG");
     }
     uefi::println!("Starting playback in 8 seconds. Esc stops playback.");
     boot::stall(Duration::from_secs(8));
@@ -202,12 +204,12 @@ fn run() -> Result<(), String> {
 // The supplied USB log file opts in. Never create files or scan other volumes
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
-    const HEADER: &[u8] = b"UEFI-VIDEO-HDA25";
+    const HEADER: &[u8] = b"UEFI-VIDEO-HDA26";
     let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
-            cstr16!("HDA25.LOG"),
+            cstr16!("HDA26.LOG"),
             FileMode::ReadWrite,
             FileAttribute::empty(),
         )
@@ -307,9 +309,13 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        uefi::println!("[v25] starting MP workers...");
+        uefi::println!("[v26] starting MP workers...");
+        arena::prewarm(1);
         let workers = mp::Workers::start();
-        uefi::println!("[v25] MP started cores={} workers={}", workers.total_cores, workers.count);
+        uefi::println!("[v26] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
+        if workers.count > 0 {
+            rust_h264::threading::set_executor(mp::submit);
+        }
         Ok(Self {
             gop,
             screen_width,
@@ -441,7 +447,18 @@ fn play_video(
 ) -> Result<(), String> {
     let avcc = parse_avcc_config(&media.avcc)
         .map_err(|error| format!("invalid avcC configuration: {error}"))?;
-    let mut decoder = OrderedDecoder::<i64>::with_max_depth(16);
+    let mut clock = Clock::calibrate();
+    let mut renderer = Renderer::new(clock.ticks_per_second)?;
+    if let Some(source) = log {
+        let _ = append_audio_log(source, &format!("MP cores={} workers={} status={}\n", renderer.workers.total_cores, renderer.workers.count, renderer.workers.status));
+    }
+    let decode_threads = if renderer.workers.count > 0 {
+        renderer.workers.total_cores.min(8)
+    } else {
+        1
+    };
+    uefi::println!("[v26] frame-threaded decode threads={decode_threads}");
+    let mut decoder = ThreadedDecoder::with_max_depth(decode_threads, 16);
     for nal in avcc.sps_nals.iter().chain(avcc.pps_nals.iter()) {
         decoder
             .decode_nal_with_meta(nal, 0)
@@ -455,8 +472,6 @@ fn play_video(
     if video_packets.is_empty() {
         return Err(String::from("container has no video packets"));
     }
-    let mut clock = Clock::calibrate();
-    let mut renderer = Renderer::new(clock.ticks_per_second)?;
     let mut decode_us: u64 = 0;
     let mut keyboard = boot::get_handle_for_protocol::<Input>()
         .ok()
@@ -589,7 +604,7 @@ fn play_video(
 }
 
 fn decode_next_packet(
-    decoder: &mut OrderedDecoder<i64>,
+    decoder: &mut ThreadedDecoder,
     packet: &media::Packet,
     length_size: usize,
     frame_queue: &mut VecDeque<(Frame, i64)>,
