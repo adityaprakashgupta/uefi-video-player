@@ -1,0 +1,67 @@
+use alloc::{string::String, vec::Vec};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketKind {
+    Video,
+    Audio,
+}
+
+#[derive(Clone, Debug)]
+pub struct Packet {
+    pub kind: PacketKind,
+    pub pts_us: i64,
+    pub duration_us: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub enum AudioCodec {
+    Mp3,
+    Opus {
+        channels: u8,
+        pre_skip: u16,
+        input_sample_rate: u32,
+        output_gain: i16,
+    },
+    Flac {
+        /// Native FLAC stream header: `fLaC` plus metadata blocks.
+        header: Vec<u8>,
+    },
+    Pcm {
+        sample_rate: u32,
+        channels: u8,
+        bits_per_sample: u8,
+        big_endian: bool,
+        floating_point: bool,
+    },
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Media {
+    /// AVCDecoderConfigurationRecord (`avcC`) payload.
+    pub avcc: Vec<u8>,
+    pub audio_codec: Option<AudioCodec>,
+    pub packets: Vec<Packet>,
+    pub duration_us: u64,
+    pub description: String,
+}
+
+impl Media {
+    pub fn finish(&mut self) {
+        // Keep container/decode order. Sorting video packets by PTS would
+        // break H.264 B-frame decoding; OrderedDecoder reorders decoded
+        // frames for display using the PTS metadata attached to each packet.
+        self.duration_us = self
+            .packets
+            .iter()
+            .map(|packet| {
+                packet
+                    .pts_us
+                    .max(0) as u64
+                    + packet.duration_us
+            })
+            .max()
+            .unwrap_or(0);
+    }
+}

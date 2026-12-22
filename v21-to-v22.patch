@@ -1,0 +1,1564 @@
+diff --git a/src/hda.rs b/src/hda.rs
+--- a/src/hda.rs
++++ b/src/hda.rs
+@@ -1,11 +1,14 @@
+ use alloc::{format, string::String, vec, vec::Vec};
+ use core::arch::asm;
+-use core::ptr::NonNull;
+ use core::sync::atomic::{compiler_fence, Ordering};
+ use core::time::Duration;
+ 
+-use uefi::boot::{self, AllocateType};
+-use uefi::mem::memory_map::MemoryType;
++use uefi::boot;
++
++mod dma;
++mod playback;
++use dma::Dma;
++use playback::{Route, ALC256, FORMAT, RAVEN};
+ 
+ const DESCRIPTOR_COUNT: usize = 32;
+ const FRAMES_PER_DESCRIPTOR: usize = 4096;
+@@ -16,7 +19,9 @@
+ const BUFFER_OFFSET: usize = 12288;
+ const DMA_BYTES: usize = BUFFER_OFFSET + DESCRIPTOR_COUNT * BUFFER_BYTES;
+ const DMA_PAGES: usize = DMA_BYTES.div_ceil(4096);
+-const FORMAT_48K_16BIT_STEREO: u16 = 0x0011;
++// One 8-byte position per stream, in unused space after the BDL.
++const POSITION_OFFSET: usize = BDL_OFFSET + DESCRIPTOR_COUNT * 16;
++const _: () = assert!(POSITION_OFFSET % 128 == 0 && POSITION_OFFSET + 16 * 8 <= BUFFER_OFFSET);
+ 
+ /// Intel High Definition Audio output driver.
+ ///
+@@ -28,7 +33,9 @@
+ pub struct Hda {
+     mmio: usize,
+     stream_offset: usize,
+-    dma: NonNull<u8>,
++    dma: Dma,
++    codec: u8,
++    pci_id: u32,
+     pcm: Vec<i16>,
+     next_frame: usize,
+     next_descriptor: usize,
+@@ -45,12 +52,8 @@
+     stream_tag: u32,
+ }
+ 
+-pub fn present() -> bool {
+-    !find_hda_controllers().is_empty()
+-}
+-
+ impl Hda {
+-    pub fn new(pcm: Vec<i16>) -> Result<Self, String> {
++    pub fn new(pcm: &mut Vec<i16>) -> Result<Self, String> {
+         if pcm.is_empty() {
+             return Err(String::from("no PCM"));
+         }
+@@ -60,7 +63,7 @@
+         let mut all_diagnostics = Vec::new();
+         let mut best: Option<Self> = None;
+         for controller in find_hda_controllers() {
+-            match Self::try_controller(controller, pcm.clone()) {
++            match Self::try_controller(controller) {
+                 Ok(device) => {
+                     let score = device.score;
+                     if best.as_ref().is_none_or(|current| score < current.score) {
+@@ -74,34 +77,29 @@
+             }
+         }
+         match best {
+-            Some(device) => Ok(device),
++            Some(mut device) => {
++                // The probe uses its own samples. Move PCM only after success
++                // so an AC97 fallback needs no extra copy of the soundtrack.
++                device.pcm = core::mem::take(pcm);
++                Ok(device)
++            }
+             None => Err(all_diagnostics.join("\n")),
+         }
+     }
+ 
+-    fn try_controller(controller: ControllerInfo, pcm: Vec<i16>) -> Result<Self, String> {
++    fn try_controller(controller: ControllerInfo) -> Result<Self, String> {
+         let mmio = controller.mmio;
+-        let dma = boot::allocate_pages(
+-            AllocateType::MaxAddress(0xffff_ffff),
+-            MemoryType::LOADER_DATA,
+-            DMA_PAGES,
+-        )
+-        .map_err(|_| String::from("DMA allocation failed"))?;
+-        if dma.as_ptr() as u64 > 0xffff_ffff {
+-            // SAFETY: dma came from allocate_pages with DMA_PAGES pages.
+-            unsafe {
+-                let _ = boot::free_pages(dma, DMA_PAGES);
+-            }
+-            return Err(String::from("DMA above 4 GiB"));
+-        }
+-        // SAFETY: allocation is DMA_PAGES * 4096 bytes, at least DMA_BYTES.
++        let dma = Dma::new(&controller)?;
++        // SAFETY: DMA_PAGES covers the whole allocation. No engines are running yet.
+         unsafe { core::ptr::write_bytes(dma.as_ptr(), 0, DMA_BYTES) };
+ 
+         let mut device = Self {
+             mmio,
+             stream_offset: 0,
+             dma,
+-            pcm,
++            codec: 0,
++            pci_id: controller.pci_id,
++            pcm: Vec::new(),
+             next_frame: 0,
+             next_descriptor: 0,
+             started: false,
+@@ -127,18 +125,23 @@
+             controller.subsystem >> 16
+         ));
+         device.subsystem = controller.subsystem;
++        device.diagnostics.push(format!(
++            "DMA {} cpu={:#x} bus={:#x}",
++            device.dma.mode(),
++            device.dma.as_ptr() as usize,
++            device.dma.bus
++        ));
+         let misc = pci_read32(controller.bus, controller.device, controller.function, 0x40);
+-        device.diagnostics.push(format!(
+-            "PCI misc42={:#04x}",
+-            (misc >> 16) & 0xff
+-        ));
++        device
++            .diagnostics
++            .push(format!("PCI misc42={:#04x}", (misc >> 16) & 0xff));
+         let result = device.initialize();
+         let mode = match device.immediate_fallback {
+             Some((why, cmd)) => format!("PIO {why} {cmd:08x}"),
+             None => String::from("RIRB"),
+         };
+         device.diagnostics.push(format!(
+-            "BUILD v21 cmd={mode} zeroSET={} errors={}",
++            "BUILD v22 cmd={mode} zeroSET={} errors={}",
+             device.zero_set_acks, device.command_errors
+         ));
+         match result {
+@@ -156,9 +159,46 @@
+         }
+         self.next_descriptor = 0;
+         compiler_fence(Ordering::SeqCst);
+-        let control = self.read32(self.stream_offset);
+-        self.write32(self.stream_offset, control | 0x2); // RUN
++        self.run_stream();
++    }
++
++    fn run_stream(&mut self) {
++        let sd = self.stream_offset;
++        let bit = 1u32 << ((sd - 0x80) / 0x20);
++        // snd_hdac_stream_sync_trigger: hold the link until the FIFO is ready.
++        let sync = self.read32(0x38);
++        if self.pci_id == RAVEN {
++            self.write32(0x38, sync | bit);
++        }
++        self.write8(sd, self.read8(sd) | 2);
+         self.started = true;
++        if self.pci_id == RAVEN {
++            let _ = self.wait_until(|| self.read8(sd + 3) & 0x20 != 0);
++            self.write32(0x38, sync & !bit);
++        }
++    }
++
++    fn position(&self) -> u32 {
++        let index = (self.stream_offset - 0x80) / 0x20;
++        // SAFETY: the first output has index <= 15 and position entries are 8 bytes.
++        unsafe {
++            self.dma
++                .as_ptr()
++                .add(POSITION_OFFSET + 8 * index)
++                .cast::<u32>()
++                .read_volatile()
++        }
++    }
++
++    pub fn playback_status(&self) -> String {
++        let sd = self.stream_offset;
++        format!(
++            "video LPIB={} DMApos={} SDSTS={:#04x} queued_frames={}\n",
++            self.read32(sd + 4),
++            self.position(),
++            self.read8(sd + 3),
++            self.next_frame
++        )
+     }
+ 
+     pub fn pump(&mut self) {
+@@ -176,13 +216,19 @@
+ 
+     pub fn stop(&mut self) {
+         if self.started {
+-            let control = self.read32(self.stream_offset);
+-            self.write32(self.stream_offset, control & !0x2);
+-            self.started = false;
++            let sd = self.stream_offset;
++            self.write8(sd, self.read8(sd) & !2);
++            self.started = self.wait_until(|| self.read8(sd) & 2 == 0).is_err();
+         }
+     }
+ 
+     fn initialize(&mut self) -> Result<String, ()> {
++        // Acknowledge stale codec presence before the link reset.
++        if self.read32(0x08) & 1 != 0 {
++            self.write16(0x0e, 0x7fff);
++        }
++        let wake = self.read16(0x0c);
++        self.write16(0x0c, wake | 0x7fff);
+         // Controller reset.
+         self.write32(0x08, self.read32(0x08) & !0x1); // GCTL.CRST = 0
+         self.wait_until(|| self.read32(0x08) & 0x1 == 0)?;
+@@ -192,19 +238,28 @@
+         boot::stall(Duration::from_millis(10));
+ 
+         let state_status = self.read16(0x0e);
+-        self.diagnostics
+-            .push(format!("HDA STATESTS={state_status:#06x} GCAP={:#06x}", self.read16(0x00)));
+-        // Linux assigns stream tag = descriptor index + 1; the first
+-        // output descriptor follows the input descriptors.
++        self.diagnostics.push(format!(
++            "HDA STATESTS={state_status:#06x} GCAP={:#06x}",
++            self.read16(0x00)
++        ));
++        self.write16(0x0c, wake);
++        self.write32(0x20, 0); // polled driver, no interrupt handler
++        self.write16(0x0e, state_status);
++        self.write8(0x5d, 0x05);
+         let gcap = self.read16(0x00);
+-        self.stream_tag = u32::from((gcap >> 8) & 0x0f) + 2;
++        (self.stream_offset, self.stream_tag) = playback::first_output(gcap, self.pci_id)
++            .ok_or_else(|| self.diagnostics.push(String::from("No output stream")))?;
++        self.diagnostics.push(format!(
++            "stream_offset={:#x} tag={}",
++            self.stream_offset, self.stream_tag
++        ));
+         self.setup_corb_rirb()?;
+ 
+         // A physical laptop usually has two codecs: the GPU HDMI/DP codec
+         // and the analog Realtek-style codec driving speakers/headphones.
+         // Scan every codec and prefer the one with a speaker/headphone pin;
+         // picking the first codec often configures HDMI and stays silent.
+-        let mut best: Option<(i32, u8, u32, Vec<(i32, u8, Vec<u8>)>, u8, u32)> = None;
++        let mut best: Option<(i32, u8, u32, Vec<Route>, u8, u32)> = None;
+         for codec in 0..15u8 {
+             if state_status & (1u16 << codec) == 0 {
+                 continue;
+@@ -228,14 +283,15 @@
+             let Ok(afg) = self.find_audio_function_group(codec, root_nodes) else {
+                 continue;
+             };
+-            let _ = self.verb(codec, afg, 0x705, 0x00);
+-            let _ = self.verb(codec, afg, 0x7ff, 0x00); // function reset
+-            boot::stall(Duration::from_millis(10));
+-            let _ = self.verb(codec, afg, 0x705, 0x00);
++            if self.power_up(codec, afg).is_err() {
++                self.diagnostics
++                    .push(format!("AFG {afg:#04x} failed to reach D0"));
++                continue;
++            }
+             let Ok(widgets) = self.verb(codec, afg, 0xf00, 0x04) else {
+                 continue;
+             };
+-            let paths = self.find_output_paths(codec, widgets);
++            let paths = playback::select_routes(self.find_output_paths(codec, widgets));
+             for (priority, pin, path) in &paths {
+                 self.diagnostics.push(format!(
+                     "  pin {pin:#04x} priority {priority} path {path:02x?}"
+@@ -251,120 +307,44 @@
+                 best = Some((score, codec, vendor, paths, afg, widgets));
+             }
+         }
+-        let (score, codec, vendor, paths, afg, widgets) = best.ok_or(())?;
++        let (score, codec, vendor, paths, afg, widgets) = best.ok_or_else(|| {
++            self.diagnostics
++                .push(String::from("No usable analog codec path"));
++        })?;
+         self.score = score;
+-        if vendor == 0x10ec_0256 {
+-            // Port of Linux snd_hda_codec_alc269 ALC256 init:
+-            // alc_fill_eapd_coef + alc256_init + alc_auto_init_amp, with
+-            // external-amp GPIO selection from the SKU/subsystem data
+-            // (alc_subsystem_id).
+-            let sku_pin_cfg = self.verb(codec, 0x1d, 0xf1c, 0x00).unwrap_or(0);
+-            let subsystem_low = self.subsystem >> 16;
+-            let ass = if subsystem_low & 1 != 0 {
+-                subsystem_low
+-            } else {
+-                sku_pin_cfg
+-            };
+-            let external_amp = (ass & 0x38) >> 3;
+-            let gpio_mask: u8 = match external_amp {
+-                1 => 0x01,
+-                3 => 0x02,
+-                7 => 0x04,
+-                _ => 0x00,
+-            };
+-            self.diagnostics.push(format!(
+-                "ALC256 SKU pin1d={sku_pin_cfg:#010x} ass={ass:#010x} ext_amp={external_amp} gpio={gpio_mask:#04x}"
+-            ));
+-            // alc_fill_eapd_coef: EAPD under verb control.
+-            self.update_coef(codec, 0x20, 0x36, 1 << 13, 0);
+-            self.update_coef(codec, 0x20, 0x10, 1 << 9, 0);
+-            // alc256_init.
+-            self.update_coef(codec, 0x57, 0x04, 0x0007, 0x4); // HP high power
+-            self.update_coef(codec, 0x20, 0x46, 3 << 12, 0);
+-            self.update_coef(codec, 0x53, 0x02, 0x8000, 0x8000);
+-            self.update_coef(codec, 0x53, 0x02, 0x8000, 0);
+-            self.write_coef(codec, 0x20, 0x36, 0x5757);
+-            // Differences found by comparing UEFI dump with Fedora Linux:
+-            // coef 0x30 was 0x1003 in UEFI, 0x1000 in Linux.
+-            // coef 0x35 was 0x0d6a in UEFI, 0x8d6a in Linux.
+-            // alc_auto_init_amp: EAPD on speaker pins + GPIO external amp.
+-            for pin in [0x0fu8, 0x10, 0x14, 0x15, 0x17] {
+-                let _ = self.verb(codec, pin, 0x70c, 0x02);
+-            }
+-            if gpio_mask != 0 {
+-                if let Ok(root_nodes) = self.verb(codec, 0, 0xf00, 0x04) {
+-                    if let Ok(afg) = self.find_audio_function_group(codec, root_nodes) {
+-                        let _ = self.verb(codec, afg, 0x718, gpio_mask);
+-                        let _ = self.verb(codec, afg, 0x717, gpio_mask);
+-                        let _ = self.verb(codec, afg, 0x715, gpio_mask);
+-                    }
+-                }
+-            }
+-            for index in [0x10u16, 0x36, 0x37] {
+-                let value = self.read_coef(codec, 0x20, index);
+-                self.diagnostics
+-                    .push(format!("ALC256 coef {index:#04x}={value:#06x}"));
+-            }
+-            // Full coefficient dump for comparison with Linux hda-verb.
+-            let mut line = String::from("coef:");
+-            for index in 0..0x5bu16 {
+-                let value = self.read_coef(codec, 0x20, index);
+-                line.push_str(&format!(" {index:02x}={value:04x}"));
+-                if index % 6 == 5 {
+-                    self.diagnostics.push(line.clone());
+-                    line = String::from("coef:");
+-                }
+-            }
+-            if line.len() > 5 {
+-                self.diagnostics.push(line);
+-            }
+-        }
++        self.codec = codec;
+         // Power every widget to D0, like Linux snd_hda_codec_set_power_to_all.
+-        let _ = self.verb(codec, afg, 0x705, 0x00);
+         let widget_start = (widgets >> 16) as u8;
+         let widget_count = (widgets & 0xff) as u8;
+         for node in widget_start..widget_start.saturating_add(widget_count) {
+             let capabilities = self.verb(codec, node, 0xf00, 0x09).unwrap_or(0);
+             if capabilities & (1 << 10) != 0 {
+-                let _ = self.verb(codec, node, 0x705, 0x00);
++                self.verb(codec, node, 0x705, 0x00)?;
+             }
+         }
+         let afg_power = self.verb(codec, afg, 0xf05, 0x00).unwrap_or(0xffff);
+-        self.diagnostics
+-            .push(format!("AFG {afg:#04x} power={afg_power:#04x} widgets {widget_start:#04x}+{widget_count}"));
+-        // Enable every analog output pin on the chosen codec (speaker,
+-        // headphone, line out) so sound comes out wherever it is routed.
++        self.diagnostics.push(format!(
++            "AFG {afg:#04x} power={afg_power:#04x} widgets {widget_start:#04x}+{widget_count}"
++        ));
++        let gpio = if vendor == ALC256 {
++            self.init_alc256(codec, afg, &paths)?
++        } else {
++            0
++        };
+         let mut pin_list = String::new();
+-        for (_, pin, path) in &paths {
+-            self.configure_path(codec, path, *pin)?;
++        for (priority, pin, path) in &paths {
++            self.configure_path(codec, afg, path, *pin, *priority == 1)?;
+             if !pin_list.is_empty() {
+                 pin_list.push_str(", ");
+             }
+             pin_list.push_str(&format!("{pin:#04x}"));
+         }
++        if gpio != 0 {
++            self.verb(codec, afg, 0x718, gpio)?;
++            self.verb(codec, afg, 0x717, gpio)?;
++            self.verb(codec, afg, 0x715, gpio)?;
++        }
+         boot::stall(Duration::from_millis(50));
+-        // Read back DAC/pin state so a silent path can be diagnosed.
+-        if let Some((_, _, path)) = paths.first() {
+-            if let Some(dac) = path.last() {
+-                let format = self.verb(codec, *dac, 0xa00, 0x00).unwrap_or(0xffff);
+-                let stream = self.verb(codec, *dac, 0xf06, 0x00).unwrap_or(0xffff);
+-                let dac_amp = self.verb16(codec, *dac, 0xb, 0xb000).unwrap_or(0xffff);
+-                self.diagnostics.push(format!(
+-                    "DAC {dac:#04x} format={format:#06x} stream/channel={stream:#04x} amp={dac_amp:#04x}"
+-                ));
+-            }
+-        }
+-        for (_, pin, _) in &paths {
+-            let control = self.verb(codec, *pin, 0xf07, 0x00).unwrap_or(0xffff);
+-            let amp = self.verb16(codec, *pin, 0xb, 0xb000).unwrap_or(0xffff);
+-            let eapd = self.verb(codec, *pin, 0xf0c, 0x00).unwrap_or(0xffff);
+-            let power = self.verb(codec, *pin, 0xf05, 0x00).unwrap_or(0xffff);
+-            let select = self.verb(codec, *pin, 0xf01, 0x00).unwrap_or(0xffff);
+-            let sense = self.verb(codec, *pin, 0xf09, 0x00).unwrap_or(0xffff);
+-            self.diagnostics.push(format!(
+-                "pin {pin:#04x} control={control:#04x} amp={amp:#04x} eapd={eapd:#04x} power={power:#04x} select={select} sense={sense:#010x}"
+-            ));
+-        }
+         let description = format!(
+             "HDA codec {:04x}:{:04x} slot {} pins [{}]",
+             vendor >> 16,
+@@ -373,40 +353,9 @@
+             pin_list
+         );
+ 
+-        // Output stream descriptor follows the input stream descriptors.
+-        let global_capabilities = self.read16(0x00);
+-        let input_streams = usize::from((global_capabilities >> 8) & 0x0f);
+-        let output_streams = usize::from((global_capabilities >> 12) & 0x0f);
+-        if output_streams == 0 {
+-            return Err(());
+-        }
+-        self.stream_offset = 0x80 + (input_streams + 1) * 0x20;
+-        // Stream payload capability: allow full output payload.
+-        let outpay = self.read16(0x04);
+-        self.write16(0x18, outpay);
+-        self.diagnostics
+-            .push(format!("OUTPAY={outpay:#06x} stream_offset={:#x}", self.stream_offset));
+-        self.setup_stream()?;
+-        // Probe: run the stream on silence for 200 ms and check whether
+-        // the DMA position (LPIB) advances. This separates "stream not
+-        // running" from "codec path muted".
+-        if vendor == 0x10ec_0256 {
+-            let gpio_mask = self.verb(codec, afg, 0xf18, 0).unwrap_or(0xffff);
+-            let gpio_dir = self.verb(codec, afg, 0xf17, 0).unwrap_or(0xffff);
+-            let gpio_data = self.verb(codec, afg, 0xf15, 0).unwrap_or(0xffff);
+-            let coef57 = self.read_coef(codec, 0x57, 0x04);
+-            let coef53 = self.read_coef(codec, 0x53, 0x02);
+-            self.diagnostics.push(format!(
+-                "GPIO mask={gpio_mask:#x} dir={gpio_dir:#x} data={gpio_data:#x} coefex57/04={coef57:04x} 53/02={coef53:04x}"
+-            ));
+-            self.update_coef(codec, 0x20, 0x30, 0x0003, 0);
+-            self.write_coef(codec, 0x20, 0x35, 0x8d6a);
+-            let c30 = self.read_coef(codec, 0x20, 0x30);
+-            let c35 = self.read_coef(codec, 0x20, 0x35);
+-            self.diagnostics
+-                .push(format!("late coef 30={c30:04x} 35={c35:04x}"));
+-        }
+-        // Loud 1 kHz square-wave probe tone, independent of video PCM.
++        self.prepare(&paths)?;
++        self.log_routes(&paths);
++        // 1 kHz probe at reduced level, independent of the media decoder.
+         for descriptor in 0..DESCRIPTOR_COUNT {
+             let offset = BUFFER_OFFSET + descriptor * BUFFER_BYTES;
+             let buffer = unsafe {
+@@ -417,7 +366,7 @@
+             };
+             for frame in 0..FRAMES_PER_DESCRIPTOR {
+                 let phase = (descriptor * FRAMES_PER_DESCRIPTOR + frame) % 48;
+-                let sample = if phase < 24 { 12000 } else { -12000 };
++                let sample = if phase < 24 { 2400 } else { -2400 };
+                 buffer[frame * 2] = sample;
+                 buffer[frame * 2 + 1] = sample;
+             }
+@@ -427,26 +376,33 @@
+         self.next_descriptor = 0;
+         compiler_fence(Ordering::SeqCst);
+         let wall_before = self.read32(0x30);
+-        self.write32(self.stream_offset, (self.stream_tag << 20) | 0x2);
++        self.run_stream();
+         boot::stall(Duration::from_millis(1000));
+         let lpib = self.read32(self.stream_offset + 0x04);
+         let status = self.read8(self.stream_offset + 0x03);
+         let wall_after = self.read32(0x30);
+         let control = self.read32(self.stream_offset) & 0x00ff_ffff;
+         let fmt = self.read16(self.stream_offset + 0x12);
+-        self.write32(self.stream_offset, self.stream_tag << 20);
+-        self.diagnostics
+-            .push(format!("running SDCTL={control:#08x} FMT={fmt:#06x}"));
++        let dma_pos = self.position();
++        self.stop();
++        self.diagnostics.push(format!(
++            "running SDCTL={control:#08x} FMT={fmt:#06x} DMApos={dma_pos}"
++        ));
+         self.diagnostics.push(format!(
+             "stream probe LPIB={lpib} SDSTS={status:#04x} WALCLK delta={}",
+             wall_after.wrapping_sub(wall_before)
+         ));
+-        self.setup_stream()?;
++        if self.started || status & 0x18 != 0 || (lpib == 0 && dma_pos == 0) {
++            self.diagnostics
++                .push(String::from("HDA probe stalled or DMA error"));
++            return Err(());
++        }
++        self.prepare(&paths)?;
+         Ok(description)
+     }
+ 
+     fn setup_corb_rirb(&mut self) -> Result<(), ()> {
+-        let base = self.dma.as_ptr() as u32;
++        let base = self.dma.bus as u32;
+         // Stop CORB/RIRB DMA while programming.
+         self.write8(0x4c, 0);
+         self.write8(0x5c, 0);
+@@ -500,15 +456,20 @@
+ 
+     fn setup_stream(&mut self) -> Result<(), ()> {
+         let offset = self.stream_offset;
+-        // Reset the stream descriptor.
+-        self.write32(offset, self.read32(offset) | 0x1);
+-        self.wait_until(|| self.read32(offset) & 0x1 != 0)?;
+-        self.write32(offset, self.read32(offset) & !0x1);
+-        self.wait_until(|| self.read32(offset) & 0x1 == 0)?;
+-
++        // snd_hdac_stream_reset: stop, acknowledge W1C status and pulse SRST.
++        self.write8(offset, 0);
++        self.wait_until(|| self.read8(offset) & 2 == 0)?;
++        self.write8(offset + 3, 0x1c);
++        self.write8(offset, 1);
++        self.wait_until(|| self.read8(offset) & 1 != 0)?;
++        self.write8(offset, 0);
++        self.wait_until(|| self.read8(offset) & 1 == 0)?;
++        self.write32(0x70, 0);
++        // SAFETY: position DMA is disabled and the stream is stopped.
++        unsafe { core::ptr::write_bytes(self.dma.as_ptr().add(POSITION_OFFSET), 0, 16 * 8) };
++        self.flush_cache(POSITION_OFFSET, 16 * 8);
+         for descriptor in 0..DESCRIPTOR_COUNT {
+-            let buffer_address =
+-                self.dma.as_ptr() as u64 + (BUFFER_OFFSET + descriptor * BUFFER_BYTES) as u64;
++            let buffer_address = self.dma.bus + (BUFFER_OFFSET + descriptor * BUFFER_BYTES) as u64;
+             // SAFETY: BDL entry is inside the DMA allocation.
+             unsafe {
+                 let entry = self
+@@ -522,14 +483,39 @@
+         }
+         self.flush_cache(BDL_OFFSET, DESCRIPTOR_COUNT * 16);
+         compiler_fence(Ordering::SeqCst);
+-        let bdl_address = self.dma.as_ptr() as u64 + BDL_OFFSET as u64;
+-        self.write32(offset + 0x18, bdl_address as u32);
+-        self.write32(offset + 0x1c, (bdl_address >> 32) as u32);
+-        self.write32(offset + 0x08, (DESCRIPTOR_COUNT * BUFFER_BYTES) as u32); // CBL
+-        self.write16(offset + 0x0c, (DESCRIPTOR_COUNT - 1) as u16); // LVI
+-        self.write16(offset + 0x12, FORMAT_48K_16BIT_STEREO); // FMT
+-        // Stream tag in bits 23:20, interrupts off, not running yet.
++        // snd_hdac_stream_setup: tag, CBL, format, last index, then BDL.
++        let bdl = self.dma.bus + BDL_OFFSET as u64;
+         self.write32(offset, self.stream_tag << 20);
++        self.write32(offset + 0x08, (DESCRIPTOR_COUNT * BUFFER_BYTES) as u32);
++        self.write16(offset + 0x12, FORMAT);
++        self.write16(offset + 0x0c, (DESCRIPTOR_COUNT - 1) as u16);
++        self.write32(offset + 0x18, bdl as u32);
++        self.write32(offset + 0x1c, (bdl >> 32) as u32);
++        let pos = self.dma.bus + POSITION_OFFSET as u64;
++        self.write32(0x74, (pos >> 32) as u32);
++        self.write32(0x70, pos as u32 | 1);
++        // Some virtual controllers report zero until the first RUN.
++        for _ in 0..100 {
++            if self.read16(offset + 0x10) != 0 {
++                break;
++            }
++            boot::stall(Duration::from_micros(3));
++        }
++        Ok(())
++    }
++
++    fn prepare(&mut self, routes: &[Route]) -> Result<(), ()> {
++        if self.setup_stream().is_err() {
++            self.diagnostics
++                .push(String::from("HDA stream reset failed"));
++            return Err(());
++        }
++        let tag = self.stream_tag;
++        if playback::bind_converters(self, routes, tag).is_err() {
++            self.diagnostics
++                .push(String::from("HDA converter prepare failed"));
++            return Err(());
++        }
+         Ok(())
+     }
+ 
+@@ -546,7 +532,7 @@
+         Err(())
+     }
+ 
+-    fn find_output_paths(&mut self, codec: u8, widgets: u32) -> Vec<(i32, u8, Vec<u8>)> {
++    fn find_output_paths(&mut self, codec: u8, widgets: u32) -> Vec<Route> {
+         let start = (widgets >> 16) as u8;
+         let count = (widgets & 0xff) as u8;
+         let mut pins: Vec<(i32, u8)> = Vec::new();
+@@ -563,33 +549,16 @@
+             if pin_capabilities & 0x10 == 0 {
+                 continue; // not output capable
+             }
+-            let config = self.verb(codec, node, 0xf1c, 0x00).unwrap_or(0);
+-            let connectivity = config >> 30;
+-            if connectivity == 0x01 {
+-                continue; // no physical connection
+-            }
+-            let device = (config >> 20) & 0x0f;
+-            // Prefer internal speaker, then headphone, then line out.
+-            let mut priority = match device {
+-                0x01 => 0,
+-                0x02 => 1,
+-                0x00 => 2,
+-                _ => 3,
++            let Ok(config) = self.verb(codec, node, 0xf1c, 0) else {
++                continue;
+             };
+-            // HDMI/DisplayPort pins belong to the GPU codec; deprioritize
+-            // them heavily so the analog speaker codec wins on laptops.
+-            if pin_capabilities & 0x180 != 0 {
+-                priority += 10;
+-            }
+-            pins.push((priority, node));
++            if let Some(priority) = playback::output_priority(config, capabilities) {
++                pins.push((priority, node));
++            }
+         }
+         pins.sort();
+         let mut paths = Vec::new();
+         for (priority, pin) in pins {
+-            // Skip digital pins when an analog path exists on this codec.
+-            if priority >= 10 && !paths.is_empty() {
+-                continue;
+-            }
+             let mut routes = Vec::new();
+             let mut path = vec![pin];
+             self.trace_all_to_dac(codec, pin, &mut path, 0, &mut routes);
+@@ -598,31 +567,6 @@
+             }
+         }
+         paths
+-    }
+-
+-    /// Depth-first search from a pin through its connection list to a DAC.
+-    /// On success `path` is [pin, ..., dac].
+-    fn trace_to_dac(&mut self, codec: u8, node: u8, path: &mut Vec<u8>, depth: usize) -> bool {
+-        if depth > 8 {
+-            return false;
+-        }
+-        let Ok(capabilities) = self.verb(codec, node, 0xf00, 0x09) else {
+-            return false;
+-        };
+-        if (capabilities >> 20) & 0x0f == 0x00 && depth > 0 {
+-            return true; // audio output converter (DAC)
+-        }
+-        for input in self.connection_list(codec, node) {
+-            if path.contains(&input) {
+-                continue;
+-            }
+-            path.push(input);
+-            if self.trace_to_dac(codec, input, path, depth + 1) {
+-                return true;
+-            }
+-            path.pop();
+-        }
+-        false
+     }
+ 
+     fn trace_all_to_dac(
+@@ -684,93 +628,141 @@
+         result
+     }
+ 
+-    fn read_coef(&mut self, codec: u8, nid: u8, index: u16) -> u16 {
+-        let _ = self.verb16(codec, nid, 0x5, index);
+-        self.verb(codec, nid, 0xc00, 0x00).unwrap_or(0) as u16
+-    }
+-
+-    fn write_coef(&mut self, codec: u8, nid: u8, index: u16, value: u16) {
+-        let _ = self.verb16(codec, nid, 0x5, index);
+-        let _ = self.verb16(codec, nid, 0x4, value);
+-    }
+-
+-    fn update_coef(&mut self, codec: u8, nid: u8, index: u16, mask: u16, bits: u16) {
+-        let value = self.read_coef(codec, nid, index);
+-        self.write_coef(codec, nid, index, (value & !mask) | bits);
+-    }
+-
+-    fn configure_path(&mut self, codec: u8, path: &[u8], pin: u8) -> Result<(), ()> {
+-        for (position, node) in path.iter().enumerate() {
+-            let capabilities = self.verb(codec, *node, 0xf00, 0x09).unwrap_or(0);
+-            // Power on (D0) when the widget supports power control.
+-            if capabilities & (1 << 10) != 0 {
+-                let _ = self.verb(codec, *node, 0x705, 0x00);
+-            }
+-            // Select the input that leads toward the DAC.
+-            if position + 1 < path.len() {
+-                let inputs = self.connection_list(codec, *node);
+-                if inputs.len() > 1 {
+-                    if let Some(index) = inputs.iter().position(|input| *input == path[position + 1])
+-                    {
+-                        let _ = self.verb(codec, *node, 0x701, index as u8);
+-                    }
+-                }
+-            }
+-            // Unmute output amplifier at 0 dB (gain = offset) when present.
+-            if capabilities & (1 << 2) != 0 {
+-                let amp = self.verb(codec, *node, 0xf00, 0x12).unwrap_or(0);
+-                let gain = (((amp >> 8) & 0x7f) as u16).min(0x7f);
+-                let _ = self.verb16(codec, *node, 0x3, 0xb000 | gain);
+-            }
+-            // Unmute input amplifier for the selected input on mixers.
+-            if capabilities & (1 << 1) != 0 && position + 1 < path.len() {
+-                let inputs = self.connection_list(codec, *node);
+-                if let Some(index) = inputs.iter().position(|input| *input == path[position + 1]) {
+-                    let amp = self.verb(codec, *node, 0xf00, 0x0d).unwrap_or(0);
+-                    let gain = (((amp >> 8) & 0x7f) as u16).min(0x7f);
+-                    let _ = self.verb16(
+-                        codec,
+-                        *node,
+-                        0x3,
+-                        0x7000 | ((index as u16) << 8) | gain,
+-                    );
+-                }
+-            }
+-        }
+-
+-        // DAC: format and stream/channel binding.
+-        let dac = *path.last().ok_or(())?;
+-        self.verb16(codec, dac, 0x2, FORMAT_48K_16BIT_STEREO)?;
+-        self.verb(codec, dac, 0x706, (self.stream_tag as u8) << 4)?;
+-
+-        // Pin: output enable, headphone drive when capable, EAPD for speakers.
+-        let pin_capabilities = self.verb(codec, pin, 0xf00, 0x0c).unwrap_or(0);
+-        let mut pin_control = 0x40u8; // OUT enable
+-        if pin_capabilities & 0x08 != 0 {
+-            pin_control |= 0x80; // headphone enable
+-        }
+-        self.verb(codec, pin, 0x707, pin_control)?;
+-        if pin_capabilities & (1 << 16) != 0 {
+-            let _ = self.verb(codec, pin, 0x70c, 0x02); // EAPD enable
+-        }
++    fn power_up(&mut self, codec: u8, node: u8) -> Result<(), ()> {
++        self.verb(codec, node, 0x705, 0)?;
++        for _ in 0..100 {
++            let state = self.verb(codec, node, 0xf05, 0)?;
++            if state & 0x1ff == 0 {
++                return Ok(());
++            }
++            boot::stall(Duration::from_millis(1));
++        }
++        Err(())
++    }
++
++    fn update_coef(
++        &mut self,
++        codec: u8,
++        nid: u8,
++        index: u16,
++        mask: u16,
++        bits: u16,
++    ) -> Result<(), ()> {
++        self.verb16(codec, nid, 5, index)?;
++        let old = self.verb(codec, nid, 0xc00, 0)?;
++        if old == u32::MAX {
++            return Err(());
++        }
++        let value = (old as u16 & !mask) | (bits & mask);
++        self.verb16(codec, nid, 5, index)?;
++        self.verb16(codec, nid, 4, value)?;
+         Ok(())
++    }
++
++    fn init_alc256(&mut self, codec: u8, afg: u8, routes: &[Route]) -> Result<u8, ()> {
++        // alc_subsystem_id validates the pin SKU when PCI and codec IDs match.
++        let ssid = self.verb(codec, afg, 0xf20, 0)?;
++        let sku = self.verb(codec, 0x1d, 0xf1c, 0)?;
++        let gpio = playback::amp_gpio(ssid, self.subsystem >> 16, sku);
++        self.diagnostics.push(format!(
++            "ALC256 ssid={ssid:08x} sku={sku:08x} gpio={gpio:02x}"
++        ));
++
++        // alc_fill_eapd_coef, then the jack-dependent alc256_init sequence.
++        self.update_coef(codec, 0x20, 0x36, 1 << 13, 0)?;
++        self.update_coef(codec, 0x20, 0x10, 1 << 9, 0)?;
++        boot::stall(Duration::from_millis(30));
++        if let Some((_, hp, _)) = routes.iter().find(|r| r.0 == 1) {
++            let sense = self.verb(codec, *hp, 0xf09, 0)?;
++            if sense != u32::MAX && sense & (1 << 31) != 0 {
++                boot::stall(Duration::from_millis(2));
++                self.update_coef(codec, 0x57, 4, 7, 1)?;
++                self.verb(codec, *hp, 0x707, 0x40)?;
++                boot::stall(Duration::from_millis(75));
++                self.verb16(codec, *hp, 3, 0xb000)?;
++                boot::stall(Duration::from_millis(75));
++                self.update_coef(codec, 0x57, 4, 7, 4)?;
++            }
++        }
++        self.update_coef(codec, 0x20, 0x46, 3 << 12, 0)?;
++        self.update_coef(codec, 0x53, 2, 0x8000, 0x8000)?;
++        self.update_coef(codec, 0x53, 2, 0x8000, 0)?;
++        self.update_coef(codec, 0x20, 0x36, 0xffff, 0x5757)?;
++        Ok(gpio)
++    }
++
++    fn configure_path(
++        &mut self,
++        codec: u8,
++        afg: u8,
++        path: &[u8],
++        pin: u8,
++        headphone: bool,
++    ) -> Result<(), ()> {
++        let pin_caps = self.verb(codec, pin, 0xf00, 0x0c)?;
++        let control = if headphone && pin_caps & 8 != 0 {
++            0xc0
++        } else {
++            0x40
++        };
++        self.verb(codec, pin, 0x707, control)?;
++        for (i, &node) in path.iter().enumerate() {
++            let wcaps = self.verb(codec, node, 0xf00, 0x09)?;
++            let amp_node = if wcaps & 8 != 0 { node } else { afg };
++            if let Some(next) = path.get(i + 1) {
++                let inputs = self.connection_list(codec, node);
++                let index = inputs.iter().position(|n| n == next).ok_or(())?;
++                // Mixers use separate input amps. Other widgets use a selector.
++                if inputs.len() > 1 && ((wcaps >> 20) & 15) != 2 {
++                    self.verb(codec, node, 0x701, index as u8)?;
++                }
++                if wcaps & 2 != 0 && index < 16 {
++                    let gain = playback::unity_gain(self.verb(codec, amp_node, 0xf00, 0x0d)?);
++                    self.verb16(codec, node, 3, 0x7000 | (index as u16) << 8 | gain)?;
++                }
++            }
++            if wcaps & 4 != 0 {
++                let gain = playback::unity_gain(self.verb(codec, amp_node, 0xf00, 0x12)?);
++                self.verb16(codec, node, 3, 0xb000 | gain)?;
++            }
++        }
++        if pin_caps & (1 << 16) != 0 {
++            self.verb(codec, pin, 0x70c, 2)?;
++        }
++        Ok(())
++    }
++
++    fn log_routes(&mut self, routes: &[Route]) {
++        let c = self.codec;
++        for (_, pin, path) in routes {
++            let dac = *path.last().unwrap();
++            let fmt = self.verb(c, dac, 0xa00, 0).unwrap_or(u32::MAX);
++            let stream = self.verb(c, dac, 0xf06, 0).unwrap_or(u32::MAX);
++            let left = self.verb16(c, dac, 0xb, 0xa000).unwrap_or(u32::MAX);
++            let right = self.verb16(c, dac, 0xb, 0x8000).unwrap_or(u32::MAX);
++            let power = self.verb(c, dac, 0xf05, 0).unwrap_or(u32::MAX);
++            self.diagnostics.push(format!("DAC {dac:02x} fmt={fmt:04x} stream={stream:02x} L/R={left:02x}/{right:02x} power={power:x}"));
++            let ctl = self.verb(c, *pin, 0xf07, 0).unwrap_or(u32::MAX);
++            let eapd = self.verb(c, *pin, 0xf0c, 0).unwrap_or(u32::MAX);
++            let select = self.verb(c, *pin, 0xf01, 0).unwrap_or(u32::MAX);
++            let sense = self.verb(c, *pin, 0xf09, 0).unwrap_or(u32::MAX);
++            self.diagnostics.push(format!(
++                "pin {pin:02x} ctl={ctl:02x} EAPD={eapd:02x} select={select} sense={sense:08x}"
++            ));
++        }
+     }
+ 
+     /// Send a 12-bit verb with an 8-bit payload, return the response.
+     fn verb(&mut self, codec: u8, node: u8, verb: u32, payload: u8) -> Result<u32, ()> {
+-        let command = (u32::from(codec) << 28)
+-            | (u32::from(node) << 20)
+-            | (verb << 8)
+-            | u32::from(payload);
++        let command =
++            (u32::from(codec) << 28) | (u32::from(node) << 20) | (verb << 8) | u32::from(payload);
+         self.send_command(command)
+     }
+ 
+     /// Send a 4-bit verb with a 16-bit payload, return the response.
+     fn verb16(&mut self, codec: u8, node: u8, verb: u32, payload: u16) -> Result<u32, ()> {
+-        let command = (u32::from(codec) << 28)
+-            | (u32::from(node) << 20)
+-            | (verb << 16)
+-            | u32::from(payload);
++        let command =
++            (u32::from(codec) << 28) | (u32::from(node) << 20) | (verb << 16) | u32::from(payload);
+         self.send_command(command)
+     }
+ 
+@@ -781,6 +773,10 @@
+             self.send_command_ring(command)
+         };
+         if result.is_err() {
++            if self.command_errors == 0 {
++                self.diagnostics
++                    .push(format!("first command error={command:08x}"));
++            }
+             self.command_errors += 1;
+         }
+         result
+@@ -856,7 +852,7 @@
+             if status & 3 == 2 {
+                 let response = self.read32(0x64); // ICII
+                 self.write16(0x68, 0x2); // clear IRV
+-                // ICVER advertises the optional unsolicited and address bits.
++                                         // ICVER advertises the optional unsolicited and address bits.
+                 let address = (status >> 4) & 15;
+                 if status & 4 != 0 && (status & 8 != 0 || address != (command >> 28) as u16) {
+                     return Err(());
+@@ -952,14 +948,35 @@
+     }
+ }
+ 
++impl playback::Converter for Hda {
++    fn stream_id(&mut self, nid: u8, stream: u8) -> Result<(), ()> {
++        self.verb(self.codec, nid, 0x706, stream).map(|_| ())
++    }
++    fn settle(&self) {
++        boot::stall(Duration::from_millis(1));
++    }
++    fn format(&mut self, nid: u8, fmt: u16) -> Result<(), ()> {
++        self.verb16(self.codec, nid, 2, fmt).map(|_| ())
++    }
++}
++
+ impl Drop for Hda {
+     fn drop(&mut self) {
+         self.stop();
+         self.write8(0x4c, 0);
+         self.write8(0x5c, 0);
+-        // SAFETY: dma came from allocate_pages; stream and CORB/RIRB stopped.
+-        unsafe {
+-            let _ = boot::free_pages(self.dma, DMA_PAGES);
++        self.write32(0x70, 0);
++        // Keep memory pinned if any engine refuses to relinquish the buffer.
++        let stopped = self.wait_until(|| {
++            (self.read8(0x4c) | self.read8(0x5c)) & 2 == 0
++                && self.read32(0x70) & 1 == 0
++                && (self.stream_offset == 0 || self.read8(self.stream_offset) & 2 == 0)
++        });
++        if stopped.is_ok() {
++            // SAFETY: no DMA engine can dereference the buffer any more.
++            unsafe {
++                self.dma.release();
++            }
+         }
+     }
+ }
+@@ -989,6 +1006,10 @@
+                 if class != 0x04_03_00 {
+                     continue; // multimedia / HD audio
+                 }
++                // The GPU functions are display audio only on the target laptop.
++                if matches!(vendor_device, 0xab28_1002 | 0x1637_1002) {
++                    continue;
++                }
+                 let bar0 = pci_read32(bus, device, function, 0x10);
+                 if bar0 & 1 != 0 {
+                     continue; // need MMIO BAR
+@@ -1001,33 +1022,34 @@
+                 if address == 0 {
+                     continue;
+                 }
+-                let command_status = pci_read32(bus, device, function, 0x04);
+-                pci_write32(
+-                    bus,
+-                    device,
+-                    function,
+-                    0x04,
+-                    (command_status | 0x0000_0006) & !0x0000_0400,
+-                ); // memory space + bus master, interrupts disabled
+                 // Wake the function to D0; firmware may leave audio
+                 // functions in D3, where the codec link stays silent.
+                 let mut capability = pci_read32(bus, device, function, 0x34) & 0xfc;
+-                while capability != 0 {
++                for _ in 0..48 {
++                    if !(0x40..=0xf8).contains(&capability) {
++                        break;
++                    }
+                     let header = pci_read32(bus, device, function, capability as u8);
+                     if header & 0xff == 0x01 {
+                         let pmcsr_offset = (capability + 4) as u8;
+                         let pmcsr = pci_read32(bus, device, function, pmcsr_offset);
+-                        pci_write32(
+-                            bus,
+-                            device,
+-                            function,
+-                            pmcsr_offset,
+-                            pmcsr & !0x3,
+-                        );
++                        if pmcsr & 3 != 0 {
++                            pci_write16(
++                                bus,
++                                device,
++                                function,
++                                pmcsr_offset,
++                                pmcsr as u16 & !0x8003,
++                            );
++                            boot::stall(Duration::from_millis(10));
++                        }
+                         break;
+                     }
+                     capability = (header >> 8) & 0xfc;
+                 }
++                let command = pci_read32(bus, device, function, 0x04) as u16;
++                // Use a word write so PCI status W1C bits are preserved.
++                pci_write16(bus, device, function, 0x04, command | 0x0006);
+                 // Linux azx_init_pci: AMD/ATI controllers need snoop
+                 // enabled (PCI config 0x42 bits 0-2 = 2), otherwise DMA
+                 // reads stale cached memory and playback is silent.
+@@ -1071,6 +1093,14 @@
+     }
+ }
+ 
++fn pci_write16(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
++    // SAFETY: these are word-aligned PCI command and PM control registers.
++    unsafe {
++        out32(0x0cf8, pci_address(bus, device, function, offset));
++        asm!("out dx, ax", in("dx") (0x0cfcu16 + u16::from(offset & 2)), in("ax") value, options(nomem, nostack));
++    }
++}
++
+ fn pci_write32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+     // SAFETY: 0xcf8/0xcfc are the standard PCI configuration ports.
+     unsafe {
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -46,13 +46,15 @@
+     if uefi::helpers::init().is_err() {
+         return Status::ABORTED;
+     }
+-    uefi::println!("UEFI Video Player");
++    uefi::println!("UEFI Video Player - BUILD v22");
+     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
+     match run() {
+         Ok(()) => Status::SUCCESS,
+         Err(message) => {
+             uefi::println!("Error: {message}");
+-            uefi::println!("Put VIDEO.MP4 or VIDEO.MKV beside BOOTX64.EFI or in the filesystem root.");
++            uefi::println!(
++                "Put VIDEO.MP4 or VIDEO.MKV beside BOOTX64.EFI or in the filesystem root."
++            );
+             boot::stall(Duration::from_secs(10));
+             Status::ABORTED
+         }
+@@ -106,7 +108,7 @@
+ }
+ 
+ fn run() -> Result<(), String> {
+-    let (filename, data) = load_runtime_video()?;
++    let (filename, data, source) = load_runtime_video()?;
+     uefi::println!("Loaded {filename}: {} bytes", data.len());
+     let media = container::demux(&data, &filename)?;
+     drop(data);
+@@ -116,7 +118,7 @@
+         media.packets.len(),
+         media.duration_us as f64 / 1_000_000.0
+     );
+-    let pcm = match audio::decode_audio(&media) {
++    let mut pcm = match audio::decode_audio(&media) {
+         Ok(pcm) => {
+             if pcm.is_empty() {
+                 uefi::println!("No audio track decoded.");
+@@ -133,35 +135,85 @@
+             Vec::new()
+         }
+     };
+-    let mut audio_device = if hda::present() {
+-        match Hda::new(pcm.clone()) {
++    let mut report = format!(
++        "\n--- BUILD v22 ---\n{} samples={}\n",
++        media.description,
++        pcm.len()
++    );
++    let mut audio_device = if !pcm.is_empty() {
++        match Hda::new(&mut pcm) {
+             Ok(device) => {
+                 uefi::println!("HD Audio output ready: {}", device.description);
++                report.push_str(&device.description);
+                 Some(AudioDevice::Hda(device))
+             }
+             Err(diagnostics) => {
+-                uefi::println!("HD Audio setup failed:");
+-                uefi::println!("{diagnostics}");
++                if !diagnostics.is_empty() {
++                    uefi::println!("HD Audio setup failed:\n{diagnostics}");
++                    report.push_str(&format!("HD Audio setup failed:\n{diagnostics}"));
++                }
+                 Ac97::new(pcm).map(AudioDevice::Ac97)
+             }
+         }
+     } else {
+-        Ac97::new(pcm).map(AudioDevice::Ac97)
++        None
+     };
+     match &audio_device {
+         Some(AudioDevice::Hda(_)) => {}
+-        Some(AudioDevice::Ac97(_)) => uefi::println!("ICH AC97 audio device found."),
++        Some(AudioDevice::Ac97(_)) => {
++            report.push_str("\nAC97 selected");
++            uefi::println!("ICH AC97 audio device found.");
++        }
+         None => {
+-            uefi::println!("No HD Audio or ICH AC97 device; continuing with video only.");
+-            uefi::println!("In VirtualBox, set Audio Controller to Intel HD Audio or ICH AC97.");
+-        }
++            report.push_str("\nVideo only");
++            uefi::println!("Continuing with video only.");
++        }
++    }
++    report.push('\n');
++    let logging = append_audio_log(source, &report).is_some();
++    if logging {
++        uefi::println!("Audio diagnostics saved to HDA22.LOG");
+     }
+     uefi::println!("Starting playback in 8 seconds. Esc stops playback.");
+     boot::stall(Duration::from_secs(8));
+-    play_video(&media, audio_device.as_mut())
+-}
+-
+-fn load_runtime_video() -> Result<(String, Vec<u8>), String> {
++    let result = play_video(&media, audio_device.as_mut());
++    if logging {
++        if let Some(AudioDevice::Hda(device)) = &audio_device {
++            let _ = append_audio_log(source, &device.playback_status());
++        }
++    }
++    result
++}
++
++// The supplied USB log file opts in. Never create files or scan other volumes
++// for a log, and leave unrelated files with the same name untouched.
++fn append_audio_log(source: Handle, message: &str) -> Option<()> {
++    const HEADER: &[u8] = b"UEFI-VIDEO-HDA22";
++    let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
++    let mut root = fs.open_volume().ok()?;
++    let handle = root
++        .open(
++            cstr16!("HDA22.LOG"),
++            FileMode::ReadWrite,
++            FileAttribute::empty(),
++        )
++        .ok()?;
++    let FileType::Regular(mut log) = handle.into_type().ok()? else {
++        return None;
++    };
++    let mut header = [0; HEADER.len()];
++    if log.read(&mut header).ok()? != HEADER.len()
++        || header != HEADER
++        || log.get_boxed_info::<FileInfo>().ok()?.file_size() + message.len() as u64 > 128 * 1024
++    {
++        return None;
++    }
++    log.set_position(u64::MAX).ok()?;
++    log.write(message.as_bytes()).ok()?;
++    log.flush().ok()
++}
++
++fn load_runtime_video() -> Result<(String, Vec<u8>, Handle), String> {
+     let handles = boot::locate_handle_buffer(SearchType::from_proto::<SimpleFileSystem>())
+         .map_err(|error| format!("no FAT filesystem found: {error:?}"))?;
+     for handle in handles.iter() {
+@@ -201,7 +253,7 @@
+             }
+             data.truncate(offset);
+             if !data.is_empty() {
+-                return Ok((format!("{path}"), data));
++                return Ok((format!("{path}"), data, *handle));
+             }
+         }
+     }
+@@ -427,7 +479,12 @@
+             continue;
+         };
+         let target_us = pts_us.saturating_sub(first_pts_us).max(0) as u64;
+-        if wait_until(target_us, &clock, &mut audio_device, keyboard.as_deref_mut()) {
++        if wait_until(
++            target_us,
++            &clock,
++            &mut audio_device,
++            keyboard.as_deref_mut(),
++        ) {
+             break;
+         }
+         let late_us = clock.elapsed_us().saturating_sub(target_us);
+diff --git a/src/hda/dma.rs b/src/hda/dma.rs
+new file mode 100644
+--- /dev/null
++++ b/src/hda/dma.rs
+@@ -0,0 +1,174 @@
++//! DMA common buffer for a single PCI function. Keep the firmware mapping live
++//! until the stream, position buffer, CORB and RIRB have all stopped.
++use alloc::{format, string::String};
++use core::{
++    ffi::c_void,
++    ptr::{self, NonNull},
++};
++use uefi::boot::{self, AllocateType, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
++use uefi::mem::memory_map::MemoryType;
++use uefi::proto::unsafe_protocol;
++use uefi::Status;
++
++use super::{ControllerInfo, DMA_PAGES};
++
++// EFI_PCI_IO_PROTOCOL through GetLocation (UEFI 2.11, chapter 14).
++// The uefi crate currently exposes only the root bridge. Mapping on that
++// bridge alone would lose the identity of the device requesting DMA.
++#[repr(C)]
++#[unsafe_protocol("4cf5b200-68b8-4ca5-9eec-b23e3f50029a")]
++struct PciIo {
++    // PollMem, PollIo, Mem[2], Io[2], Pci[2], CopyMem.
++    unused: [usize; 9],
++    map: unsafe extern "efiapi" fn(
++        *const Self,
++        u32,
++        *mut u8,
++        *mut usize,
++        *mut u64,
++        *mut *mut c_void,
++    ) -> Status,
++    unmap: unsafe extern "efiapi" fn(*const Self, *mut c_void) -> Status,
++    allocate:
++        unsafe extern "efiapi" fn(*const Self, u32, MemoryType, usize, *mut *mut u8, u64) -> Status,
++    free: unsafe extern "efiapi" fn(*const Self, usize, *mut u8) -> Status,
++    flush: usize,
++    location: unsafe extern "efiapi" fn(
++        *const Self,
++        *mut usize,
++        *mut usize,
++        *mut usize,
++        *mut usize,
++    ) -> Status,
++}
++
++const _: () = assert!(core::mem::offset_of!(PciIo, location) == 14 * size_of::<usize>());
++
++fn pci_io(controller: &ControllerInfo) -> Option<ScopedProtocol<PciIo>> {
++    for handle in boot::find_handles::<PciIo>().ok()? {
++        let params = OpenProtocolParams {
++            handle,
++            agent: boot::image_handle(),
++            controller: None,
++        };
++        // SAFETY: GET_PROTOCOL does not detach other drivers. Only use the
++        // stable PCI bus protocol during boot services, with no reconnects.
++        let Ok(io) =
++            (unsafe { boot::open_protocol::<PciIo>(params, OpenProtocolAttributes::GetProtocol) })
++        else {
++            continue;
++        };
++        let Some(p) = io.get() else { continue };
++        let (mut seg, mut bus, mut dev, mut func) = (0, 0, 0, 0);
++        // SAFETY: all four UINTN outputs are live for this call.
++        let status = unsafe { (p.location)(p, &mut seg, &mut bus, &mut dev, &mut func) };
++        if status == Status::SUCCESS
++            && (seg, bus, dev, func)
++                == (
++                    0,
++                    controller.bus as usize,
++                    controller.device as usize,
++                    controller.function as usize,
++                )
++        {
++            return Some(io);
++        }
++    }
++    None
++}
++
++pub(super) struct Dma {
++    cpu: NonNull<u8>,
++    pub bus: u64,
++    mapping: Option<(ScopedProtocol<PciIo>, *mut c_void)>,
++}
++
++impl Dma {
++    pub fn new(controller: &ControllerInfo) -> Result<Self, String> {
++        let Some(io) = pci_io(controller) else {
++            // Older firmware without per-function PCI I/O. Never fall back to
++            // identity addressing if an available firmware mapping failed.
++            let cpu = boot::allocate_pages(
++                AllocateType::MaxAddress(u32::MAX as u64),
++                MemoryType::LOADER_DATA,
++                DMA_PAGES,
++            )
++            .map_err(|e| format!("HDA pages: {e:?}"))?;
++            return Ok(Self {
++                cpu,
++                bus: cpu.as_ptr() as u64,
++                mapping: None,
++            });
++        };
++        let p = &*io;
++        let mut host = ptr::null_mut();
++        // SAFETY: AllocateAnyPages, 32-bit capable common buffer, no DAC flag.
++        let status = unsafe {
++            (p.allocate)(
++                p,
++                0,
++                MemoryType::BOOT_SERVICES_DATA,
++                DMA_PAGES,
++                &mut host,
++                0,
++            )
++        };
++        if status != Status::SUCCESS {
++            return Err(format!("HDA PCI AllocateBuffer: {status:?}"));
++        }
++        let cpu = NonNull::new(host).ok_or("HDA PCI returned a null buffer")?;
++        let mut bus = 0;
++        let mut mapping = ptr::null_mut();
++        let mut bytes = DMA_PAGES * 4096;
++        // SAFETY: 2 = EfiPciIoOperationBusMasterCommonBuffer, bidirectional.
++        let status = unsafe { (p.map)(p, 2, host, &mut bytes, &mut bus, &mut mapping) };
++        if status != Status::SUCCESS
++            || bytes != DMA_PAGES * 4096
++            || bus & 127 != 0
++            || bus > (1u64 << 32) - (DMA_PAGES * 4096) as u64
++        {
++            // SAFETY: the allocation has not been published to the controller.
++            unsafe {
++                if status != Status::SUCCESS || (p.unmap)(p, mapping) == Status::SUCCESS {
++                    let _ = (p.free)(p, DMA_PAGES, host);
++                }
++            }
++            return Err(format!(
++                "HDA PCI Map: {status:?}, bytes={bytes} bus={bus:#x}"
++            ));
++        }
++        Ok(Self {
++            cpu,
++            bus,
++            mapping: Some((io, mapping)),
++        })
++    }
++
++    pub fn as_ptr(&self) -> *mut u8 {
++        self.cpu.as_ptr()
++    }
++
++    pub fn mode(&self) -> &'static str {
++        if self.mapping.is_some() {
++            "PCI_MAP"
++        } else {
++            "legacy"
++        }
++    }
++
++    /// Safety: called exactly once after all DMA engines have stopped.
++    pub unsafe fn release(&mut self) {
++        if let Some((io, token)) = self.mapping.take() {
++            let p = &*io;
++            unsafe {
++                if (p.unmap)(p, token) == Status::SUCCESS {
++                    let _ = (p.free)(p, DMA_PAGES, self.cpu.as_ptr());
++                }
++            }
++        } else {
++            unsafe {
++                let _ = boot::free_pages(self.cpu, DMA_PAGES);
++            }
++        }
++    }
++}
+diff --git a/src/hda/playback.rs b/src/hda/playback.rs
+new file mode 100644
+--- /dev/null
++++ b/src/hda/playback.rs
+@@ -0,0 +1,106 @@
++//! Hardware-independent HDA playback decisions, also compiled by host-check.
++use alloc::vec::Vec;
++
++pub const FORMAT: u16 = 0x0011; // 48 kHz, 16-bit stereo
++pub const RAVEN: u32 = 0x15e3_1022;
++pub const ALC256: u32 = 0x10ec_0256;
++pub type Route = (i32, u8, Vec<u8>);
++
++pub fn first_output(gcap: u16, pci_id: u32) -> Option<(usize, u32)> {
++    let inputs = usize::from((gcap >> 8) & 15);
++    let outputs = usize::from((gcap >> 12) & 15);
++    if outputs == 0 {
++        return None;
++    }
++    // Use the first playback engine. Raven uses Linux's index + 1 tag.
++    // The original VirtualBox builds used tag 1 for this single stream.
++    let tag = if pci_id == RAVEN && inputs < 15 {
++        inputs as u32 + 1
++    } else {
++        1
++    };
++    Some((0x80 + 0x20 * inputs, tag))
++}
++
++pub fn output_priority(config: u32, wcaps: u32) -> Option<i32> {
++    if config >> 30 == 1 || wcaps & (1 << 9) != 0 {
++        return None; // disconnected or digital, including HDMI/DP
++    }
++    match (config >> 20) & 15 {
++        1 => Some(0), // speaker
++        2 => Some(1), // headphone
++        0 => Some(2), // line out
++        _ => None,    // never drive a microphone or input as an output
++    }
++}
++
++// Assign one route per pin in priority order. Keep front L/R on each DAC.
++// Prefer independent DACs, but allow a shared converter on simpler codecs.
++pub fn select_routes(mut candidates: Vec<Route>) -> Vec<Route> {
++    candidates.sort_by_key(|(priority, pin, path)| (*priority, *pin, path.len()));
++    let mut selected: Vec<Route> = Vec::new();
++    let mut used = Vec::new();
++    for group in candidates.chunk_by(|a, b| a.1 == b.1) {
++        let Some(route) = group
++            .iter()
++            .find(|r| r.2.last().is_some_and(|d| !used.contains(d)))
++            .or_else(|| group.iter().find(|r| !r.2.is_empty()))
++        else {
++            continue;
++        };
++        used.push(*route.2.last().unwrap());
++        selected.push(route.clone());
++    }
++    selected
++}
++
++pub fn unity_gain(caps: u32) -> u16 {
++    let offset = caps & 0x7f;
++    let max = (caps >> 8) & 0x7f;
++    offset.min(max) as u16
++}
++
++pub fn amp_gpio(codec_ssid: u32, pci_device: u32, pin_cfg: u32) -> u8 {
++    let id = codec_ssid & 0xffff;
++    let sku = if id != pci_device && id & 1 != 0 {
++        id
++    } else if pin_cfg >> 30 == 1
++        && pin_cfg & 1 != 0
++        && ((pin_cfg >> 16) & 15) == (pin_cfg & 0xfffe).count_ones()
++    {
++        pin_cfg
++    } else {
++        return 0;
++    };
++    match (sku >> 3) & 7 {
++        1 => 1,
++        3 => 2,
++        7 => 4,
++        _ => 0,
++    }
++}
++
++pub trait Converter {
++    fn stream_id(&mut self, nid: u8, stream: u8) -> Result<(), ()>;
++    fn format(&mut self, nid: u8, fmt: u16) -> Result<(), ()>;
++    fn settle(&self);
++}
++
++// azx_pcm_prepare -> snd_hda_multi_out_analog_prepare -> snd_hda_codec_setup_stream.
++// Called only after programming SDnFMT and the descriptor on each preparation.
++pub fn bind_converters(io: &mut impl Converter, routes: &[Route], tag: u32) -> Result<(), ()> {
++    if !(1..=15).contains(&tag) || routes.is_empty() {
++        return Err(());
++    }
++    let mut bound = [false; 256];
++    for (_, _, path) in routes {
++        let dac = *path.last().ok_or(())?;
++        if !bound[dac as usize] {
++            io.stream_id(dac, (tag as u8) << 4)?;
++            io.settle();
++            io.format(dac, FORMAT)?;
++            bound[dac as usize] = true;
++        }
++    }
++    Ok(())
++}
+diff --git a/tools/host-check/tests/hda.rs b/tools/host-check/tests/hda.rs
+new file mode 100644
+--- /dev/null
++++ b/tools/host-check/tests/hda.rs
+@@ -0,0 +1,92 @@
++extern crate alloc;
++
++#[path = "../../../src/hda/playback.rs"]
++mod playback;
++
++use playback::*;
++
++#[test]
++fn virtualbox_front_and_raven_match() {
++    assert_eq!(first_output(0x4401, 0x2668_8086), Some((0x100, 1)));
++    assert_eq!(first_output(0x4401, RAVEN), Some((0x100, 5)));
++    assert_eq!(first_output(0x1101, 0x293e_8086), Some((0xa0, 1)));
++    assert_eq!(first_output(0x0401, RAVEN), None);
++}
++
++#[test]
++fn no_out_of_range_descriptors_or_tags() {
++    for gcap in 0..=u16::MAX {
++        if let Some((offset, tag)) = first_output(gcap, RAVEN) {
++            assert!(gcap >> 12 > 0);
++            assert_eq!((offset - 0x80) / 32, ((gcap >> 8) & 15) as usize);
++            assert!((1..=15).contains(&tag));
++        } else {
++            assert_eq!(gcap >> 12, 0);
++        }
++    }
++}
++
++#[test]
++fn msi_pins_and_sku() {
++    assert_eq!(ALC256, 0x10ec0256);
++    assert_eq!(output_priority(0x90170110, 0x40058d), Some(0));
++    assert_eq!(output_priority(0x02211020, 0x40058d), Some(1));
++    assert_eq!(output_priority(0x90170110, 0x40078d), None);
++    assert_eq!(output_priority(0x40493b6d, 0), None);
++    assert_eq!(output_priority(0x02a19030, 0), None);
++    assert_eq!(amp_gpio(0x146213ab, 0x13ab, 0x40493b6d), 0);
++    assert_eq!(amp_gpio(0x14620009, 0x13ab, 0), 1);
++    assert_eq!(amp_gpio(0x14620009, 0x0009, 0x40000009), 0);
++}
++
++#[test]
++fn amp_gain_uses_zero_db_offset() {
++    assert_eq!(unity_gain(0x80005757), 0x57);
++    assert_eq!(unity_gain(0x80007f34), 0x34);
++    assert_eq!(unity_gain(0x80000000), 0);
++}
++
++#[derive(Default)]
++struct Mock {
++    events: std::cell::RefCell<Vec<(u8, u16)>>,
++}
++impl Converter for Mock {
++    fn stream_id(&mut self, nid: u8, val: u8) -> Result<(), ()> {
++        self.events.borrow_mut().push((nid, val as u16));
++        Ok(())
++    }
++    fn settle(&self) {
++        self.events.borrow_mut().push((0, 0));
++    }
++    fn format(&mut self, nid: u8, val: u16) -> Result<(), ()> {
++        self.events.borrow_mut().push((nid, val));
++        Ok(())
++    }
++}
++#[test]
++fn msi_routes_and_rebind_after_probe() {
++    let paths = select_routes(vec![
++        (1, 0x21, vec![0x21, 2]),
++        (0, 0x14, vec![0x14, 2]),
++        (1, 0x21, vec![0x21, 3]),
++    ]);
++    assert_eq!(paths, [(0, 0x14, vec![0x14, 2]), (1, 0x21, vec![0x21, 3])]);
++    let mut mock = Mock::default();
++    for _ in 0..2 {
++        bind_converters(&mut mock, &paths, 5).unwrap();
++    }
++    assert_eq!(
++        mock.events.take(),
++        [(2, 0x50), (0, 0), (2, 0x11), (3, 0x50), (0, 0), (3, 0x11)].repeat(2)
++    );
++}
++
++#[test]
++fn shared_dac_only_once() {
++    let paths = select_routes(vec![(0, 0x14, vec![0x14, 2]), (1, 0x21, vec![0x21, 2])]);
++    let mut mock = Mock::default();
++    bind_converters(&mut mock, &paths, 1).unwrap();
++    assert_eq!(mock.events.take(), [(2, 0x10), (0, 0), (2, 0x11)]);
++    assert!(bind_converters(&mut mock, &paths, 0).is_err());
++    assert!(bind_converters(&mut mock, &[], 1).is_err());
++}

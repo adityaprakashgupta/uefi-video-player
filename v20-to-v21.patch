@@ -1,0 +1,204 @@
+diff --git a/src/hda.rs b/src/hda.rs
+--- a/src/hda.rs
++++ b/src/hda.rs
+@@ -37,7 +37,9 @@
+     diagnostics: Vec<String>,
+     corb_entries: u16,
+     rirb_entries: u16,
+-    use_immediate: bool,
++    immediate_fallback: Option<(&'static str, u32)>,
++    zero_set_acks: u32,
++    command_errors: u32,
+     score: i32,
+     subsystem: u32,
+     stream_tag: u32,
+@@ -107,7 +109,9 @@
+             diagnostics: Vec::new(),
+             corb_entries: 256,
+             rirb_entries: 256,
+-            use_immediate: false,
++            immediate_fallback: None,
++            zero_set_acks: 0,
++            command_errors: 0,
+             score: i32::MAX,
+             subsystem: 0,
+             stream_tag: 1,
+@@ -128,9 +132,18 @@
+             "PCI misc42={:#04x}",
+             (misc >> 16) & 0xff
+         ));
+-        match device.initialize() {
++        let result = device.initialize();
++        let mode = match device.immediate_fallback {
++            Some((why, cmd)) => format!("PIO {why} {cmd:08x}"),
++            None => String::from("RIRB"),
++        };
++        device.diagnostics.push(format!(
++            "BUILD v21 cmd={mode} zeroSET={} errors={}",
++            device.zero_set_acks, device.command_errors
++        ));
++        match result {
+             Ok(description) => {
+-                device.description = description;
++                device.description = format!("{}\n{}", device.diagnostics.join("\n"), description);
+                 Ok(device)
+             }
+             Err(()) => Err(device.diagnostics.join("\n")),
+@@ -274,7 +287,6 @@
+             // Differences found by comparing UEFI dump with Fedora Linux:
+             // coef 0x30 was 0x1003 in UEFI, 0x1000 in Linux.
+             // coef 0x35 was 0x0d6a in UEFI, 0x8d6a in Linux.
+-            self.diagnostics.push(String::from("BUILD v20 stream5"));
+             // alc_auto_init_amp: EAPD on speaker pins + GPIO external amp.
+             for pin in [0x0fu8, 0x10, 0x14, 0x15, 0x17] {
+                 let _ = self.verb(codec, pin, 0x70c, 0x02);
+@@ -420,13 +432,17 @@
+         let lpib = self.read32(self.stream_offset + 0x04);
+         let status = self.read8(self.stream_offset + 0x03);
+         let wall_after = self.read32(0x30);
++        let control = self.read32(self.stream_offset) & 0x00ff_ffff;
++        let fmt = self.read16(self.stream_offset + 0x12);
+         self.write32(self.stream_offset, self.stream_tag << 20);
++        self.diagnostics
++            .push(format!("running SDCTL={control:#08x} FMT={fmt:#06x}"));
+         self.diagnostics.push(format!(
+             "stream probe LPIB={lpib} SDSTS={status:#04x} WALCLK delta={}",
+             wall_after.wrapping_sub(wall_before)
+         ));
+         self.setup_stream()?;
+-        Ok(format!("{}\n{}", self.diagnostics.join("\n"), description))
++        Ok(description)
+     }
+ 
+     fn setup_corb_rirb(&mut self) -> Result<(), ()> {
+@@ -759,9 +775,18 @@
+     }
+ 
+     fn send_command(&mut self, command: u32) -> Result<u32, ()> {
+-        if self.use_immediate {
+-            return self.send_command_immediate(command);
+-        }
++        let result = if self.immediate_fallback.is_some() {
++            self.send_command_immediate(command)
++        } else {
++            self.send_command_ring(command)
++        };
++        if result.is_err() {
++            self.command_errors += 1;
++        }
++        result
++    }
++
++    fn send_command_ring(&mut self, command: u32) -> Result<u32, ()> {
+         let corb_mask = self.corb_entries - 1;
+         let corb_write = (self.read16(0x48) + 1) & corb_mask;
+         // SAFETY: CORB entry is inside the DMA allocation.
+@@ -774,50 +799,68 @@
+         }
+         compiler_fence(Ordering::SeqCst);
+         let rirb_mask = self.rirb_entries - 1;
+-        let rirb_before = self.read16(0x58) & rirb_mask;
++        let mut rp = self.read16(0x58) & rirb_mask;
++        let is_get = command & (1 << 19) != 0;
++        let mut reason = "timeout";
+         self.write16(0x48, corb_write);
+-        for _ in 0..1000 {
++        'poll: for _ in 0..1000 {
+             let rirb_write = self.read16(0x58) & rirb_mask;
+-            if rirb_write != rirb_before {
+-                // SAFETY: RIRB entry is inside the DMA allocation.
+-                let response = unsafe {
+-                    self.dma
++            while rp != rirb_write {
++                rp = (rp + 1) & rirb_mask;
++                // SAFETY: rp is masked to the ring size. Each entry is two dwords.
++                let (response, ext) = unsafe {
++                    let entry = self
++                        .dma
+                         .as_ptr()
+-                        .add(RIRB_OFFSET + usize::from(rirb_write) * 8)
+-                        .cast::<u32>()
+-                        .read_volatile()
++                        .add(RIRB_OFFSET + usize::from(rp) * 8)
++                        .cast::<u32>();
++                    (entry.read_volatile(), entry.add(1).read_volatile())
+                 };
+-                if response != 0 {
+-                    return Ok(response);
+-                }
+-                break;
++                if ext & 0x1f != command >> 28 {
++                    continue; // unsolicited event or response from another codec
++                }
++                // Keep the AMD workaround only for an impossible root vendor ID.
++                if command & 0x0fff_ffff == 0x000f_0000 && matches!(response, 0 | u32::MAX) {
++                    reason = "bad-id";
++                    break 'poll;
++                }
++                // HDA 7.3.3: most SETs acknowledge with zero. Replaying a
++                // coefficient write can overwrite the next coefficient.
++                if !is_get && response == 0 {
++                    self.zero_set_acks += 1;
++                }
++                return Ok(response);
+             }
+             boot::stall(Duration::from_micros(100));
+         }
+-        // CORB/RIRB timed out or returned zero (seen on AMD controllers in
+-        // UEFI). Fall back to the Immediate Command Interface and keep
+-        // using it if it answers.
+-        let response = self.send_command_immediate(command)?;
+-        if response != 0 {
+-            self.use_immediate = true;
+-        }
+-        Ok(response)
++        // HDA 3.4: ring DMA and immediate commands are mutually exclusive.
++        self.write8(0x4c, 0);
++        self.write8(0x5c, 0);
++        self.wait_until(|| (self.read8(0x4c) | self.read8(0x5c)) & 2 == 0)?;
++        self.write32(0x08, self.read32(0x08) & !(1 << 8)); // GCTL.UNSOL
++        self.immediate_fallback = Some((reason, command));
++        if !is_get {
++            return Err(()); // a timed-out SET may already have taken effect
++        }
++        self.send_command_immediate(command)
+     }
+ 
+     fn send_command_immediate(&mut self, command: u32) -> Result<u32, ()> {
+         // ICS: bit0 ICB (busy), bit1 IRV (result valid).
+-        for _ in 0..1000 {
+-            if self.read16(0x68) & 0x1 == 0 {
+-                break;
+-            }
+-            boot::stall(Duration::from_micros(100));
+-        }
++        self.wait_until(|| self.read16(0x68) & 0x1 == 0)?;
++        self.write16(0x68, 0x2); // discard any stale IRV before issuing ICOI
+         self.write32(0x60, command); // ICOI
+         self.write16(0x68, 0x1); // ICB
+         for _ in 0..1000 {
+-            if self.read16(0x68) & 0x2 != 0 {
++            let status = self.read16(0x68);
++            if status & 3 == 2 {
+                 let response = self.read32(0x64); // ICII
+                 self.write16(0x68, 0x2); // clear IRV
++                // ICVER advertises the optional unsolicited and address bits.
++                let address = (status >> 4) & 15;
++                if status & 4 != 0 && (status & 8 != 0 || address != (command >> 28) as u16) {
++                    return Err(());
++                }
+                 return Ok(response);
+             }
+             boot::stall(Duration::from_micros(100));
+diff --git a/tools/make_iso.py b/tools/make_iso.py
+--- a/tools/make_iso.py
++++ b/tools/make_iso.py
+@@ -76,7 +76,7 @@
+                 str(video_path),
+                 iso_path=f"/VIDEO{video_path.suffix.upper()};1",
+             )
+-        iso.add_eltorito("/EFI.IMG;1", efi=True, media_name="noemul")
++        iso.add_eltorito("/EFI.IMG;1", platform_id=0xEF, efi=True, media_name="noemul")
+         iso.write(str(iso_path))
+         iso.close()
+ 
