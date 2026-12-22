@@ -1,4 +1,4 @@
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::arch::asm;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -36,7 +36,7 @@ pub struct Hda {
     dma: Dma,
     codec: u8,
     pci_id: u32,
-    pcm: Vec<i16>,
+    ring: Arc<crate::audio::PcmRing>,
     next_frame: AtomicUsize,
     next_descriptor: AtomicUsize,
     started: AtomicBool,
@@ -57,10 +57,7 @@ pub struct Hda {
 }
 
 impl Hda {
-    pub fn new(pcm: &mut Vec<i16>) -> Result<Self, String> {
-        if pcm.is_empty() {
-            return Err(String::from("no PCM"));
-        }
+    pub fn new(ring: Arc<crate::audio::PcmRing>) -> Result<Self, String> {
         // A laptop exposes several HDA controllers: GPU HDMI/DP audio
         // functions plus the analog codec controller. Try each one until a
         // codec answers with a real vendor ID and an output path.
@@ -82,9 +79,7 @@ impl Hda {
         }
         match best {
             Some(mut device) => {
-                // The probe uses its own samples. Move PCM only after success
-                // so an AC97 fallback needs no extra copy of the soundtrack.
-                device.pcm = core::mem::take(pcm);
+                device.ring = ring;
                 Ok(device)
             }
             None => Err(all_diagnostics.join("\n")),
@@ -103,7 +98,7 @@ impl Hda {
             dma,
             codec: 0,
             pci_id: controller.pci_id,
-            pcm: Vec::new(),
+            ring: crate::audio::PcmRing::new(),
             next_frame: AtomicUsize::new(0),
             next_descriptor: AtomicUsize::new(0),
             started: AtomicBool::new(false),
@@ -163,7 +158,8 @@ impl Hda {
 
     pub fn start(&mut self) {
         self.paused.store(false, Ordering::Release);
-        self.next_frame.store(0, Ordering::Release);
+        self.next_frame
+            .store(self.ring.base_frame() as usize, Ordering::Release);
         for descriptor in 0..DESCRIPTOR_COUNT {
             self.fill_descriptor(descriptor);
         }
@@ -205,6 +201,10 @@ impl Hda {
             self.started.load(Ordering::Acquire), self.paused.load(Ordering::Acquire),
             self.read32(self.stream_offset + 4), self.read8(self.stream_offset + 3),
             self.next_frame.load(Ordering::Acquire))
+    }
+    /// Timeline frame one past the last frame queued into DMA.
+    pub fn queued_frame(&self) -> u64 {
+        self.next_frame.load(Ordering::Acquire) as u64
     }
     pub fn playback_status(&self) -> String {
         let sd = self.stream_offset;
@@ -1029,16 +1029,10 @@ impl Hda {
         }
         let volume = self.volume.load(Ordering::Acquire).min(100) as i32;
         let base_frame = self.next_frame.fetch_add(FRAMES_PER_DESCRIPTOR, Ordering::AcqRel);
-        for frame in 0..FRAMES_PER_DESCRIPTOR {
-            let source = base_frame + frame;
-            let (left, right) = if source * 2 + 1 < self.pcm.len() {
-                (self.pcm[source * 2], self.pcm[source * 2 + 1])
-            } else {
-                (0, 0)
-            };
-            buffer[frame * 2] = (i32::from(left) * volume / 100) as i16;
-            buffer[frame * 2 + 1] = (i32::from(right) * volume / 100) as i16;
-        }
+        // Frames come from the producer's bounded PCM window;
+        // anything not decoded yet (or already evicted) is silence.
+        self.ring
+            .copy_scaled(base_frame as u64, volume, buffer);
         self.flush_cache(offset, BUFFER_BYTES);
     }
 

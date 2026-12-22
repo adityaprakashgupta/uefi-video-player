@@ -10,41 +10,189 @@ mod presentation;
 #[path = "../../../src/video.rs"]
 mod video;
 
+use std::os::unix::fs::FileExt;
+
+use media::PacketSource;
 use video::VideoDecoder;
+
+/// Host file source: random-access reads, the file itself is never
+/// loaded into RAM (mirrors the UEFI RegularFile source).
+struct FileSource {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl PacketSource for FileSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+        if offset >= self.len {
+            return Ok(0);
+        }
+        self.file
+            .read_at(buf, offset)
+            .map_err(|error| format!("read at {offset} failed: {error}"))
+    }
+}
 
 fn std_spawner(job: Box<dyn FnOnce() + Send>) -> bool {
     std::thread::spawn(job);
     true
 }
 
+fn rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("VmRSS:")?
+                    .trim()
+                    .strip_suffix(" kB")?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn fnv(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
 fn main() {
     rav1d::shim::thread::set_spawner(std_spawner);
     let path = std::env::args().nth(1).expect("usage: host-check VIDEO.MP4");
-    let data = std::fs::read(&path).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let len = file.metadata().unwrap().len();
+    let mut source = FileSource { file, len };
     let name = std::path::Path::new(&path).file_name().unwrap().to_string_lossy();
-    let media = container::demux(&data, &name).unwrap();
-    println!("{} packets={} duration_us={}", media.description, media.packets.len(), media.duration_us);
-    let pcm = audio::decode_audio(&media).unwrap();
-    let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-    println!("pcm_samples={} seconds={:.2} peak={}", pcm.len(), pcm.len() as f64 / 96000.0, peak);
+    let media = container::demux(&mut source, &name).unwrap();
+    println!(
+        "{} file_bytes={} packets={} video_packets={} audio_packets={} index_bytes={} duration_us={} rss_kib={}",
+        media.description,
+        len,
+        media.packets.len(),
+        media.video_packet_count(),
+        media.audio_packet_count(),
+        media.packets.len() * std::mem::size_of::<media::Packet>(),
+        media.duration_us,
+        rss_kib()
+    );
+
+    // Streaming audio: producer fills the bounded ring, this loop
+    // consumes it like the DMA refill does, hashing every frame.
+    // Peak PCM in RAM is the ring, whatever the duration.
+    let ring = audio::PcmRing::new();
+    match audio::AudioProducer::new(&media, ring.clone()) {
+        Ok(Some(mut producer)) => {
+            let seek_us: u64 = std::env::var("AUDIO_SEEK_US")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if seek_us > 0 {
+                producer.seek(&media, seek_us).unwrap();
+            }
+            let mut hash: u64 = 0xcbf29ce484222325;
+            let mut frames: u64 = 0;
+            let mut peak = 0u16;
+            let mut consumed = ring.base_frame();
+            let mut chunk = vec![0i16; 4096 * 2];
+            loop {
+                producer
+                    .fill_until(&media, &mut source, consumed + 48_000 * 4)
+                    .unwrap();
+                let end = ring.end_frame();
+                if end <= consumed {
+                    if producer.is_eof() {
+                        break;
+                    }
+                    // Decoder priming produced nothing yet; ask for more.
+                    producer
+                        .fill_until(&media, &mut source, end + 48_000 * 4)
+                        .unwrap();
+                    if ring.end_frame() <= consumed {
+                        break;
+                    }
+                    continue;
+                }
+                while consumed < end {
+                    let take = ((end - consumed) as usize).min(4096);
+                    ring.copy_scaled(consumed, 100, &mut chunk[..take * 2]);
+                    for sample in &chunk[..take * 2] {
+                        peak = peak.max(sample.unsigned_abs());
+                        fnv(&mut hash, &sample.to_le_bytes());
+                    }
+                    frames += take as u64;
+                    consumed += take as u64;
+                }
+                if producer.is_eof() && consumed >= ring.end_frame() {
+                    break;
+                }
+            }
+            println!(
+                "audio_frames={} seconds={:.2} peak={} hash={:016x} rss_kib={}",
+                frames,
+                frames as f64 / 48_000.0,
+                peak,
+                hash,
+                rss_kib()
+            );
+        }
+        Ok(None) => println!("audio_frames=0 (no audio track)"),
+        Err(error) => println!("audio unavailable: {error}"),
+    }
+
+    // Streaming video: packets read one at a time into a reused
+    // buffer. SEEK_US restarts at the indexed keyframe at or
+    // before the target, exactly like playback seek.
     let threads: usize = std::env::var("THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let seek_us: i64 = std::env::var("SEEK_US")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let video_packets: Vec<media::Packet> = media
+        .packets
+        .iter()
+        .filter(|p| p.kind == media::PacketKind::Video)
+        .copied()
+        .collect();
+    let start = if seek_us > 0 {
+        video_packets
+            .iter()
+            .rposition(|p| p.keyframe && p.pts_us <= seek_us)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if seek_us > 0 {
+        println!(
+            "seek target_us={} keyframe_index={} keyframe_pts_us={}",
+            seek_us, start, video_packets[start].pts_us
+        );
+    }
     let mut decoder = video::make_decoder(&media.video_codec, threads).unwrap();
     let decode_start = std::time::Instant::now();
     let mut frames = 0;
     let mut hash: u64 = 0xcbf29ce484222325;
-    let mut mix = |hash: &mut u64, frame: &video::VideoFrame| {
-        for plane in [&frame.y, &frame.u, &frame.v] {
-            for &b in plane.iter() { *hash ^= u64::from(b); *hash = hash.wrapping_mul(0x100000001b3); }
-        }
-    };
     let mut dims = (0, 0);
     let mut first: Option<video::VideoFrame> = None;
-    for packet in media.packets.iter().filter(|p| p.kind == media::PacketKind::Video) {
-        decoder.send_packet(packet).unwrap();
+    let mut packet_buf: Vec<u8> = Vec::new();
+    let mut max_packet_buf = 0usize;
+    for packet in &video_packets[start..] {
+        source.load_packet(packet, &mut packet_buf).unwrap();
+        max_packet_buf = max_packet_buf.max(packet_buf.len());
+        decoder.send_packet(packet.pts_us, &packet_buf).unwrap();
         while let Some(frame) = decoder.receive_frame() {
             frames += 1;
             dims = (frame.width, frame.height);
-            mix(&mut hash, &frame);
+            fnv(&mut hash, &frame.y);
+            fnv(&mut hash, &frame.u);
+            fnv(&mut hash, &frame.v);
             if first.is_none() {
                 first = Some(frame);
             }
@@ -54,13 +202,19 @@ fn main() {
     while let Some(frame) = decoder.receive_frame() {
         frames += 1;
         dims = (frame.width, frame.height);
-        mix(&mut hash, &frame);
+        fnv(&mut hash, &frame.y);
+        fnv(&mut hash, &frame.u);
+        fnv(&mut hash, &frame.v);
         if first.is_none() {
             first = Some(frame);
         }
     }
     let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
-    println!("frames={} dims={}x{} hash={:016x} decode_ms={:.1} ms_per_frame={:.2} threads={}", frames, dims.0, dims.1, hash, decode_ms, decode_ms / frames.max(1) as f64, threads);
+    println!(
+        "frames={} dims={}x{} hash={:016x} decode_ms={:.1} ms_per_frame={:.2} threads={} max_packet_buf={} rss_kib={}",
+        frames, dims.0, dims.1, hash, decode_ms,
+        decode_ms / frames.max(1) as f64, threads, max_packet_buf, rss_kib()
+    );
     if let Some(frame) = first {
         // Convert the centre pixel through the renderer's converter.
         let bps = frame.bytes_per_sample();

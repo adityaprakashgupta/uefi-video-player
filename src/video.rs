@@ -4,7 +4,7 @@ use rust_h264::decoder::ChromaFormat as H264ChromaFormat;
 use rust_h264::nal::{parse_avcc, parse_avcc_config, NalUnitType};
 use rust_h264::threading::ThreadedDecoder;
 
-use crate::media::{Packet, VideoCodec};
+use crate::media::VideoCodec;
 pub use crate::presentation::ColorMatrix;
 
 /// Chroma sampling of a [`VideoFrame`]'s U and V planes.
@@ -88,7 +88,7 @@ impl VideoFrame {
 pub trait VideoDecoder {
     /// Decode one container packet, queueing any frames that become
     /// available for display.
-    fn send_packet(&mut self, packet: &Packet) -> Result<(), String>;
+    fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String>;
 
     /// Take the next frame in display order, if one is ready.
     fn receive_frame(&mut self) -> Option<VideoFrame>;
@@ -100,9 +100,11 @@ pub trait VideoDecoder {
     /// ready to decode from a keyframe.
     fn seek_reset(&mut self) -> Result<(), String>;
 
-    /// Whether this packet starts a keyframe decoding can restart
-    /// from.
-    fn is_keyframe(&self, packet: &Packet) -> bool;
+    /// Whether these packet bytes start a keyframe decoding can
+    /// restart from. Playback seeking uses the container index
+    /// keyframe flags; this stays for decoder-level checks.
+    #[allow(dead_code)]
+    fn is_keyframe(&self, data: &[u8]) -> bool;
 }
 
 /// Build the decoder for a stream's video codec. `threads` is the
@@ -206,11 +208,11 @@ impl H264Decoder {
 }
 
 impl VideoDecoder for H264Decoder {
-    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
-        for nal in parse_avcc(&packet.data, self.length_size) {
+    fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
+        for nal in parse_avcc(data, self.length_size) {
             let frames = self
                 .inner
-                .decode_nal_with_meta(&nal, packet.pts_us)
+                .decode_nal_with_meta(&nal, pts_us)
                 .map_err(|error| format!("rust_h264 decode failed: {error:?}"))?;
             self.queue(frames);
         }
@@ -238,8 +240,8 @@ impl VideoDecoder for H264Decoder {
         Ok(())
     }
 
-    fn is_keyframe(&self, packet: &Packet) -> bool {
-        parse_avcc(&packet.data, self.length_size)
+    fn is_keyframe(&self, data: &[u8]) -> bool {
+        parse_avcc(data, self.length_size)
             .iter()
             .any(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
     }
@@ -329,9 +331,9 @@ fn convert_picture(picture: &vp9_mt::Picture) -> VideoFrame {
 }
 
 impl VideoDecoder for Vp9Decoder {
-    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
+    fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
         self.inner
-            .push(&packet.data, Some(packet.pts_us))
+            .push(data, Some(pts_us))
             .map_err(|error| format!("VP9 decode failed: {error}"))?;
         self.drain();
         Ok(())
@@ -354,11 +356,11 @@ impl VideoDecoder for Vp9Decoder {
         Ok(())
     }
 
-    fn is_keyframe(&self, packet: &Packet) -> bool {
+    fn is_keyframe(&self, data: &[u8]) -> bool {
         // Uncompressed header: frame marker (2 bits), profile (2 bits),
         // show_existing_frame (1 bit), frame_type (1 bit, 0 = key).
         // Profile 3 carries one extra reserved bit before show_existing.
-        let Some(&first) = packet.data.first() else {
+        let Some(&first) = data.first() else {
             return false;
         };
         if first & 0x03 != 0x02 {
@@ -395,10 +397,10 @@ impl Vp8Decoder {
 }
 
 impl VideoDecoder for Vp8Decoder {
-    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
+    fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
         let frame = self
             .inner
-            .decode_frame(&packet.data)
+            .decode_frame(data)
             .map_err(|error| format!("VP8 decode failed: {error}"))?;
         if frame.show_frame {
             self.ready.push_back(VideoFrame {
@@ -407,7 +409,7 @@ impl VideoDecoder for Vp8Decoder {
                 y: frame.y,
                 u: frame.u,
                 v: frame.v,
-                pts_us: packet.pts_us,
+                pts_us: pts_us,
                 bit_depth: 8,
                 chroma_format: ChromaFormat::Yuv420,
                 // VP8 carries no colour metadata in the bitstream.
@@ -430,10 +432,10 @@ impl VideoDecoder for Vp8Decoder {
         Ok(())
     }
 
-    fn is_keyframe(&self, packet: &Packet) -> bool {
+    fn is_keyframe(&self, data: &[u8]) -> bool {
         // Frame tag bit 0: 0 = key frame, 1 = inter frame
         // (RFC 6386 section 9.1).
-        packet.data.first().is_some_and(|tag| tag & 1 == 0)
+        data.first().is_some_and(|tag| tag & 1 == 0)
     }
 }
 
@@ -522,8 +524,8 @@ fn convert_av1_picture(picture: rav1d::safe_api::Picture) -> VideoFrame {
 }
 
 impl VideoDecoder for Av1Decoder {
-    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
-        self.inner.send(&packet.data, packet.pts_us)?;
+    fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
+        self.inner.send(data, pts_us)?;
         self.drain();
         Ok(())
     }
@@ -546,8 +548,8 @@ impl VideoDecoder for Av1Decoder {
         self.feed_config()
     }
 
-    fn is_keyframe(&self, packet: &Packet) -> bool {
-        av1_packet_is_keyframe(&packet.data)
+    fn is_keyframe(&self, data: &[u8]) -> bool {
+        av1_packet_is_keyframe(data)
     }
 }
 
@@ -695,12 +697,12 @@ fn convert_mpeg2_frame(
 }
 
 impl VideoDecoder for Mpeg2Decoder {
-    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
+    fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
         // Keep display stamps sorted: coded order differs from
         // display order around B-frames.
-        let at = self.pending_pts.partition_point(|&pts| pts < packet.pts_us);
-        self.pending_pts.insert(at, packet.pts_us);
-        self.inner.push(&packet.data);
+        let at = self.pending_pts.partition_point(|&pts| pts < pts_us);
+        self.pending_pts.insert(at, pts_us);
+        self.inner.push(data);
         self.inner.end_access_unit();
         self.drain()
     }
@@ -723,10 +725,10 @@ impl VideoDecoder for Mpeg2Decoder {
         Ok(())
     }
 
-    fn is_keyframe(&self, packet: &Packet) -> bool {
+    fn is_keyframe(&self, data: &[u8]) -> bool {
         // Picture start code 00 00 01 00, then temporal_reference
         // (10 bits) and picture_coding_type (3 bits, 1 = I).
-        packet.data.windows(6).any(|window| {
+        data.windows(6).any(|window| {
             window[..4] == [0, 0, 1, 0] && (window[5] >> 3) & 0x07 == 1
         })
     }
@@ -809,10 +811,10 @@ impl Mpeg4Decoder {
 }
 
 impl VideoDecoder for Mpeg4Decoder {
-    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
+    fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
         let frames = self
             .inner
-            .decode_with_pts(&packet.data, Some(packet.pts_us))
+            .decode_with_pts(data, Some(pts_us))
             .map_err(|error| format!("MPEG-4 decode failed: {error:?}"))?;
         self.queue(frames);
         Ok(())
@@ -838,10 +840,10 @@ impl VideoDecoder for Mpeg4Decoder {
         self.feed_config()
     }
 
-    fn is_keyframe(&self, packet: &Packet) -> bool {
+    fn is_keyframe(&self, data: &[u8]) -> bool {
         // VOP start code 00 00 01 B6, then vop_coding_type (2 bits,
         // 0 = I-VOP) at the top of the next byte.
-        packet.data.windows(5).any(|window| {
+        data.windows(5).any(|window| {
             window[..4] == [0, 0, 1, 0xb6] && window[4] >> 6 == 0
         })
     }
