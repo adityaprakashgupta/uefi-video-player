@@ -553,8 +553,12 @@ fn make_decoder(codec: &AudioCodec) -> Result<Box<dyn AudioDecoder>, String> {
 /// LTP, HE-AAC v1/v2, ER AAC, up to 7.1). It returns interleaved
 /// i16 in canonical speaker order (5.1 is `L, R, C, LFE, Ls, Rs`);
 /// this adapter downmixes to stereo with centre/surround at
-/// -3 dB, the LFE dropped and the mix normalised against
-/// clipping, and reports two channels, so the
+/// -3 dB and the LFE dropped. The row-sum normalisation that
+/// keeps a correlated mix from clipping also pulls multichannel
+/// programme material about 7.6 dB down (a 5.1 movie measured
+/// -31.4 dB mean / -7.4 dB peak after it), so a +6 dB makeup
+/// gain with a soft limiter restores VLC-like loudness without
+/// hard clipping. It reports two channels, so the
 /// caller only resamples. A packet that fails to decode becomes
 /// one frame of silence (2048 frames for HE-AAC, 1024 for LC) so
 /// the audio stays in sync with the video.
@@ -672,9 +676,35 @@ fn downmix_aac_to_stereo(native: &[i16], channels: usize, output: &mut Vec<i16>)
                 (left * 128, right * 128, 256)
             }
         };
-        output.push((left / norm).clamp(-32_768, 32_767) as i16);
-        output.push((right / norm).clamp(-32_768, 32_767) as i16);
+        // Mono/stereo pass through untouched; multichannel mixes
+        // get the makeup gain described on `AacAdapter`.
+        let finish = |mix: i32| -> i16 {
+            let sample = mix / norm;
+            if channels <= 2 {
+                sample.clamp(-32_768, 32_767) as i16
+            } else {
+                soft_limit_makeup(sample)
+            }
+        };
+        output.push(finish(left));
+        output.push(finish(right));
     }
+}
+
+/// +6 dB makeup gain with a soft knee: linear up to 0.75 of
+/// full scale after the gain, then an 8:1 slope so even a
+/// full-scale correlated mix stays below clipping instead of
+/// being hard-clamped.
+fn soft_limit_makeup(sample: i32) -> i16 {
+    const KNEE: i32 = 24_576;
+    let gained = sample * 2;
+    let magnitude = gained.abs();
+    let limited = if magnitude <= KNEE {
+        magnitude
+    } else {
+        KNEE + (magnitude - KNEE) / 8
+    };
+    (if gained < 0 { -limited } else { limited }).clamp(-32_768, 32_767) as i16
 }
 
 /// Adapter for the vendored Symphonia decoders (AAC fallback,
