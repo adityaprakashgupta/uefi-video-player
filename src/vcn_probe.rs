@@ -228,17 +228,114 @@ pub fn probe_log() -> String {
                     c2pmsg35 & 0x8000_0000 != 0,
                     c2pmsg64,
                 ));
-                // The SMU (MP1) mailbox base is IP-specific and must come
-                // from the discovery table / Renoir register-base data.
-                // Guessing it in a probe would make the log misleading, so
-                // record that explicitly instead of reading a wrong block.
-                log.push_str(
-                    "vcn-probe smu status=base-not-yet-known source=ip-discovery-required mailbox_commands=0\n",
-                );
+                // IP discovery binary lives at the top of VRAM by default
+                // (vram_size - 64 KiB, 10 KiB table) when the driver
+                // scratch registers are zero, per amdgpu_discovery.c.
+                // Read it through the BAR0 VRAM aperture, read-only, and
+                // log every IP block with its register bases. This gives
+                // the exact VCN and MP1 (SMU) bases for the next step
+                // without guessing.
+                let bar0 = bar_address(bars[0], bars[1]);
+                if bar0 != 0 && memsize_mib != 0 && memsize_mib != u32::MAX {
+                    let tmr_offset = ((memsize_mib as u64) << 20) - (64 << 10);
+                    log.push_str(&discovery_log(bar0 + tmr_offset));
+                } else {
+                    log.push_str("vcn-probe discovery skipped reason=no-vram-aperture\n");
+                }
             }
         }
     }
     log.push_str(&format!("vcn-probe done amd_display_functions={found}\n"));
+    log
+}
+
+const BINARY_SIGNATURE: u32 = 0x2821_1407;
+const DISCOVERY_TABLE_SIGNATURE: u32 = 0x5344_5049;
+const DISCOVERY_TMR_SIZE: usize = 10 << 10;
+
+fn rd16(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+fn rd32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// Parse the IP discovery binary at `tmr_cpu_addr` (BAR0 aperture mapping
+/// of VRAM top - 64 KiB) and log every IP block. Read-only.
+fn discovery_log(tmr_cpu_addr: u64) -> String {
+    let mut buf = alloc::vec![0u8; DISCOVERY_TMR_SIZE];
+    for (i, chunk) in buf.chunks_mut(4).enumerate() {
+        // SAFETY: BAR0 is the VRAM aperture firmware left mapped with
+        // memory decode enabled; offset is inside the 512 MiB carveout.
+        let word = unsafe {
+            core::ptr::read_volatile((tmr_cpu_addr + (i as u64) * 4) as *const u32)
+        };
+        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+    }
+    parse_discovery(&buf)
+}
+
+fn parse_discovery(buf: &[u8]) -> String {
+    let mut log = String::new();
+    let signature = rd32(buf, 0);
+    if signature != BINARY_SIGNATURE {
+        log.push_str(&format!(
+            "vcn-probe discovery invalid signature={signature:#010x} expected={BINARY_SIGNATURE:#010x}\n"
+        ));
+        return log;
+    }
+    let version_major = rd16(buf, 4);
+    let binary_size = rd16(buf, 10) as usize;
+    log.push_str(&format!(
+        "vcn-probe discovery signature ok version_major={version_major} binary_size={binary_size}\n"
+    ));
+    // table_list[IP_DISCOVERY=0] at offset 12: offset, checksum, size, id.
+    let table_offset = rd16(buf, 12) as usize;
+    if table_offset + 84 > buf.len() {
+        log.push_str("vcn-probe discovery table offset out of range\n");
+        return log;
+    }
+    let ihdr = table_offset;
+    let table_sig = rd32(buf, ihdr);
+    if table_sig != DISCOVERY_TABLE_SIGNATURE {
+        log.push_str(&format!(
+            "vcn-probe discovery table invalid signature={table_sig:#010x}\n"
+        ));
+        return log;
+    }
+    let table_version = rd16(buf, ihdr + 4);
+    let num_dies = rd16(buf, ihdr + 12) as usize;
+    log.push_str(&format!(
+        "vcn-probe discovery table version={table_version} num_dies={num_dies}\n"
+    ));
+    for die in 0..num_dies.min(16) {
+        let die_offset = rd16(buf, ihdr + 14 + die * 4 + 2) as usize;
+        if die_offset + 4 > buf.len() {
+            continue;
+        }
+        let num_ips = rd16(buf, die_offset + 2) as usize;
+        let mut ip_off = die_offset + 4;
+        for _ in 0..num_ips.min(128) {
+            if ip_off + 8 > buf.len() {
+                break;
+            }
+            let hw_id = rd16(buf, ip_off);
+            let instance = buf[ip_off + 2];
+            let num_bases = buf[ip_off + 3] as usize;
+            let (major, minor, revision) = (buf[ip_off + 4], buf[ip_off + 5], buf[ip_off + 6]);
+            let mut bases = String::new();
+            for b in 0..num_bases.min(8) {
+                if ip_off + 8 + b * 4 + 4 > buf.len() {
+                    break;
+                }
+                bases.push_str(&format!(" {:#x}", rd32(buf, ip_off + 8 + b * 4)));
+            }
+            log.push_str(&format!(
+                "vcn-probe ip hw_id={hw_id} instance={instance} version={major}.{minor}.{revision} bases=[{bases} ]\n"
+            ));
+            ip_off += 8 + num_bases * 4;
+        }
+    }
     log
 }
 
