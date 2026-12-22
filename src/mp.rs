@@ -194,11 +194,13 @@ impl Workers {
                 status: format!("only {} enabled processor(s)", count.enabled),
             };
         }
+        // Plain event (type 0): NOTIFY_WAIT with a NULL notify function is
+        // INVALID_PARAMETER per UEFI spec (v27 bug, cores=1 workers=0).
         // Non-blocking StartupAllAPs: WaitEvent is signalled when every AP
         // returns, i.e. after stop(). Blocking mode would wait forever on
         // persistent spin workers.
         let event = match unsafe {
-            boot::create_event(EventType::NOTIFY_WAIT, Tpl::CALLBACK, None, None)
+            boot::create_event(EventType::empty(), Tpl::APPLICATION, None, None)
         } {
             Ok(event) => event,
             Err(error) => return fallback(format!("create_event failed: {error:?}")),
