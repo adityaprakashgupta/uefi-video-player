@@ -1,13 +1,20 @@
-//! Read-only AMD GPU probe for the VCN hardware-decode proof of concept.
+//! AMD GPU probe for the VCN hardware-decode proof of concept.
 //!
-//! Safety contract for this first step: PCI configuration reads and, only
-//! when firmware already enabled memory decode, volatile MMIO reads of a
-//! small set of documented bootstrap registers. No PCI writes, no BAR
-//! sizing writes, no mailbox commands, no firmware load, and no reset.
-//! The log therefore tells us what firmware left behind without changing
-//! GPU, PSP, or SMU state.
+//! Stage 1 was read-only and confirmed the Cezanne iGPU IP-discovery
+//! table: VCN hw_id=12 version 2.2.0 bases [0x7800, 0x7e00, 0x2403000],
+//! MP1 hw_id=1 version 12.0.1 base 0x16000, PSP ready.
+//!
+//! Stage 2 (this code) uses only those discovered bases. It reads the
+//! VCN status/power/ring registers, sends three documented SMU mailbox
+//! messages (GetSmuVersion, PowerUpVcn, then PowerDownVcn to restore
+//! the default gated state), and reads the VCN registers again. That
+//! proves the SMU path and whether VCN power-gating responds, in one
+//! boot. It still does no PCI writes, no PSP firmware load, no GMC/GART
+//! programming, and no ring submission: those need a PSP TMR buffer and
+//! GPU page tables first, and guessing them would risk a hang with no
+//! log evidence.
 
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 use core::arch::asm;
 
 // Bootstrap register dword indices used by amdgpu's IP-discovery code.
@@ -21,6 +28,82 @@ const REG_MP0_C2PMSG_33: u32 = 0x16061;
 const REG_MP0_C2PMSG_35: u32 = 0x16063;
 const REG_MP0_C2PMSG_64: u32 = 0x16080;
 const REG_IP_DISCOVERY_VERSION: u32 = 0x16a00;
+
+// IP-discovery hw_id values (amdgpu soc15_hw_ip.h).
+const HW_ID_MP1: u16 = 1;
+const HW_ID_MP0: u16 = 255;
+const HW_ID_VCN: u16 = 12; // UVD_HWID, renamed VCN on this generation
+const HW_ID_GC: u16 = 11;
+const HW_ID_MMHUB: u16 = 34;
+const HW_ID_SDMA0: u16 = 42;
+
+// MP1 SMU mailbox register offsets from the MP1 base (base index 0),
+// amdgpu mp_12_0_0_offset.h. Protocol from smu_v12_0.c: wait for the
+// previous response, clear C2PMSG_90, write argument C2PMSG_82, write
+// message C2PMSG_66, poll C2PMSG_90; 1 means OK.
+const MP1_C2PMSG_66_MSG: u32 = 0x282;
+const MP1_C2PMSG_82_ARG: u32 = 0x292;
+const MP1_C2PMSG_90_RESP: u32 = 0x29a;
+// Renoir/Cezanne PPSMC message numbers (smu_v12_0_ppsmc.h, used by
+// renoir_ppt.c for Green Sardine/Cezanne).
+const PPSMC_MSG_GET_SMU_VERSION: u32 = 0x2;
+const PPSMC_MSG_POWER_DOWN_VCN: u32 = 0xb; // VCN is power gated by default
+const PPSMC_MSG_POWER_UP_VCN: u32 = 0xc;
+
+// VCN register offsets from base index 1 (vcn_2_0_0_offset.h; every
+// register below has BASE_IDX 1, so bases[1]=0x7e00 on this laptop,
+// not bases[0]=0x7800).
+const UVD_PGFSM_CONFIG: u32 = 0x0000;
+const UVD_PGFSM_STATUS: u32 = 0x0001;
+const UVD_POWER_STATUS: u32 = 0x0004;
+const UVD_SCRATCH9: u32 = 0x001d;
+const UVD_GFX10_ADDR_CONFIG: u32 = 0x004a;
+const UVD_CGC_GATE: u32 = 0x01ea;
+const UVD_CGC_CTRL: u32 = 0x01ec;
+const UVD_VCPU_CACHE_OFFSET0: u32 = 0x0242;
+const UVD_VCPU_CACHE_SIZE0: u32 = 0x0243;
+const UVD_STATUS: u32 = 0x026f;
+const UVD_CONTEXT_ID: u32 = 0x027d;
+const UVD_GPCOM_VCPU_CMD: u32 = 0x0583;
+const UVD_GPCOM_VCPU_DATA0: u32 = 0x0584;
+const UVD_GPCOM_VCPU_DATA1: u32 = 0x0585;
+const UVD_RB_BASE_LO: u32 = 0x05e6; // decode ring
+const UVD_RB_BASE_HI: u32 = 0x05e7;
+const UVD_RB_SIZE: u32 = 0x05e8;
+const UVD_RB_RPTR: u32 = 0x05e9;
+const UVD_RB_WPTR: u32 = 0x05ea;
+const UVD_LMI_VCPU_CACHE_BAR_HIGH: u32 = 0x061e;
+const UVD_LMI_VCPU_CACHE_BAR_LOW: u32 = 0x061f;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct IpBlock {
+    hw_id: u16,
+    instance: u8,
+    major: u8,
+    minor: u8,
+    revision: u8,
+    bases: [u32; 8],
+    num_bases: usize,
+}
+
+fn hw_id_name(hw_id: u16) -> &'static str {
+    match hw_id {
+        HW_ID_MP1 => "MP1/SMU",
+        HW_ID_MP0 => "MP0/PSP",
+        HW_ID_VCN => "VCN",
+        HW_ID_GC => "GC",
+        HW_ID_MMHUB => "MMHUB",
+        HW_ID_SDMA0 => "SDMA0",
+        2 => "MP2",
+        3 => "THM",
+        4 => "SMUIO",
+        40 => "OSSSYS",
+        41 => "HDP",
+        108 => "NBIF",
+        271 => "DMU",
+        _ => "IP",
+    }
+}
 
 fn out32(port: u16, value: u32) {
     // SAFETY: 0xcf8 is the standard PCI configuration address port. This
@@ -103,7 +186,7 @@ fn gpu_name(device: u16) -> &'static str {
 /// selected, minimising restart cycles while the PoC is brought up.
 pub fn probe_log() -> String {
     let mut log = String::from(
-        "vcn-probe start mode=read-only pci_writes=0 mailbox_commands=0 firmware_load=0\n",
+        "vcn-probe start mode=stage2-smupower pci_writes=0 smu_messages=getversion+powerupvcn+powerdownvcn firmware_load=0 ring_submit=0\n",
     );
     let mut found = 0u32;
 
@@ -239,7 +322,13 @@ pub fn probe_log() -> String {
                 if bar0 != 0 && memsize_mib != 0 && memsize_mib != u32::MAX {
                     let tmr_offset = ((memsize_mib as u64) << 20) - (64 << 10);
                     let _ = bar0;
-                    log.push_str(&discovery_log(bar5, tmr_offset));
+                    let (discovery, blocks) = discovery_log(bar5, tmr_offset);
+                    log.push_str(&discovery);
+                    // Stage 2 only on the exact block versions the
+                    // register offsets above were verified against.
+                    if device_id == 0x1638 {
+                        log.push_str(&stage2_log(bar5, &blocks));
+                    }
                 } else {
                     log.push_str("vcn-probe discovery skipped reason=no-vram-aperture\n");
                 }
@@ -269,7 +358,7 @@ fn mmio_write32(base: u64, dword_index: u32, value: u32) {
     unsafe { core::ptr::write_volatile((base + (dword_index as u64) * 4) as *mut u32, value) }
 }
 
-fn discovery_log(bar5: u64, tmr_offset: u64) -> String {
+fn discovery_log(bar5: u64, tmr_offset: u64) -> (String, Vec<IpBlock>) {
     // BAR0 aperture is smaller than the 512 MiB carveout, so the TMR at
     // VRAM top is unreachable directly (reads returned 0xffffffff).
     // Use MM_INDEX/MM_DATA indirect access like amdgpu_device_mm_access.
@@ -292,14 +381,15 @@ fn discovery_log(bar5: u64, tmr_offset: u64) -> String {
     parse_discovery(&buf)
 }
 
-fn parse_discovery(buf: &[u8]) -> String {
+fn parse_discovery(buf: &[u8]) -> (String, Vec<IpBlock>) {
     let mut log = String::new();
+    let mut blocks = Vec::new();
     let signature = rd32(buf, 0);
     if signature != BINARY_SIGNATURE {
         log.push_str(&format!(
             "vcn-probe discovery invalid signature={signature:#010x} expected={BINARY_SIGNATURE:#010x}\n"
         ));
-        return log;
+        return (log, blocks);
     }
     let version_major = rd16(buf, 4);
     let binary_size = rd16(buf, 10) as usize;
@@ -310,7 +400,7 @@ fn parse_discovery(buf: &[u8]) -> String {
     let table_offset = rd16(buf, 12) as usize;
     if table_offset + 84 > buf.len() {
         log.push_str("vcn-probe discovery table offset out of range\n");
-        return log;
+        return (log, blocks);
     }
     let ihdr = table_offset;
     let table_sig = rd32(buf, ihdr);
@@ -318,7 +408,7 @@ fn parse_discovery(buf: &[u8]) -> String {
         log.push_str(&format!(
             "vcn-probe discovery table invalid signature={table_sig:#010x}\n"
         ));
-        return log;
+        return (log, blocks);
     }
     let table_version = rd16(buf, ihdr + 4);
     let num_dies = rd16(buf, ihdr + 12) as usize;
@@ -341,18 +431,150 @@ fn parse_discovery(buf: &[u8]) -> String {
             let num_bases = buf[ip_off + 3] as usize;
             let (major, minor, revision) = (buf[ip_off + 4], buf[ip_off + 5], buf[ip_off + 6]);
             let mut bases = String::new();
+            let mut block = IpBlock {
+                hw_id,
+                instance,
+                major,
+                minor,
+                revision,
+                bases: [0; 8],
+                num_bases: num_bases.min(8),
+            };
             for b in 0..num_bases.min(8) {
                 if ip_off + 8 + b * 4 + 4 > buf.len() {
+                    block.num_bases = b;
                     break;
                 }
-                bases.push_str(&format!(" {:#x}", rd32(buf, ip_off + 8 + b * 4)));
+                block.bases[b] = rd32(buf, ip_off + 8 + b * 4);
+                bases.push_str(&format!(" {:#x}", block.bases[b]));
             }
             log.push_str(&format!(
-                "vcn-probe ip hw_id={hw_id} instance={instance} version={major}.{minor}.{revision} bases=[{bases} ]\n"
+                "vcn-probe ip hw_id={hw_id} name={} instance={instance} version={major}.{minor}.{revision} bases=[{bases} ]\n",
+                hw_id_name(hw_id)
             ));
+            blocks.push(block);
             ip_off += 8 + num_bases * 4;
         }
     }
+    (log, blocks)
+}
+
+fn find_block(blocks: &[IpBlock], hw_id: u16) -> Option<IpBlock> {
+    blocks
+        .iter()
+        .copied()
+        .find(|b| b.hw_id == hw_id && b.instance == 0)
+}
+
+fn vcn_regs_log(bar5: u64, vcn_base1: u32, phase: &str) -> String {
+    let r = |off: u32| mmio_read32(bar5, vcn_base1 + off);
+    format!(
+        "vcn-probe vcn {phase} base1={vcn_base1:#x} status={:#010x} power_status={:#010x} pgfsm_config={:#010x} pgfsm_status={:#010x} cgc_ctrl={:#010x} cgc_gate={:#010x} context_id={:#010x} scratch9={:#010x} gpcom_cmd={:#010x} gpcom_data0={:#010x} gpcom_data1={:#010x} fw_cache_bar={:#010x}_{:08x} fw_cache_offset0={:#x} fw_cache_size0={:#x} gfx10_addr_config={:#010x} dec_ring_base={:#010x}_{:08x} dec_ring_size={:#x} dec_ring_rptr={:#x} dec_ring_wptr={:#x}\n",
+        r(UVD_STATUS),
+        r(UVD_POWER_STATUS),
+        r(UVD_PGFSM_CONFIG),
+        r(UVD_PGFSM_STATUS),
+        r(UVD_CGC_CTRL),
+        r(UVD_CGC_GATE),
+        r(UVD_CONTEXT_ID),
+        r(UVD_SCRATCH9),
+        r(UVD_GPCOM_VCPU_CMD),
+        r(UVD_GPCOM_VCPU_DATA0),
+        r(UVD_GPCOM_VCPU_DATA1),
+        r(UVD_LMI_VCPU_CACHE_BAR_HIGH),
+        r(UVD_LMI_VCPU_CACHE_BAR_LOW),
+        r(UVD_VCPU_CACHE_OFFSET0),
+        r(UVD_VCPU_CACHE_SIZE0),
+        r(UVD_GFX10_ADDR_CONFIG),
+        r(UVD_RB_BASE_HI),
+        r(UVD_RB_BASE_LO),
+        r(UVD_RB_SIZE),
+        r(UVD_RB_RPTR),
+        r(UVD_RB_WPTR),
+    )
+}
+
+/// One SMU mailbox exchange, bounded so a dead mailbox logs a timeout
+/// instead of hanging the boot. Returns (response, argument, polls).
+fn smu_send(bar5: u64, mp1_base: u32, msg: u32, arg: u32) -> (u32, u32, u32) {
+    // Wait for any previous response, as smu_v12_0_wait_for_response.
+    let mut polls = 0u32;
+    while mmio_read32(bar5, mp1_base + MP1_C2PMSG_90_RESP) == 0 && polls < 2_000_000 {
+        polls += 1;
+        core::hint::spin_loop();
+    }
+    mmio_write32(bar5, mp1_base + MP1_C2PMSG_90_RESP, 0);
+    mmio_write32(bar5, mp1_base + MP1_C2PMSG_82_ARG, arg);
+    mmio_write32(bar5, mp1_base + MP1_C2PMSG_66_MSG, msg);
+    let mut resp_polls = 0u32;
+    let mut resp = 0u32;
+    while resp_polls < 2_000_000 {
+        resp = mmio_read32(bar5, mp1_base + MP1_C2PMSG_90_RESP);
+        if resp != 0 {
+            break;
+        }
+        resp_polls += 1;
+        core::hint::spin_loop();
+    }
+    let out_arg = mmio_read32(bar5, mp1_base + MP1_C2PMSG_82_ARG);
+    (resp, out_arg, polls + resp_polls)
+}
+
+fn stage2_log(bar5: u64, blocks: &[IpBlock]) -> String {
+    let mut log = String::new();
+    let (Some(vcn), Some(mp1)) = (find_block(blocks, HW_ID_VCN), find_block(blocks, HW_ID_MP1))
+    else {
+        log.push_str("vcn-probe stage2 skipped reason=vcn-or-mp1-not-in-discovery\n");
+        return log;
+    };
+    if (vcn.major, vcn.minor, vcn.revision) != (2, 2, 0) || vcn.num_bases < 2 {
+        log.push_str(&format!(
+            "vcn-probe stage2 skipped reason=vcn-version-{}.{}.{}-not-2.2.0\n",
+            vcn.major, vcn.minor, vcn.revision
+        ));
+        return log;
+    }
+    if (mp1.major, mp1.minor) != (12, 0) || mp1.num_bases < 1 {
+        log.push_str(&format!(
+            "vcn-probe stage2 skipped reason=mp1-version-{}.{}.{}-not-12.0.x\n",
+            mp1.major, mp1.minor, mp1.revision
+        ));
+        return log;
+    }
+    let vcn_base1 = vcn.bases[1];
+    let mp1_base = mp1.bases[0];
+    log.push_str(&format!(
+        "vcn-probe stage2 vcn_base0={:#x} vcn_base1={vcn_base1:#x} mp1_base={mp1_base:#x} smu_mailbox msg_reg={:#x} arg_reg={:#x} resp_reg={:#x} resp_before={:#010x}\n",
+        vcn.bases[0],
+        mp1_base + MP1_C2PMSG_66_MSG,
+        mp1_base + MP1_C2PMSG_82_ARG,
+        mp1_base + MP1_C2PMSG_90_RESP,
+        mmio_read32(bar5, mp1_base + MP1_C2PMSG_90_RESP),
+    ));
+    log.push_str(&vcn_regs_log(bar5, vcn_base1, "before-powerup"));
+
+    let (resp, version, polls) = smu_send(bar5, mp1_base, PPSMC_MSG_GET_SMU_VERSION, 0);
+    log.push_str(&format!(
+        "vcn-probe smu GetSmuVersion resp={resp:#x} version_arg={version:#010x} polls={polls}\n"
+    ));
+    if resp != 1 {
+        log.push_str("vcn-probe stage2 aborted reason=smu-version-failed powerup_not_sent=1\n");
+        return log;
+    }
+    let (resp, arg, polls) = smu_send(bar5, mp1_base, PPSMC_MSG_POWER_UP_VCN, 0);
+    log.push_str(&format!(
+        "vcn-probe smu PowerUpVcn resp={resp:#x} arg={arg:#010x} polls={polls}\n"
+    ));
+    log.push_str(&vcn_regs_log(bar5, vcn_base1, "after-powerup"));
+    // Restore the default gated state; playback does not use VCN yet.
+    let (resp, arg, polls) = smu_send(bar5, mp1_base, PPSMC_MSG_POWER_DOWN_VCN, 0);
+    log.push_str(&format!(
+        "vcn-probe smu PowerDownVcn resp={resp:#x} arg={arg:#010x} polls={polls}\n"
+    ));
+    log.push_str(&vcn_regs_log(bar5, vcn_base1, "after-powerdown"));
+    log.push_str(
+        "vcn-probe stage2 done next=psp-tmr-firmware-load+gmc-gart+ring-doorbell+h264-hash\n",
+    );
     log
 }
 

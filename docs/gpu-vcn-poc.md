@@ -39,19 +39,44 @@ Run `tools/check-vcn-probe.py HDA37.LOG` after a boot. It fails unless both
 expected GPUs and the PSP/IP-discovery lines are present, so one restart
 produces a machine-checkable result.
 
+Stage 1 result (2026-12-29 boot): IP discovery parsed through the MM index
+window. VCN is hw_id=12, version 2.2.0, bases `[0x7800, 0x7e00, 0x2403000]`
+(dword offsets in BAR5; VCN registers use base index 1, so `0x7e00`).
+MP1/SMU is hw_id=1, version 12.0.1, base `0x16000`. MP0/PSP is hw_id=255,
+same base list, PSP ready bit set. GC is hw_id=11
+version 9.3.0, MMHUB hw_id=34, SDMA0 hw_id=42.
+
+## Step 2: SMU power probe
+
+With those verified bases, the probe now also, in the same boot:
+
+- reads VCN status/power/PGFSM/clock-gate/context/GPCOM registers, the
+  firmware cache window BAR, and the decode ring base/size/rptr/wptr
+  (offsets from amdgpu `vcn_2_0_0_offset.h`, base index 1);
+- sends SMU mailbox messages through MP1 `C2PMSG_66/82/90`
+  (offsets `0x282/0x292/0x29a` from the MP1 base, protocol from
+  `smu_v12_0.c`): `GetSmuVersion` (0x2), `PowerUpVcn` (0xc), then
+  `PowerDownVcn` (0xb) to restore the default gated state, with bounded
+  polling so a dead mailbox logs a timeout instead of hanging;
+- reads the VCN registers again after power-up and after power-down.
+
+This proves the SMU path and VCN power-gating response before any
+firmware load. It does not load VCN firmware, program GMC/GART, or submit
+ring work yet.
+
 ## Next steps
 
-1. Parse the IP-discovery table if firmware exposes a valid TMR offset and
-   size, otherwise use verified Renoir/Cezanne register bases from amdgpu.
-   Record GC, VCN, MP0, MP1, SDMA, and MMHUB bases.
-2. Determine whether firmware already loaded VCN firmware or whether PSP
-   must load `green_sardine_vcn.bin`. Do not redistribute firmware blobs in
+1. PSP firmware load: allocate a TMR buffer, build the PSP command
+   buffer, and load `green_sardine_vcn.bin` (Cezanne is Green Sardine;
+   Renoir uses `renoir_vcn.bin`). Do not redistribute firmware blobs in
    the repository without a licence decision; a user-supplied file on the
-   boot volume is the safe PoC route.
-3. Bring up only the minimum path: SMU power/clock request if required,
-   GMC/GART page tables, VCN ring and doorbell, fence completion.
-4. Submit one H.264 decode job using CPU-parsed SPS/PPS/slice data, read
+   boot volume is the safe PoC route. Check the stage-2 log first: if the
+   firmware cache BAR is already programmed, firmware may have loaded it.
+2. GMC/GART page tables so the VCN ring, bitstream, and NV12 surfaces
+   have GPU virtual addresses; VCN ring and doorbell setup; fence
+   completion polling.
+3. Submit one H.264 decode job using CPU-parsed SPS/PPS/slice data, read
    back NV12, convert with the existing renderer path, and compare frame
    hashes against `rust_h264` for the same packet.
-5. Add a common hardware-decoder interface with CPU fallback, then repeat
+4. Add a common hardware-decoder interface with CPU fallback, then repeat
    for Intel QuickSync, AMD dGPU, Intel Arc, and finally Nvidia NVDEC.
