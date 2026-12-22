@@ -44,10 +44,25 @@ pub trait PacketSource {
     /// Read `len` bytes at `offset` into a reused buffer. The
     /// buffer only ever grows to the largest single packet (or
     /// container header) requested, never to the file size.
+    /// `read_at` implementations must only write to the buffer,
+    /// never read it: the spare capacity handed over is
+    /// uninitialised, and zeroing it first would cost a full
+    /// extra pass over every packet payload during indexing and
+    /// playback.
     fn read_range_into(&mut self, offset: u64, len: usize, buf: &mut Vec<u8>) -> Result<(), String> {
         buf.clear();
-        buf.resize(len, 0);
-        self.read_exact_at(offset, buf)
+        buf.reserve(len);
+        // SAFETY: reserve guarantees at least `len` spare slots.
+        // read_exact_at either fills every byte (Ok) or returns
+        // Err, in which case the length stays 0 and no
+        // uninitialised byte is ever exposed.
+        let spare = &mut buf.spare_capacity_mut()[..len];
+        let slice = unsafe { &mut *(spare as *mut [core::mem::MaybeUninit<u8>] as *mut [u8]) };
+        self.read_exact_at(offset, slice)?;
+        // SAFETY: every byte in the first `len` slots was written
+        // by the successful read above.
+        unsafe { buf.set_len(len) };
+        Ok(())
     }
     /// Load one indexed packet's bytes into a reused buffer.
     fn load_packet(&mut self, packet: &Packet, buf: &mut Vec<u8>) -> Result<(), String> {
@@ -162,6 +177,11 @@ pub struct Media {
     pub packets: Vec<Packet>,
     pub duration_us: u64,
     pub description: String,
+    /// Underlying source reads / bytes the container index cost,
+    /// for the playback log. Zero when the demuxer does not count
+    /// (MP4/AVI); MKV counts its header-window cache misses.
+    pub index_reads: u64,
+    pub index_read_bytes: u64,
 }
 
 impl Media {

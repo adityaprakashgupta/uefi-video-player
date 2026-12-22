@@ -291,6 +291,8 @@ fn demux_mp4(source: &mut dyn PacketSource) -> Result<Media, String> {
         packets,
         duration_us: 0,
         description,
+        index_reads: 0,
+        index_read_bytes: 0,
     };
     media.finish();
     Ok(media)
@@ -316,6 +318,226 @@ fn reconstruct_avcc(avcc: &shiguredo_mp4::boxes::AvccBox) -> Vec<u8> {
     out
 }
 
+/// Header-window cache over the packet source for MKV indexing.
+///
+/// The Matroska reader asks for two ranges per Block: the element
+/// header (at most 12 bytes) and a Block "prefix" of
+/// `min(payload, 64 KiB)`. Supplying that prefix in full reads
+/// essentially the whole movie payload off disk during indexing
+/// (a 163-minute file: ~466k packets, ~932k small UEFI reads and
+/// the whole payload copied and discarded, 6-7 s before the
+/// first frame), even though the reader only parses the Block
+/// header and lace table at the front of the prefix and computes
+/// frame ranges from the declared payload length.
+///
+/// This cache serves the reader's small demands from one 512-byte
+/// window (one disk sector): the element header, the Block header
+/// and lace table behind it, and the next element header whenever
+/// the payload between them is small. The demux loop supplies
+/// only the exact Block header + lace bytes for a Block prefix
+/// (see `block_header_len`), so indexing touches headers only,
+/// never payload, at roughly one source read per packet. Large
+/// demands (Tracks/Cues bodies) bypass the window and read
+/// directly, exactly as before. The file is immutable while
+/// indexing, so the window never goes stale; a demand outside it
+/// simply refills it at the new offset, which keeps the reader's
+/// Cues side-read and any seek working unchanged.
+struct NeedCache<'a> {
+    source: &'a mut dyn PacketSource,
+    window: Vec<u8>,
+    start: u64,
+    valid: usize,
+    reads: u64,
+    bytes: u64,
+}
+
+const NEED_WINDOW_BYTES: usize = 512;
+/// The reader's Block prefix cap (`max_block_header_bytes` in the
+/// file-pipeline limits): a Block demand is exactly
+/// `min(payload_len, BLOCK_PREFIX_CAP)`.
+const BLOCK_PREFIX_CAP: u64 = 64 * 1024;
+
+impl NeedCache<'_> {
+    fn new(source: &mut dyn PacketSource) -> NeedCache<'_> {
+        NeedCache {
+            source,
+            window: Vec::new(),
+            start: 0,
+            valid: 0,
+            reads: 0,
+            bytes: 0,
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+
+    /// Refill the window at `offset`, reading up to a full window
+    /// or to end of file, whichever comes first.
+    fn refill(&mut self, offset: u64) -> Result<(), String> {
+        if self.window.len() < NEED_WINDOW_BYTES {
+            self.window.resize(NEED_WINDOW_BYTES, 0);
+        }
+        self.start = offset;
+        self.valid = 0;
+        while self.valid < NEED_WINDOW_BYTES && offset + self.valid as u64 <= self.len() {
+            if offset + self.valid as u64 == self.len() {
+                break;
+            }
+            let read = self
+                .source
+                .read_at(offset + self.valid as u64, &mut self.window[self.valid..])?;
+            if read == 0 {
+                break;
+            }
+            self.reads += 1;
+            self.bytes += read as u64;
+            self.valid += read;
+        }
+        Ok(())
+    }
+
+    /// Bytes the window holds from `offset`, refilling only when
+    /// `offset` lies outside it. The slice is short only at end
+    /// of file or when the window ends first; callers that need
+    /// an exact length use `fill`.
+    fn peek(&mut self, offset: u64) -> Result<&[u8], String> {
+        if offset < self.start || offset >= self.start + self.valid as u64 {
+            self.refill(offset)?;
+        }
+        let from = (offset - self.start) as usize;
+        Ok(&self.window[from..self.valid])
+    }
+
+    /// Fill `out` with exactly `len` bytes at `offset`, from the
+    /// window when it fits and directly from the source when it
+    /// does not.
+    fn fill(&mut self, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        if len > NEED_WINDOW_BYTES {
+            self.reads += 1;
+            self.bytes += len as u64;
+            return self.source.read_range_into(offset, len, out);
+        }
+        if offset < self.start || offset + len as u64 > self.start + self.valid as u64 {
+            // Not covered. Refill at the demand itself so the
+            // bytes behind it (Block header, next element header)
+            // land in the same window. At end of file the refill
+            // stays short and the demand is truncated, mirroring
+            // the caller's available-bytes clamp.
+            if offset + len as u64 <= self.len() {
+                self.refill(offset)?;
+            } else if offset < self.start || offset >= self.start + self.valid as u64 {
+                self.refill(offset)?;
+            }
+        }
+        let from = (offset - self.start) as usize;
+        let take = len.min(self.valid.saturating_sub(from));
+        out.clear();
+        out.extend_from_slice(&self.window[from..from + take]);
+        Ok(())
+    }
+}
+
+/// Parse an EBML element header at the front of `bytes`: element
+/// id, payload length (`None` for the unknown size), and header
+/// length in bytes. `None` when the header does not fit or is
+/// malformed; the caller then supplies the demand in full and
+/// lets the reader report the fault exactly as before.
+fn parse_element_header(bytes: &[u8]) -> Option<(u32, Option<u64>, usize)> {
+    let first = *bytes.first()?;
+    if first == 0 {
+        return None;
+    }
+    let id_width = first.leading_zeros() as usize + 1;
+    if id_width > 4 || id_width >= bytes.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for &byte in &bytes[..id_width] {
+        id = (id << 8) | u32::from(byte);
+    }
+    let size_first = bytes[id_width];
+    if size_first == 0 {
+        return None;
+    }
+    let size_width = size_first.leading_zeros() as usize + 1;
+    if size_width > 8 || id_width + size_width > bytes.len() {
+        return None;
+    }
+    let mut value = u64::from(size_first & (0xffu8 >> size_width));
+    for &byte in &bytes[id_width + 1..id_width + size_width] {
+        value = (value << 8) | u64::from(byte);
+    }
+    let unknown = value == (1u64 << (7 * size_width)) - 1;
+    Some((
+        id,
+        if unknown { None } else { Some(value) },
+        id_width + size_width,
+    ))
+}
+
+/// Exact length of a Block header plus its lace table at the
+/// front of a Block payload (RFC 9559 section 12): track-number
+/// VINT, int16 timestamp, flags, and for laced Blocks the lace
+/// count and frame-size table. This is all the reader parses
+/// from a Block prefix supply; frame ranges come from the
+/// declared payload length, so supplying exactly these bytes
+/// indexes the Block identically to supplying the whole prefix.
+/// `None` when the table runs past `bytes` or is malformed: the
+/// caller supplies the full prefix and the reader handles it
+/// (including its errors) exactly as before.
+fn block_header_len(bytes: &[u8]) -> Option<usize> {
+    let first = *bytes.first()?;
+    if first == 0 {
+        return None;
+    }
+    let track_width = first.leading_zeros() as usize + 1;
+    if track_width > 8 {
+        return None;
+    }
+    let flags_at = track_width + 2;
+    let flags = *bytes.get(flags_at)?;
+    let mut pos = flags_at + 1;
+    let lacing = (flags >> 1) & 0x3;
+    if lacing == 0 {
+        return Some(pos);
+    }
+    let frames = usize::from(*bytes.get(pos)?) + 1;
+    pos += 1;
+    match lacing {
+        // Xiph: a 255-continuation size for every frame but last.
+        1 => {
+            for _ in 0..frames - 1 {
+                loop {
+                    let byte = *bytes.get(pos)?;
+                    pos += 1;
+                    if byte != 255 {
+                        break;
+                    }
+                }
+            }
+        }
+        // Fixed-size: no size table.
+        2 => {}
+        // EBML: first size VINT, then a signed VINT delta for
+        // every frame between the first and the last.
+        _ => {
+            for _ in 0..frames - 1 {
+                let byte = *bytes.get(pos)?;
+                if byte == 0 {
+                    return None;
+                }
+                pos += byte.leading_zeros() as usize + 1;
+                if pos > bytes.len() {
+                    return None;
+                }
+            }
+        }
+    }
+    (pos <= bytes.len()).then_some(pos)
+}
+
 fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
     let limits = Limits::for_file_pipeline(broadcast_core::Profile::Device);
     let mut reader = Reader::new(
@@ -323,6 +545,20 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
         Mode::Permissive,
         limits,
     );
+    let mut cache = NeedCache::new(source);
+    // What the reader's next demand is expected to be, tracked
+    // from the element headers supplied so far. Only a demand
+    // that exactly matches a pending Block payload (offset and
+    // prefix length) is short-supplied; anything unexpected is
+    // supplied in full, so a tracking miss costs speed, never
+    // correctness.
+    #[derive(Clone, Copy)]
+    enum Expect {
+        Header,
+        Body,
+        BlockPayload { offset: u64, payload_len: u64 },
+    }
+    let mut expect = Expect::Header;
 
     #[derive(Clone)]
     struct Track {
@@ -345,10 +581,11 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
 
     let mut tracks: Vec<Track> = Vec::new();
     let mut raw_packets = Vec::new();
-    // Reused supply buffer: the reader asks for element headers and
-    // small master elements (Info/Tracks/Cues), never whole
-    // clusters, so this stays header-sized. The cap turns a corrupt
-    // element size into an error instead of a whole-file load.
+    // Reused supply buffer. Block prefixes are short-supplied
+    // with their header and lace table only (see NeedCache), so
+    // this stays header-sized except for master element bodies
+    // (Info/Tracks/Cues). The cap turns a corrupt element size
+    // into an error instead of a whole-file load.
     const MAX_SUPPLY_BYTES: u64 = 64 * 1024 * 1024;
     let mut supply: Vec<u8> = Vec::new();
 
@@ -365,9 +602,66 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
                         range.len()
                     ));
                 }
-                let available = source.len().saturating_sub(range.offset());
+                let available = cache.len().saturating_sub(range.offset());
                 let size = range.len().min(available) as usize;
-                source.read_range_into(range.offset(), size, &mut supply)?;
+                // A Block prefix demand that matches the pending
+                // Block exactly is supplied with just its header
+                // and lace table; the reader computes the frame
+                // ranges from the declared payload length and
+                // never looks at the payload bytes. Every other
+                // demand (element headers, Info/Tracks/Cues
+                // bodies, resync scans) is supplied in full.
+                let mut supply_len = size;
+                let mut next_expect = Expect::Header;
+                match expect {
+                    Expect::BlockPayload {
+                        offset,
+                        payload_len,
+                    } if offset == range.offset()
+                        && range.len() == payload_len.min(BLOCK_PREFIX_CAP) =>
+                    {
+                        if let Some(header_len) = block_header_len(cache.peek(offset)?)
+                            .filter(|&header_len| header_len <= size)
+                        {
+                            supply_len = header_len;
+                        }
+                    }
+                    Expect::Body => {}
+                    _ => {
+                        // Element header demand (at most 12 bytes;
+                        // a longer demand here is a resync scan,
+                        // supplied in full without tracking).
+                        // Parse the header from the window peek so
+                        // the next demand can be classified; the
+                        // fill below then serves it from the same
+                        // window without another source read.
+                        if range.len() <= 12 {
+                            let header = parse_element_header(cache.peek(range.offset())?);
+                            if let Some((id, payload_len, used)) = header {
+                                next_expect = match id {
+                                    // Block / SimpleBlock.
+                                    0xA1 | 0xA3 => match payload_len {
+                                        Some(payload_len) => Expect::BlockPayload {
+                                            offset: range.offset() + used as u64,
+                                            payload_len,
+                                        },
+                                        None => Expect::Header,
+                                    },
+                                    // Elements whose body the reader
+                                    // buffers whole: EBML header,
+                                    // SeekHead, Info, Tracks, Cues,
+                                    // cluster Timestamp, BlockDuration
+                                    // and DiscardPadding.
+                                    0x1A45_DFA3 | 0x114D_9B74 | 0x1549_A966 | 0x1654_AE6B
+                                    | 0x1C53_BB6B | 0xE7 | 0x9B | 0x75A2 => Expect::Body,
+                                    _ => Expect::Header,
+                                };
+                            }
+                        }
+                    }
+                }
+                expect = next_expect;
+                cache.fill(range.offset(), supply_len, &mut supply)?;
                 reader
                     .supply(range.offset(), &supply)
                     .map_err(|error| format!("MKV reader supply failed: {error}"))?;
@@ -386,7 +680,7 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
                     .collect();
             }
             Step::Block(block) => {
-                if block.frame.offset().saturating_add(block.frame.len()) > source.len() {
+                if block.frame.offset().saturating_add(block.frame.len()) > cache.len() {
                     return Err(String::from("MKV frame lies outside the file"));
                 }
                 let default_duration_us = tracks
@@ -599,6 +893,8 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
         packets,
         duration_us: 0,
         description,
+        index_reads: cache.reads,
+        index_read_bytes: cache.bytes,
     };
     media.finish();
     Ok(media)
@@ -1004,6 +1300,8 @@ fn demux_avi(source: &mut dyn PacketSource) -> Result<Media, String> {
         packets,
         duration_us: 0,
         description,
+        index_reads: 0,
+        index_read_bytes: 0,
     };
     media.finish();
     Ok(media)

@@ -673,8 +673,16 @@ fn play_file(file: &VideoFile) -> Result<(), String> {
     let (filename, mut source, log_source) = open_video_file(file)?;
     let file_bytes = source.len();
     marker(log_source, "[stream] index start");
+    let index_start_ticks = rdtsc();
     let media = container::demux(&mut source, &filename)?;
-    marker(log_source, "[stream] index done");
+    let index_ticks = rdtsc().saturating_sub(index_start_ticks);
+    marker(
+        log_source,
+        &format!(
+            "[stream] index done ticks={index_ticks} reads={} read_bytes={}",
+            media.index_reads, media.index_read_bytes
+        ),
+    );
     let ring = audio::PcmRing::new();
     let mut producer = match audio::AudioProducer::new(&media, ring.clone()) {
         Ok(producer) => producer,
@@ -901,12 +909,20 @@ dirs.push((String::from("TEST"), test_dir));
     files
 }
 
-/// The media file kept open on disk for streaming reads. Each
-/// read seeks first, so video and audio packet loads interleave
-/// on the one handle; only the packet being decoded is in RAM.
+/// The media file kept open on disk for streaming reads. Reads
+/// are by absolute offset, so video and audio packet loads
+/// interleave on the one handle; only the packet being decoded
+/// is in RAM. The handle position is tracked so a read that
+/// continues where the previous one ended (container indexing
+/// walks headers forward; a short firmware read resumes in
+/// `read_exact_at`) skips the `set_position` call: on FAT
+/// firmware a seek can walk the cluster chain, and indexing a
+/// long movie issues hundreds of thousands of reads.
 struct UefiSource {
     file: uefi::proto::media::file::RegularFile,
     len: u64,
+    /// Offset the file handle is positioned at, when known.
+    position: Option<u64>,
 }
 
 impl PacketSource for UefiSource {
@@ -917,12 +933,18 @@ impl PacketSource for UefiSource {
         if buf.is_empty() || offset >= self.len {
             return Ok(0);
         }
-        self.file
-            .set_position(offset)
-            .map_err(|error| format!("file seek to {offset} failed: {error:?}"))?;
-        self.file
+        if self.position != Some(offset) {
+            self.file
+                .set_position(offset)
+                .map_err(|error| format!("file seek to {offset} failed: {error:?}"))?;
+            self.position = Some(offset);
+        }
+        let read = self
+            .file
             .read(buf)
-            .map_err(|error| format!("file read at {offset} failed: {error:?}"))
+            .map_err(|error| format!("file read at {offset} failed: {error:?}"))?;
+        self.position = Some(offset + read as u64);
+        Ok(read)
     }
 }
 
@@ -955,7 +977,7 @@ fn open_video_file(file: &VideoFile) -> Result<(String, UefiSource, Handle), Str
     // 4 GiB; exFAT/NTFS volumes can hold larger ones.
     Ok((
         file.display.clone(),
-        UefiSource { file: regular, len: size },
+        UefiSource { file: regular, len: size, position: None },
         file.source,
     ))
 }
