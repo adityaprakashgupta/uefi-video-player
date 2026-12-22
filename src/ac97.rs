@@ -126,7 +126,7 @@ impl Ac97 {
     }
 
     pub fn set_volume(&mut self, percent: u32) {
-        self.volume = percent.min(100);
+        self.volume = percent.min(200);
     }
 
     fn initialize(&mut self) {
@@ -182,7 +182,7 @@ impl Ac97 {
         };
         self.ring.copy_scaled(
             self.next_frame as u64,
-            self.volume.min(100) as i32,
+            self.volume.min(200) as i32,
             buffer,
         );
         self.next_frame += FRAMES_PER_DESCRIPTOR;

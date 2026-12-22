@@ -325,7 +325,7 @@ impl Hda {
     }
 
     pub fn set_volume(&mut self, percent: u32) {
-        self.volume.store(percent.min(100), Ordering::Release);
+        self.volume.store(percent.min(200), Ordering::Release);
         if self.paused.load(Ordering::Acquire) || !self.started.load(Ordering::Acquire) {
             return;
         }
@@ -1027,7 +1027,7 @@ impl Hda {
             self.flush_cache(offset, BUFFER_BYTES);
             return;
         }
-        let volume = self.volume.load(Ordering::Acquire).min(100) as i32;
+        let volume = self.volume.load(Ordering::Acquire).min(200) as i32;
         let base_frame = self.next_frame.fetch_add(FRAMES_PER_DESCRIPTOR, Ordering::AcqRel);
         // Frames come from the producer's bounded PCM window;
         // anything not decoded yet (or already evicted) is silence.

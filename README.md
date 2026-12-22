@@ -14,7 +14,7 @@ A Rust UEFI application that plays video with sound before any operating system 
 - AAC, Vorbis, ALAC, AC-3, DTS, TrueHD, WMA, AMR-NB/WB, Opus, MP3, FLAC and PCM audio decoding, with multichannel downmix to stereo
 - Direct HD Audio driver for physical laptops and desktops, with an ICH AC97 driver for VirtualBox/QEMU
 - GOP rendering with PTS-based frame dropping, so playback stays in real time and in sync with audio even when the source frame rate is higher than the display path can sustain
-- Playback controls: pause, seek, volume and mute
+- Playback controls: pause, seek, volume up to 200% with a soft limiter, mute, a toggleable progress bar and a stats-for-nerds overlay
 
 Tested on an MSI Bravo 15 (Ryzen 7 5800H, Realtek ALC256): 1280x720 at 30 fps plays with no dropped frames, and 1920x1080 at 60 fps plays in real time at a reduced display rate.
 
@@ -61,8 +61,10 @@ Create a VM with type Other / Other 64-bit, at least 2048 MB RAM, EFI enabled, S
 | --- | --- |
 | Space / P | Play / pause |
 | Right / Left | Seek +10s / -10s |
-| Up / Down | Volume up / down |
+| Up / Down | Volume up / down (0-200%, soft-limited above 100%) |
 | M | Mute |
+| T | Show / hide progress bar |
+| I | Show / hide stats overlay (codec, fps, rendered/skipped, bitrate, buffer, memory, workers) |
 | Esc | Stop, back to file picker |
 
 ## Building

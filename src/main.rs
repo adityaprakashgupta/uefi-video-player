@@ -1006,6 +1006,9 @@ struct Renderer {
     source_height: usize,
     columns: Vec<usize>,
     pixels: Vec<BltPixel>,
+    /// Last frame without OSD, snapshotted only while the OSD
+    /// is visible so paused redraws/toggles restore cleanly.
+    clean_pixels: Vec<BltPixel>,
     fb_base: *mut u8,
     fb_stride: usize,
     fb_bgr: Option<bool>,
@@ -1082,6 +1085,7 @@ impl Renderer {
             source_height: 0,
             columns: Vec::new(),
             pixels: Vec::new(),
+            clean_pixels: Vec::new(),
             fb_base,
             fb_stride,
             fb_bgr,
@@ -1106,7 +1110,7 @@ impl Renderer {
         });
     }
 
-    fn render(&mut self, frame: &VideoFrame, overlay: Option<&str>) -> Result<(), String> {
+    fn render(&mut self, frame: &VideoFrame, osd: Option<&Osd>) -> Result<(), String> {
         if !matches!(frame.bit_depth, 8 | 10 | 12) {
             return Err(format!(
                 "only 8/10/12-bit video is rendered by this player, got {}-bit",
@@ -1134,6 +1138,7 @@ impl Renderer {
                 .map(|x| x * source_width / self.target_width)
                 .collect();
             self.pixels = vec![BltPixel::new(0, 0, 0); self.target_width * self.target_height];
+            self.clean_pixels.clear();
         }
         let chroma_width = frame.chroma_width() as usize;
         let chroma_height = frame.chroma_height() as usize;
@@ -1192,8 +1197,16 @@ impl Renderer {
             // Conversion already wrote the framebuffer; no Blt copy.
             return Ok(());
         }
-        if let Some(text) = overlay {
-            draw_overlay(&mut self.pixels, self.target_width, self.target_height, text);
+        if let Some(osd) = osd {
+            if osd.visible() {
+                // Snapshot the clean frame (OSD-visible frames
+                // only) so a paused toggle can restore it.
+                if self.clean_pixels.len() != self.pixels.len() {
+                    self.clean_pixels = vec![BltPixel::new(0, 0, 0); self.pixels.len()];
+                }
+                self.clean_pixels.copy_from_slice(&self.pixels);
+                draw_osd(&mut self.pixels, self.target_width, self.target_height, osd);
+            }
         }
         let result = self
             .gop
@@ -1210,63 +1223,188 @@ impl Renderer {
     }
 }
 
-/// Tiny 3x5 font overlay bar drawn into the pixel buffer.
-fn draw_overlay(pixels: &mut [BltPixel], width: usize, height: usize, text: &str) {
-    const GLYPHS: &[(char, [u8; 5])] = &[
-        (' ', [0, 0, 0, 0, 0]), ('0', [7, 5, 5, 5, 7]), ('1', [2, 6, 2, 2, 7]),
-        ('2', [7, 1, 7, 4, 7]), ('3', [7, 1, 3, 1, 7]), ('4', [5, 5, 7, 1, 1]),
-        ('5', [7, 4, 7, 1, 7]), ('6', [7, 4, 7, 5, 7]), ('7', [7, 1, 1, 2, 2]),
-        ('8', [7, 5, 7, 5, 7]), ('9', [7, 5, 7, 1, 7]), (':', [0, 2, 0, 2, 0]),
-        ('/', [1, 1, 2, 4, 4]), ('%', [5, 1, 2, 4, 5]), ('+', [0, 2, 7, 2, 0]),
-        ('-', [0, 0, 7, 0, 0]), ('A', [2, 5, 7, 5, 5]), ('D', [6, 5, 5, 5, 6]),
-        ('E', [7, 4, 6, 4, 7]), ('K', [5, 5, 6, 5, 5]), ('L', [4, 4, 4, 4, 7]),
-        ('M', [5, 7, 7, 5, 5]), ('O', [2, 5, 5, 5, 2]), ('P', [6, 5, 6, 4, 4]),
-        ('S', [3, 4, 2, 1, 6]), ('U', [5, 5, 5, 5, 7]), ('V', [5, 5, 5, 5, 2]),
-    ];
-    let scale = 3usize;
-    let bar_h = 5 * scale + 16;
-    if height <= bar_h || width < 40 {
-        return;
+/// On-screen display state for one frame: a transient message
+/// (pause/seek/volume), the progress bar, the volume bar and the
+/// stats-for-nerds panel. All optional; `None` everywhere means
+/// the frame is presented untouched, so normal playback pays
+/// nothing for the OSD.
+#[derive(Clone, Copy, Default)]
+struct Osd<'a> {
+    text: Option<&'a str>,
+    /// (position_us, duration_us)
+    progress: Option<(u64, u64)>,
+    /// Volume percent 0..=200, drawn as a bar with a 100% tick.
+    volume: Option<i32>,
+    /// Preformatted multi-line stats panel, top-left.
+    stats: Option<&'a str>,
+}
+
+impl Osd<'_> {
+    fn visible(&self) -> bool {
+        self.text.is_some() || self.progress.is_some() || self.volume.is_some() || self.stats.is_some()
     }
-    let y0 = height - bar_h;
-    for y in y0..height {
-        for x in 0..width {
-            pixels[y * width + x] = BltPixel::new(10, 10, 10);
-        }
+}
+
+/// 3x5 bitmap glyph for one character (uppercase; lowercase is
+/// folded). Unknown characters render blank.
+fn glyph(ch: char) -> [u8; 5] {
+    match ch.to_ascii_uppercase() {
+        ' ' => [0, 0, 0, 0, 0],
+        '0' => [7, 5, 5, 5, 7], '1' => [2, 6, 2, 2, 7],
+        '2' => [7, 1, 7, 4, 7], '3' => [7, 1, 3, 1, 7],
+        '4' => [5, 5, 7, 1, 1], '5' => [7, 4, 7, 1, 7],
+        '6' => [7, 4, 7, 5, 7], '7' => [7, 1, 1, 2, 2],
+        '8' => [7, 5, 7, 5, 7], '9' => [7, 5, 7, 1, 7],
+        'A' => [2, 5, 7, 5, 5], 'B' => [6, 5, 6, 5, 6],
+        'C' => [3, 4, 4, 4, 3], 'D' => [6, 5, 5, 5, 6],
+        'E' => [7, 4, 6, 4, 7], 'F' => [7, 4, 6, 4, 4],
+        'G' => [3, 4, 5, 5, 3], 'H' => [5, 5, 7, 5, 5],
+        'I' => [7, 2, 2, 2, 7], 'J' => [1, 1, 1, 5, 2],
+        'K' => [5, 5, 6, 5, 5], 'L' => [4, 4, 4, 4, 7],
+        'M' => [5, 7, 7, 5, 5], 'N' => [5, 7, 7, 7, 5],
+        'O' => [2, 5, 5, 5, 2], 'P' => [6, 5, 6, 4, 4],
+        'Q' => [2, 5, 5, 6, 3], 'R' => [6, 5, 6, 5, 5],
+        'S' => [3, 4, 2, 1, 6], 'T' => [7, 2, 2, 2, 2],
+        'U' => [5, 5, 5, 5, 7], 'V' => [5, 5, 5, 5, 2],
+        'W' => [5, 5, 7, 7, 5], 'X' => [5, 5, 2, 5, 5],
+        'Y' => [5, 5, 2, 2, 2], 'Z' => [7, 1, 2, 4, 7],
+        ':' => [0, 2, 0, 2, 0], '/' => [1, 1, 2, 4, 4],
+        '%' => [5, 1, 2, 4, 5], '+' => [0, 2, 7, 2, 0],
+        '-' => [0, 0, 7, 0, 0], '.' => [0, 0, 0, 0, 2],
+        ',' => [0, 0, 0, 2, 4], '=' => [0, 7, 0, 7, 0],
+        '_' => [0, 0, 0, 0, 7], '(' => [1, 2, 2, 2, 1],
+        ')' => [4, 2, 2, 2, 4], '[' => [3, 2, 2, 2, 3],
+        ']' => [6, 2, 2, 2, 6], '|' => [2, 2, 2, 2, 2],
+        _ => [0; 5],
     }
-    let mut cx = 16usize;
-    for ch in text.chars() {
-        let glyph = GLYPHS.iter().find(|(c, _)| *c == ch).map(|(_, g)| *g)
-            .unwrap_or([0; 5]);
-        for (row, bits) in glyph.iter().enumerate() {
-            for col in 0..3 {
-                if bits & (1 << (2 - col)) != 0 {
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let x = cx + col * scale + dx;
-                            let y = y0 + 8 + row * scale + dy;
-                            if x < width && y < height {
-                                pixels[y * width + x] = BltPixel::new(255, 255, 255);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cx += 4 * scale;
-        if cx + 4 * scale >= width {
-            break;
+}
+
+fn fill_rect(pixels: &mut [BltPixel], width: usize, height: usize, x0: usize, y0: usize, x1: usize, y1: usize, color: BltPixel) {
+    let x1 = x1.min(width);
+    let y1 = y1.min(height);
+    for y in y0.min(height)..y1 {
+        for x in x0.min(width)..x1 {
+            pixels[y * width + x] = color;
         }
     }
 }
 
+/// Draw one line of 3x5 text at (x, y) with the given pixel scale.
+fn draw_text(pixels: &mut [BltPixel], width: usize, height: usize, mut x: usize, y: usize, scale: usize, text: &str, color: BltPixel) {
+    for ch in text.chars() {
+        if x + 4 * scale > width {
+            break;
+        }
+        let bits_rows = glyph(ch);
+        for (row, bits) in bits_rows.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (1 << (2 - col)) != 0 {
+                    fill_rect(pixels, width, height, x + col * scale, y + row * scale, x + (col + 1) * scale, y + (row + 1) * scale, color);
+                }
+            }
+        }
+        x += 4 * scale;
+    }
+}
+
+/// Draw the OSD into the pixel buffer, over the converted frame.
+fn draw_osd(pixels: &mut [BltPixel], width: usize, height: usize, osd: &Osd) {
+    if width < 80 || height < 80 {
+        return;
+    }
+    let dark = BltPixel::new(10, 10, 16);
+    let white = BltPixel::new(255, 255, 255);
+    let accent = BltPixel::new(255, 140, 0);
+    let track = BltPixel::new(70, 70, 80);
+    // Stats panel, top-left.
+    if let Some(stats) = osd.stats {
+        let scale = 2usize;
+        let line_h = 7 * scale;
+        let lines: Vec<&str> = stats.lines().collect();
+        let max_chars = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+        let panel_w = (max_chars * 4 * scale + 24).min(width);
+        let panel_h = (lines.len() * line_h + 16).min(height);
+        fill_rect(pixels, width, height, 0, 0, panel_w, panel_h, dark);
+        fill_rect(pixels, width, height, 0, panel_h.saturating_sub(2), panel_w, panel_h, accent);
+        for (index, line) in lines.iter().enumerate() {
+            draw_text(pixels, width, height, 12, 8 + index * line_h, scale, line, white);
+        }
+    }
+    // Bottom bar: message, progress, volume.
+    if osd.text.is_none() && osd.progress.is_none() && osd.volume.is_none() {
+        return;
+    }
+    let mut bar_h = 16usize;
+    if osd.text.is_some() {
+        bar_h += 23;
+    }
+    if osd.progress.is_some() {
+        bar_h += 26;
+    }
+    if osd.volume.is_some() {
+        bar_h += 20;
+    }
+    if height <= bar_h {
+        return;
+    }
+    let y0 = height - bar_h;
+    fill_rect(pixels, width, height, 0, y0, width, height, dark);
+    fill_rect(pixels, width, height, 0, y0, width, y0 + 2, accent);
+    let mut y = y0 + 8;
+    if let Some(text) = osd.text {
+        draw_text(pixels, width, height, 16, y, 3, text, white);
+        y += 23;
+    }
+    if let Some((position_us, duration_us)) = osd.progress {
+        // Times flank the track: elapsed left, total right.
+        let elapsed = fmt_time(position_us);
+        let total = fmt_time(duration_us);
+        draw_text(pixels, width, height, 16, y, 2, &elapsed, white);
+        let total_w = total.chars().count() * 8;
+        draw_text(pixels, width, height, width.saturating_sub(16 + total_w), y, 2, &total, white);
+        let track_x0 = 16 + elapsed.chars().count() * 8 + 12;
+        let track_x1 = width.saturating_sub(16 + total_w + 12);
+        if track_x1 > track_x0 + 20 {
+            fill_rect(pixels, width, height, track_x0, y + 2, track_x1, y + 10, track);
+            let permille = if duration_us > 0 {
+                (position_us.min(duration_us) * 1000 / duration_us) as usize
+            } else {
+                0
+            };
+            let fill_x = track_x0 + (track_x1 - track_x0) * permille / 1000;
+            fill_rect(pixels, width, height, track_x0, y + 2, fill_x, y + 10, accent);
+            fill_rect(pixels, width, height, fill_x.saturating_sub(3), y, (fill_x + 3).min(track_x1), y + 12, white);
+        }
+        y += 26;
+    }
+    if let Some(volume) = osd.volume {
+        let track_x0 = 16usize;
+        let track_x1 = (width / 2).max(track_x0 + 40).min(width - 16);
+        fill_rect(pixels, width, height, track_x0, y + 2, track_x1, y + 10, track);
+        let fill_x = track_x0 + (track_x1 - track_x0) * volume.clamp(0, 200) as usize / 200;
+        fill_rect(pixels, width, height, track_x0, y + 2, fill_x, y + 10, accent);
+        // 100% tick at the midpoint: past it is VLC-style boost.
+        let tick_x = track_x0 + (track_x1 - track_x0) / 2;
+        fill_rect(pixels, width, height, tick_x, y, tick_x + 2, y + 12, white);
+    }
+}
+
 impl Renderer {
-    /// Redraw just the overlay bar (used while paused, no new frame).
-    fn show_overlay(&mut self, text: &str) {
+    /// Redraw the OSD over the last frame (paused / control
+    /// feedback, no new frame). Restores the clean snapshot
+    /// first so toggling a panel off leaves no remnants.
+    fn show_osd(&mut self, osd: &Osd) {
         if self.target_width == 0 || self.pixels.is_empty() {
             return;
         }
-        draw_overlay(&mut self.pixels, self.target_width, self.target_height, text);
+        if self.clean_pixels.len() == self.pixels.len() {
+            self.pixels.copy_from_slice(&self.clean_pixels);
+        } else {
+            self.clean_pixels.clone_from(&self.pixels);
+        }
+        if osd.visible() {
+            draw_osd(&mut self.pixels, self.target_width, self.target_height, osd);
+        }
         let _ = self.gop.blt(BltOp::BufferToVideo {
             buffer: &self.pixels,
             src: BltRegion::Full,
@@ -1336,6 +1474,8 @@ enum Control {
     Seek(i64),
     Volume(i32),
     Mute,
+    ToggleProgress,
+    ToggleStats,
     Stop,
 }
 
@@ -1349,15 +1489,79 @@ fn poll_control() -> Option<Control> {
         Some(Key::Printable(ch)) => match char::from(ch) {
             ' ' | 'p' | 'P' => Some(Control::TogglePause),
             'm' | 'M' => Some(Control::Mute),
+            't' | 'T' => Some(Control::ToggleProgress),
+            'i' | 'I' => Some(Control::ToggleStats),
             _ => None,
         },
         _ => None,
     }
 }
 
+
+fn video_codec_name(codec: &media::VideoCodec) -> &'static str {
+    match codec {
+        media::VideoCodec::H264 { .. } => "H.264",
+        media::VideoCodec::Vp9 => "VP9",
+        media::VideoCodec::Vp8 => "VP8",
+        media::VideoCodec::Av1 { .. } => "AV1",
+        media::VideoCodec::Mpeg2 { .. } => "MPEG-1/2",
+        media::VideoCodec::Mpeg4 { .. } => "MPEG-4",
+    }
+}
+
+fn audio_codec_name(codec: &Option<media::AudioCodec>) -> &'static str {
+    match codec {
+        None => "NONE",
+        Some(media::AudioCodec::Mp3) => "MP3",
+        Some(media::AudioCodec::Aac { .. }) => "AAC/HE-AAC",
+        Some(media::AudioCodec::Vorbis { .. }) => "VORBIS",
+        Some(media::AudioCodec::Alac { .. }) => "ALAC",
+        Some(media::AudioCodec::Ac3) => "AC-3",
+        Some(media::AudioCodec::Dts) => "DTS",
+        Some(media::AudioCodec::AmrNb) => "AMR-NB",
+        Some(media::AudioCodec::AmrWb) => "AMR-WB",
+        Some(media::AudioCodec::TrueHd) => "TRUEHD",
+        Some(media::AudioCodec::Wma { .. }) => "WMA",
+        Some(media::AudioCodec::Opus { .. }) => "OPUS",
+        Some(media::AudioCodec::Flac { .. }) => "FLAC",
+        Some(media::AudioCodec::Pcm { .. }) => "PCM",
+        Some(media::AudioCodec::Unsupported(_)) => "UNSUPPORTED",
+    }
+}
+
+/// Assemble the OSD for this instant from playback state. The
+/// progress bar shows when toggled on (T) or while a transient
+/// message is up, VLC-style; stats show when toggled on (I).
+fn osd_for<'a>(
+    overlay: &'a Option<(String, u64, Option<i32>)>,
+    now_us: u64,
+    paused: bool,
+    show_progress: bool,
+    media_now_us: u64,
+    duration_us: u64,
+    stats: Option<&'a str>,
+) -> Osd<'a> {
+    let active = overlay.as_ref().filter(|(_, expiry, _)| now_us < *expiry || paused);
+    let text = active.map(|(text, _, _)| text.as_str());
+    Osd {
+        text,
+        progress: if show_progress || text.is_some() {
+            Some((media_now_us, duration_us))
+        } else {
+            None
+        },
+        volume: active.and_then(|(_, _, volume)| *volume),
+        stats,
+    }
+}
+
 fn fmt_time(us: u64) -> String {
     let secs = us / 1_000_000;
-    format!("{}:{:02}", secs / 60, secs % 60)
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
 }
 
 fn index_is_done(indexer: &Option<container::MkvIndexer>) -> bool {
@@ -1485,7 +1689,20 @@ fn play_video(
     let mut paused = false;
     let mut volume: i32 = 100;
     let mut muted = false;
-    let mut overlay: Option<(String, u64)> = None; // text, expiry elapsed_us
+    // Transient OSD message: text, expiry elapsed_us, volume bar.
+    let mut overlay: Option<(String, u64, Option<i32>)> = None;
+    let mut show_progress = false;
+    let mut show_stats = false;
+    let mut stats_text = String::new();
+    let mut stats_next_us = 0u64;
+    let mut stats_window_start_us = 0u64;
+    let mut stats_window_rendered = 0u64;
+    let mut stats_window_bytes = 0u64;
+    let mut display_fps_x10 = 0u64;
+    let mut video_kbps = 0u64;
+    let mut stream_bytes = 0u64;
+    let mut last_frame_width = 0u32;
+    let mut last_frame_height = 0u32;
     let mut last_progress_us = clock.elapsed_us();
     let mut last_progress_count = 0u64;
     let mut last_seek_target: i64 = -1;
@@ -1506,6 +1723,8 @@ fn play_video(
             5 => Some(Control::Volume(-10)),
             6 => Some(Control::Mute),
             7 => Some(Control::Stop),
+            8 => Some(Control::ToggleProgress),
+            9 => Some(Control::ToggleStats),
             _ => None,
         };
         if let Some(control) = pending_control.or_else(|| poll_control()) {
@@ -1534,21 +1753,23 @@ fn play_video(
                     } else {
                         format!("PLAY {} / {}", fmt_time(media_now), fmt_time(media.duration_us))
                     };
-                    renderer.show_overlay(&text);
-                    overlay = Some((text, now + 2_000_000));
+                    overlay = Some((text, now + 2_000_000, None));
+                    renderer.show_osd(&osd_for(&overlay, now, paused, show_progress, media_now, media.duration_us, if show_stats { Some(&stats_text) } else { None }));
                     if let Some(source) = log {
                         let _ = append_audio_log(source, &format!("control pause={paused} at_ms={}\n", media_now / 1000));
                     }
                 }
                 Control::Volume(delta) => {
-                    volume = (volume + delta).clamp(0, 100);
+                    volume = (volume + delta).clamp(0, 200);
                     muted = volume == 0;
                     if let Some(device) = audio_device.as_deref_mut() {
                         device.set_volume(volume as u32);
                     }
                     let text = format!("VOL {volume}%");
-                    renderer.show_overlay(&text);
-                    overlay = Some((text, clock.elapsed_us() + 2_000_000));
+                    let now = clock.elapsed_us();
+                    overlay = Some((text, now + 2_000_000, Some(volume)));
+                    let media_now = (now as i64 + offset_us).max(0) as u64;
+                    renderer.show_osd(&osd_for(&overlay, now, paused, show_progress, media_now, media.duration_us, if show_stats { Some(&stats_text) } else { None }));
                 }
                 Control::Mute => {
                     muted = !muted;
@@ -1557,10 +1778,31 @@ fn play_video(
                         device.set_volume(effective as u32);
                     }
                     let text = if muted { String::from("MUTED") } else { format!("VOL {volume}%") };
-                    renderer.show_overlay(&text);
-                    overlay = Some((text, clock.elapsed_us() + 2_000_000));
+                    let now = clock.elapsed_us();
+                    overlay = Some((text, now + 2_000_000, Some(if muted { 0 } else { volume })));
+                    let media_now = (now as i64 + offset_us).max(0) as u64;
+                    renderer.show_osd(&osd_for(&overlay, now, paused, show_progress, media_now, media.duration_us, if show_stats { Some(&stats_text) } else { None }));
                     if let Some(source) = log {
                         let _ = append_audio_log(source, &format!("control mute={muted}\n"));
+                    }
+                }
+                Control::ToggleProgress => {
+                    show_progress = !show_progress;
+                    let now = clock.elapsed_us();
+                    let media_now = (now as i64 + offset_us).max(0) as u64;
+                    renderer.show_osd(&osd_for(&overlay, now, paused, show_progress, media_now, media.duration_us, if show_stats { Some(&stats_text) } else { None }));
+                    if let Some(source) = log {
+                        let _ = append_audio_log(source, &format!("control progress_osd={show_progress}\n"));
+                    }
+                }
+                Control::ToggleStats => {
+                    show_stats = !show_stats;
+                    stats_next_us = 0;
+                    let now = clock.elapsed_us();
+                    let media_now = (now as i64 + offset_us).max(0) as u64;
+                    renderer.show_osd(&osd_for(&overlay, now, paused, show_progress, media_now, media.duration_us, if show_stats { Some(&stats_text) } else { None }));
+                    if let Some(source) = log {
+                        let _ = append_audio_log(source, &format!("control stats_osd={show_stats}\n"));
                     }
                 }
                 Control::Seek(first_delta) => {
@@ -1579,6 +1821,8 @@ fn play_video(
                                     Control::Volume(_) => 5,
                                     Control::Mute => 6,
                                     Control::Stop => 7,
+                                    Control::ToggleProgress => 8,
+                                    Control::ToggleStats => 9,
                                 };
                                 if code != 0 {
                                     PENDING_CONTROL.store(code, core::sync::atomic::Ordering::Release);
@@ -1697,8 +1941,9 @@ fn play_video(
                     last_progress_count = rendered + skipped;
                     seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, index_is_done(indexer), log);
                     let text = format!("SEEK {} / {}", fmt_time(target.max(0) as u64), fmt_time(media.duration_us));
-                    renderer.show_overlay(&text);
-                    overlay = Some((text, clock.elapsed_us() + 2_000_000));
+                    let now = clock.elapsed_us();
+                    overlay = Some((text, now + 2_000_000, None));
+                    renderer.show_osd(&osd_for(&overlay, now, paused, show_progress, target.max(0) as u64, media.duration_us, if show_stats { Some(&stats_text) } else { None }));
                     if let Some(source) = log {
                         let _ = append_audio_log(source, &format!("control seek target_ms={} key_ms={} cancelled_jobs={cancelled}\n", target / 1000, key_pts / 1000));
                     }
@@ -1743,6 +1988,46 @@ fn play_video(
                         ),
                     );
                 }
+            }
+        }
+        // Stats-for-nerds refresh, twice a second, only while
+        // the panel is on: normal playback pays nothing.
+        if show_stats && clock.elapsed_us() >= stats_next_us {
+            let now = clock.elapsed_us();
+            let window_us = now.saturating_sub(stats_window_start_us);
+            if window_us >= 500_000 {
+                display_fps_x10 = rendered.saturating_sub(stats_window_rendered) * 10_000_000 / window_us;
+                video_kbps = stream_bytes.saturating_sub(stats_window_bytes) * 8 * 1000 / window_us;
+                stats_window_start_us = now;
+                stats_window_rendered = rendered;
+                stats_window_bytes = stream_bytes;
+            }
+            let arena = arena::snapshot();
+            let audio_ahead_s_x10 = match (producer.as_deref(), audio_device.as_deref()) {
+                (Some(producer), Some(device)) => {
+                    producer.ring_end_frame().saturating_sub(device.queued_frame()) * 10 / 48_000
+                }
+                _ => 0,
+            };
+            let frames_done = (rendered + skipped).max(1);
+            stats_text = format!(
+                "STATS FOR NERDS\nFILE {}\nVIDEO {} {}X{}\nAUDIO {} VOL {}%{}\nFPS {}.{} RENDERED {} SKIPPED {}\nVIDEO BITRATE {} KBPS\nBUFFER {} FRAMES AUDIO {}.{}S\nDECODE {}US CONVERT {}US BLIT {}US\nCORES {} WORKERS {}\nMEMORY POOL {}MIB CURSOR {}MIB LIVE {}\nINDEXED {} PACKETS DONE {}\nPOSITION {} / {}",
+                filename,
+                video_codec_name(&media.video_codec), last_frame_width, last_frame_height,
+                audio_codec_name(&media.audio_codec), volume, if muted { " MUTED" } else { "" },
+                display_fps_x10 / 10, display_fps_x10 % 10, rendered, skipped,
+                video_kbps,
+                frame_queue.len(), audio_ahead_s_x10 / 10, audio_ahead_s_x10 % 10,
+                decode_us / frames_done, renderer.convert_us / frames_done, renderer.blit_us / frames_done,
+                renderer.workers.total_cores, renderer.workers.count,
+                arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations,
+                media.packets.len(), index_is_done(indexer),
+                fmt_time((now as i64 + offset_us).max(0) as u64), fmt_time(media.duration_us),
+            );
+            stats_next_us = now + 500_000;
+            if paused {
+                let media_now = (now as i64 + offset_us).max(0) as u64;
+                renderer.show_osd(&osd_for(&overlay, now, paused, show_progress, media_now, media.duration_us, Some(&stats_text)));
             }
         }
         if paused {
@@ -1859,6 +2144,7 @@ fn play_video(
             }
             decode_us += rdtsc().saturating_sub(decode_t0).saturating_mul(1_000_000)
                 / clock.ticks_per_second;
+            stream_bytes += u64::from(packet.len);
             packet_index += 1;
             if let Some(device) = audio_device.as_deref_mut() {
                 device.pump();
@@ -1931,11 +2217,10 @@ fn play_video(
             skipped += 1;
             continue 'playback;
         }
-        let overlay_text = match &overlay {
-            Some((text, expiry)) if now < *expiry || paused => Some(text.as_str()),
-            _ => None,
-        };
-        if let Err(error) = renderer.render(&frame, overlay_text) {
+        last_frame_width = frame.width;
+        last_frame_height = frame.height;
+        let osd = osd_for(&overlay, now, paused, show_progress, pts_us.max(0) as u64, media.duration_us, if show_stats { Some(&stats_text) } else { None });
+        if let Err(error) = renderer.render(&frame, if osd.visible() { Some(&osd) } else { None }) {
             play_error = Some(error);
             break 'playback;
         }
@@ -2022,6 +2307,8 @@ fn poll_control_peek() -> bool {
             Control::Volume(_) => 5,
             Control::Mute => 6,
             Control::Stop => 7,
+            Control::ToggleProgress => 8,
+            Control::ToggleStats => 9,
         };
         PENDING_CONTROL.store(code, core::sync::atomic::Ordering::Release);
         true

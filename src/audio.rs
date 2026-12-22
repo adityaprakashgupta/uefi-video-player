@@ -177,11 +177,32 @@ impl PcmRing {
                 } else {
                     (0, 0)
                 };
-                out[frame * 2] = (i32::from(left) * volume / 100) as i16;
-                out[frame * 2 + 1] = (i32::from(right) * volume / 100) as i16;
+                out[frame * 2] = scale_sample(left, volume);
+                out[frame * 2 + 1] = scale_sample(right, volume);
             }
         });
     }
+}
+
+/// Scale one sample by `volume` percent (0..=200, VLC-style).
+/// At or below 100% this is the exact integer scaling the player
+/// always used. Above 100% a soft knee keeps boosted audio from
+/// hard-clipping: linear up to 0.75 of full scale after the gain,
+/// then an 8:1 slope, so even a full-scale sample at 200% lands
+/// inside i16 instead of wrapping.
+fn scale_sample(sample: i16, volume: i32) -> i16 {
+    let gained = i32::from(sample) * volume.clamp(0, 200) / 100;
+    if volume <= 100 {
+        return gained as i16;
+    }
+    const KNEE: i32 = 24_576;
+    let magnitude = gained.abs();
+    let limited = if magnitude <= KNEE {
+        magnitude
+    } else {
+        KNEE + (magnitude - KNEE) / 8
+    };
+    (if gained < 0 { -limited } else { limited }).clamp(-32_768, 32_767) as i16
 }
 
 /// Streaming audio producer: decodes audio packets on demand from
@@ -259,6 +280,12 @@ impl AudioProducer {
     /// Reset decoder/converter/ring so the timeline restarts at
     /// `target_us`: the covering packet is decoded from its start
     /// and its pre-target frames are discarded.
+    /// Timeline frame one past the newest PCM in the ring, for
+    /// the stats overlay's audio-buffer readout.
+    pub fn ring_end_frame(&self) -> u64 {
+        self.ring.end_frame()
+    }
+
     pub fn seek(&mut self, media: &Media, target_us: u64, index_done: bool) -> Result<(), String> {
         self.decoder = make_decoder(&self.codec)?;
         self.converter = None;
@@ -1570,4 +1597,37 @@ fn ogg_crc(data: &[u8]) -> u32 {
         }
     }
     crc
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::scale_sample;
+
+    #[test]
+    fn at_or_below_100_percent_is_exact_legacy_scaling() {
+        for volume in [0, 10, 50, 90, 100] {
+            for sample in [-32_768i16, -20_000, -1, 0, 1, 12_345, 32_767] {
+                assert_eq!(scale_sample(sample, volume), (i32::from(sample) * volume / 100) as i16);
+            }
+        }
+    }
+
+    #[test]
+    fn boost_to_200_percent_limits_instead_of_wrapping() {
+        // Quiet samples get the full boost.
+        assert_eq!(scale_sample(1_000, 200), 2_000);
+        assert_eq!(scale_sample(-1_000, 200), -2_000);
+        // Full-scale samples soft-limit inside i16, never wrap.
+        let loud = scale_sample(32_767, 200);
+        assert!(loud > 24_576, "loud={loud}");
+        let loud_neg = scale_sample(-32_768, 200);
+        assert!(loud_neg < -24_576 && loud_neg >= -32_768, "loud_neg={loud_neg}");
+        // Monotonic across the knee.
+        let mut previous = i16::MIN;
+        for sample in (-32_768..=32_767).step_by(997) {
+            let scaled = scale_sample(sample as i16, 200);
+            assert!(scaled >= previous);
+            previous = scaled;
+        }
+    }
 }
