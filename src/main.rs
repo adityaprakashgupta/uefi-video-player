@@ -21,7 +21,7 @@ use rust_h264::threading::ThreadedDecoder;
 use rust_h264::nal::{parse_avcc, parse_avcc_config};
 use uefi::boot::{self, SearchType};
 use uefi::prelude::*;
-use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
+use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, PixelFormat};
 use uefi::proto::console::text::{Input, Key, ScanCode};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, FileType};
 use uefi::proto::media::fs::SimpleFileSystem;
@@ -50,8 +50,8 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v28 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
-    uefi::println!("[v28] entry ok, SSE enable ok");
+    uefi::println!("UEFI Video Player - BUILD v29 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
+    uefi::println!("[v29] entry ok, SSE enable ok");
     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
@@ -122,9 +122,9 @@ fn run() -> Result<(), String> {
     let (filename, data, source) = load_runtime_video()?;
     let file_bytes = data.len();
     uefi::println!("Loaded {filename}: {file_bytes} bytes");
-    marker(source, "[v28] demux start");
+    marker(source, "[v29] demux start");
     let media = container::demux(&data, &filename)?;
-    marker(source, "[v28] demux done");
+    marker(source, "[v29] demux done");
     drop(data);
     uefi::println!(
         "{} | {} packets | {:.1} seconds",
@@ -132,7 +132,7 @@ fn run() -> Result<(), String> {
         media.packets.len(),
         media.duration_us as f64 / 1_000_000.0
     );
-    marker(source, "[v28] audio decode start");
+    marker(source, "[v29] audio decode start");
     let mut pcm = match audio::decode_audio(&media) {
         Ok(pcm) => {
             if pcm.is_empty() {
@@ -150,14 +150,14 @@ fn run() -> Result<(), String> {
             Vec::new()
         }
     };
-    marker(source, "[v28] audio decode done");
+    marker(source, "[v29] audio decode done");
     let mut report = format!(
-        "\n--- BUILD v28 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- BUILD v29 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
         media.duration_us,
         media.description,
         pcm.len()
     );
-    marker(source, "[v28] HDA init start");
+    marker(source, "[v29] HDA init start");
     let mut audio_device = if !pcm.is_empty() {
         match Hda::new(&mut pcm) {
             Ok(device) => {
@@ -187,13 +187,13 @@ fn run() -> Result<(), String> {
             uefi::println!("Continuing with video only.");
         }
     }
-    marker(source, "[v28] HDA init done");
+    marker(source, "[v29] HDA init done");
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
     if logging {
-        uefi::println!("Playback diagnostics saved to HDA28.LOG");
+        uefi::println!("Playback diagnostics saved to HDA29.LOG");
     }
-    marker(source, "[v28] playback start (arena prewarm + MP inside)");
+    marker(source, "[v29] playback start (arena prewarm + MP inside)");
     uefi::println!("Starting playback in 8 seconds. Esc stops playback.");
     boot::stall(Duration::from_secs(8));
     let result = play_video(&media, audio_device.as_mut(), logging.then_some(source));
@@ -216,12 +216,12 @@ fn marker(source: Handle, text: &str) {
 // The supplied USB log file opts in. Never create files or scan other volumes
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
-    const HEADER: &[u8] = b"UEFI-VIDEO-HDA28";
+    const HEADER: &[u8] = b"UEFI-VIDEO-HDA29";
     let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
-            cstr16!("HDA28.LOG"),
+            cstr16!("HDA29.LOG"),
             FileMode::ReadWrite,
             FileAttribute::empty(),
         )
@@ -300,6 +300,9 @@ struct Renderer {
     source_height: usize,
     columns: Vec<usize>,
     pixels: Vec<BltPixel>,
+    fb_base: *mut u8,
+    fb_stride: usize,
+    fb_bgr: Option<bool>,
     workers: mp::Workers,
     ticks_per_second: u64,
     convert_us: u64,
@@ -312,7 +315,16 @@ impl Renderer {
             .map_err(|error| format!("Graphics Output Protocol not found: {error:?}"))?;
         let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle)
             .map_err(|error| format!("could not open Graphics Output Protocol: {error:?}"))?;
-        let (screen_width, screen_height) = gop.current_mode_info().resolution();
+        let mode_info = gop.current_mode_info();
+        let (screen_width, screen_height) = mode_info.resolution();
+        // Direct framebuffer writes skip the firmware Blt copy (v28 blit
+        // was ~18ms/frame). BltPixel layout is BGRX, so Bgr is native.
+        let (fb_base, fb_stride, fb_bgr) = match mode_info.pixel_format() {
+            PixelFormat::Bgr => (gop.frame_buffer().as_mut_ptr(), mode_info.stride(), Some(true)),
+            PixelFormat::Rgb => (gop.frame_buffer().as_mut_ptr(), mode_info.stride(), Some(false)),
+            _ => (core::ptr::null_mut(), screen_width, None),
+        };
+        uefi::println!("[v29] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
         let black = vec![BltPixel::new(0, 0, 0); screen_width * screen_height];
         gop.blt(BltOp::BufferToVideo {
             buffer: &black,
@@ -321,11 +333,11 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        uefi::println!("[v28] arena prewarm start");
-        arena::prewarm(1);
-        uefi::println!("[v28] arena ready, starting MP workers...");
+        uefi::println!("[v29] arena prewarm start");
+        arena::prewarm(4);
+        uefi::println!("[v29] arena ready, starting MP workers...");
         let workers = mp::Workers::start();
-        uefi::println!("[v28] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
+        uefi::println!("[v29] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
         }
@@ -341,6 +353,9 @@ impl Renderer {
             source_height: 0,
             columns: Vec::new(),
             pixels: Vec::new(),
+            fb_base,
+            fb_stride,
+            fb_bgr,
             workers,
             ticks_per_second,
             convert_us: 0,
@@ -380,12 +395,31 @@ impl Renderer {
         let chroma_width = frame.chroma_width() as usize;
         let chroma_height = frame.chroma_height() as usize;
         let t0 = rdtsc();
-        self.workers.run(&mp::Job {
+        // A/B switch: parallel conversion measured slower in v28, keep
+        // conversion on the BSP and leave APs to decode jobs.
+        const RENDER_PARALLEL: bool = false;
+        let (dest, dest_stride, bgr) = match self.fb_bgr {
+            Some(bgr) => (
+                // SAFETY: fb_base/stride from GOP mode info; offset and
+                // target dims are within the screen by construction.
+                unsafe {
+                    self.fb_base
+                        .add((self.offset_y * self.fb_stride + self.offset_x) * 4)
+                        .cast::<u32>()
+                },
+                self.fb_stride,
+                bgr,
+            ),
+            None => (self.pixels.as_mut_ptr().cast::<u32>(), self.target_width, true),
+        };
+        let job = mp::Job {
             y: frame.y.as_ptr(),
             u: frame.u.as_ptr(),
             v: frame.v.as_ptr(),
             columns: self.columns.as_ptr(),
-            pixels: self.pixels.as_mut_ptr(),
+            pixels: dest,
+            dest_stride,
+            bgr,
             source_w: source_width,
             source_h: source_height,
             chroma_w: chroma_width,
@@ -393,9 +427,18 @@ impl Renderer {
             target_w: self.target_width,
             target_h: self.target_height,
             yuv422: matches!(frame.chroma_format, ChromaFormat::Yuv422),
-        });
+        };
+        if RENDER_PARALLEL {
+            self.workers.run(&job);
+        } else {
+            self.workers.run_local(&job);
+        }
         let t1 = rdtsc();
         self.convert_us += t1.saturating_sub(t0).saturating_mul(1_000_000) / self.ticks_per_second;
+        if self.fb_bgr.is_some() {
+            // Conversion already wrote the framebuffer; no Blt copy.
+            return Ok(());
+        }
         let result = self
             .gop
             .blt(BltOp::BufferToVideo {
@@ -470,7 +513,7 @@ fn play_video(
     } else {
         1
     };
-    uefi::println!("[v28] frame-threaded decode threads={decode_threads}");
+    uefi::println!("[v29] frame-threaded decode threads={decode_threads}");
     let mut decoder = ThreadedDecoder::with_max_depth(decode_threads, 16);
     for nal in avcc.sps_nals.iter().chain(avcc.pps_nals.iter()) {
         decoder
@@ -492,7 +535,7 @@ fn play_video(
     let mut packet_index = 0usize;
     let mut frame_queue: VecDeque<(Frame, i64)> = VecDeque::new();
     let mut decoder_flushed = false;
-    while frame_queue.len() < 12 && packet_index < video_packets.len() {
+    while frame_queue.len() < 48 && packet_index < video_packets.len() {
         decode_next_packet(
             &mut decoder,
             video_packets[packet_index],
@@ -522,7 +565,7 @@ fn play_video(
     let mut max_late_us = 0;
     let mut cancelled = false;
     while !frame_queue.is_empty() || packet_index < video_packets.len() || !decoder_flushed {
-        while frame_queue.len() < 12 && packet_index < video_packets.len() {
+        while frame_queue.len() < 48 && packet_index < video_packets.len() {
             let decode_t0 = rdtsc();
             decode_next_packet(
                 &mut decoder,

@@ -15,7 +15,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use uefi::boot::{self, EventType, OpenProtocolAttributes, OpenProtocolParams, Tpl};
-use uefi::proto::console::gop::BltPixel;
 use uefi::proto::pi::mp::MpServices;
 
 static GENERATION: AtomicU32 = AtomicU32::new(0);
@@ -34,6 +33,7 @@ pub fn submit(job: Box<dyn FnOnce() + Send>) {
     JOB_QUEUE.lock.store(false, Ordering::Release);
 }
 fn pop_job() -> Option<Box<dyn FnOnce() + Send>> {
+    if JOB_QUEUE.lock.load(Ordering::Acquire) { return None; }
     if JOB_QUEUE.lock.swap(true, Ordering::AcqRel) { return None; }
     let job = unsafe { (*JOB_QUEUE.jobs.get()).pop() };
     JOB_QUEUE.lock.store(false, Ordering::Release);
@@ -53,13 +53,17 @@ static JOB_CHROMA_H: AtomicUsize = AtomicUsize::new(0);
 static JOB_TARGET_W: AtomicUsize = AtomicUsize::new(0);
 static JOB_TARGET_H: AtomicUsize = AtomicUsize::new(0);
 static JOB_YUV422: AtomicBool = AtomicBool::new(false);
+static JOB_DEST_STRIDE: AtomicUsize = AtomicUsize::new(0);
+static JOB_BGR: AtomicBool = AtomicBool::new(true);
 
 pub struct Job {
     pub y: *const u8,
     pub u: *const u8,
     pub v: *const u8,
     pub columns: *const usize,
-    pub pixels: *mut BltPixel,
+    pub pixels: *mut u32,
+    pub dest_stride: usize,
+    pub bgr: bool,
     pub source_w: usize,
     pub source_h: usize,
     pub chroma_w: usize,
@@ -74,7 +78,7 @@ fn process_rows() {
     let u = JOB_U.load(Ordering::Acquire) as *const u8;
     let v = JOB_V.load(Ordering::Acquire) as *const u8;
     let columns = JOB_COLUMNS.load(Ordering::Acquire) as *const usize;
-    let pixels = JOB_PIXELS.load(Ordering::Acquire) as *mut BltPixel;
+    let pixels = JOB_PIXELS.load(Ordering::Acquire) as *mut u32;
     let source_w = JOB_SOURCE_W.load(Ordering::Acquire);
     let source_h = JOB_SOURCE_H.load(Ordering::Acquire);
     let chroma_w = JOB_CHROMA_W.load(Ordering::Acquire);
@@ -82,15 +86,17 @@ fn process_rows() {
     let target_w = JOB_TARGET_W.load(Ordering::Acquire);
     let target_h = JOB_TARGET_H.load(Ordering::Acquire);
     let yuv422 = JOB_YUV422.load(Ordering::Acquire);
+    let dest_stride = JOB_DEST_STRIDE.load(Ordering::Acquire);
+    let bgr = JOB_BGR.load(Ordering::Acquire);
     if target_w == 0 || target_h == 0 {
         return;
     }
     loop {
-        let start = NEXT_ROW.fetch_add(8, Ordering::AcqRel);
+        let start = NEXT_ROW.fetch_add(32, Ordering::AcqRel);
         if start >= target_h {
             break;
         }
-        let end = (start + 8).min(target_h);
+        let end = (start + 32).min(target_h);
         for row in start..end {
             let sy = row * source_h / target_h;
             let chroma_y = if yuv422 {
@@ -102,9 +108,9 @@ fn process_rows() {
             // waits for DONE before touching them again. Rows are claimed
             // exactly once through NEXT_ROW, so writes never overlap.
             unsafe {
-                let out = pixels.add(row * target_w);
+                let out = pixels.add(row * dest_stride);
                 let mut prev_sx = usize::MAX;
-                let mut prev_pixel = BltPixel::new(0, 0, 0);
+                let mut prev_pixel = 0u32;
                 for x in 0..target_w {
                     let sx = *columns.add(x);
                     if sx == prev_sx {
@@ -122,7 +128,11 @@ fn process_rows() {
                     let red = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
                     let green = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
                     let blue = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
-                    prev_pixel = BltPixel::new(red, green, blue);
+                    prev_pixel = if bgr {
+                        u32::from(blue) | u32::from(green) << 8 | u32::from(red) << 16
+                    } else {
+                        u32::from(red) | u32::from(green) << 8 | u32::from(blue) << 16
+                    };
                     *out.add(x) = prev_pixel;
                 }
             }
@@ -134,19 +144,27 @@ extern "efiapi" fn worker(_arg: *mut c_void) {
     crate::enable_sse_avx();
     STARTED.fetch_add(1, Ordering::AcqRel);
     let mut seen = 0u32;
+    let mut idle = 0u32;
     loop {
         let generation = GENERATION.load(Ordering::Acquire);
         if generation == seen {
             if STOP.load(Ordering::Acquire) {
                 return;
             }
-            if let Some(job) = pop_job() {
-                job();
-                continue;
+            // Back off: checking the job lock every spin from 15 APs
+            // contends with the BSP. Poll it every 256 pauses.
+            idle = idle.wrapping_add(1);
+            if idle % 256 == 0 {
+                if let Some(job) = pop_job() {
+                    idle = 0;
+                    job();
+                    continue;
+                }
             }
             core::hint::spin_loop();
             continue;
         }
+        idle = 0;
         seen = generation;
         if STOP.load(Ordering::Acquire) {
             return;
@@ -194,8 +212,6 @@ impl Workers {
                 status: format!("only {} enabled processor(s)", count.enabled),
             };
         }
-        // Plain event (type 0): NOTIFY_WAIT with a NULL notify function is
-        // INVALID_PARAMETER per UEFI spec (v27 bug, cores=1 workers=0).
         // Non-blocking StartupAllAPs: WaitEvent is signalled when every AP
         // returns, i.e. after stop(). Blocking mode would wait forever on
         // persistent spin workers.
@@ -228,8 +244,7 @@ impl Workers {
         }
     }
 
-    /// Publish a conversion job, help process it on the BSP, wait for APs.
-    pub fn run(&self, job: &Job) {
+    fn publish(job: &Job) {
         JOB_Y.store(job.y as usize, Ordering::Release);
         JOB_U.store(job.u as usize, Ordering::Release);
         JOB_V.store(job.v as usize, Ordering::Release);
@@ -242,13 +257,28 @@ impl Workers {
         JOB_TARGET_W.store(job.target_w, Ordering::Release);
         JOB_TARGET_H.store(job.target_h, Ordering::Release);
         JOB_YUV422.store(job.yuv422, Ordering::Release);
+        JOB_DEST_STRIDE.store(job.dest_stride, Ordering::Release);
+        JOB_BGR.store(job.bgr, Ordering::Release);
         NEXT_ROW.store(0, Ordering::Release);
+    }
+
+    /// Publish a conversion job, help process it on the BSP, wait for APs.
+    pub fn run(&self, job: &Job) {
+        Self::publish(job);
         DONE.store(0, Ordering::Release);
         GENERATION.fetch_add(1, Ordering::AcqRel);
         process_rows();
         while (DONE.load(Ordering::Acquire) as usize) < self.count {
             core::hint::spin_loop();
         }
+    }
+
+    /// Convert on the BSP only. v28 measured parallel conversion slower
+    /// than v27 single-core (9.4ms vs 6ms/frame): 15 APs spinning on the
+    /// generation counter and job lock thrash cache/memory bandwidth.
+    pub fn run_local(&self, job: &Job) {
+        Self::publish(job);
+        process_rows();
     }
 
     pub fn stop(&self) {
