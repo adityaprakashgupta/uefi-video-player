@@ -20,23 +20,20 @@ mod neon;
 mod portable;
 #[allow(dead_code)]
 pub(crate) mod scalar;
-#[cfg(all(target_arch = "x86_64", not(target_os = "uefi"), not(feature = "portable-simd")))]
+#[cfg(all(target_arch = "x86_64", not(feature = "portable-simd")))]
 mod x86;
 
 #[cfg(all(target_arch = "aarch64", not(feature = "portable-simd")))]
 pub use neon::*;
 #[cfg(feature = "portable-simd")]
 pub use portable::*;
-#[cfg(any(
-    target_os = "uefi",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "x86_64",
-        feature = "portable-simd"
-    ))
-))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    feature = "portable-simd"
+)))]
 pub use scalar::*;
-#[cfg(all(target_arch = "x86_64", not(target_os = "uefi"), not(feature = "portable-simd")))]
+#[cfg(all(target_arch = "x86_64", not(feature = "portable-simd")))]
 pub use x86::*;
 
 #[cfg(test)]

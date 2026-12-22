@@ -8,6 +8,7 @@ mod audio;
 mod container;
 mod hda;
 mod media;
+mod mp;
 mod presentation;
 
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
@@ -43,11 +44,11 @@ const VIDEO_PATHS: &[&CStr16] = &[
 
 #[entry]
 fn main() -> Status {
-    enable_sse();
+    let simd_mode = enable_sse_avx();
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v23");
+    uefi::println!("UEFI Video Player - BUILD v24 SIMD+MP ({simd_mode})");
     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
@@ -62,11 +63,11 @@ fn main() -> Status {
     }
 }
 
-/// The audio/H.264 crates are built with SSE2 enabled. Most x86_64 UEFI
-/// firmware already enables it, but do so explicitly before any float code.
-fn enable_sse() {
-    // SAFETY: ring-0 UEFI application; setting CR0.MP, clearing CR0.EM, and
-    // setting CR4.OSFXSR | CR4.OSXMMEXCPT is the standard SSE enable sequence.
+/// The audio/H.264 crates are built with SSE/AVX enabled. Enable SSE, then
+/// OSXSAVE + XCR0 YMM state when CPUID says AVX is present. Returns the
+/// SIMD level name for diagnostics. Safe to call on every AP as well.
+pub(crate) fn enable_sse_avx() -> &'static str {
+    // SAFETY: ring-0 UEFI application; CR0/CR4/XCR0 sequence is standard.
     unsafe {
         asm!(
             "mov rax, cr0",
@@ -79,6 +80,32 @@ fn enable_sse() {
             out("rax") _,
             options(nostack)
         );
+        let leaf1 = core::arch::x86_64::__cpuid(1);
+        let osxsave = leaf1.ecx & (1 << 27) != 0;
+        let avx = leaf1.ecx & (1 << 28) != 0;
+        let ssse3 = leaf1.ecx & (1 << 9) != 0;
+        if osxsave && avx {
+            asm!(
+                "mov rax, cr4",
+                "or rax, 0x40000",
+                "mov cr4, rax",
+                out("rax") _,
+                options(nostack)
+            );
+            let (mut lo, mut hi): (u32, u32);
+            asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nostack));
+            lo |= 0x7;
+            asm!("xsetbv", in("ecx") 0u32, in("eax") lo, in("edx") hi, options(nostack));
+            let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
+            if leaf7.ebx & (1 << 5) != 0 {
+                return "AVX2";
+            }
+            return "AVX";
+        }
+        if ssse3 {
+            return "SSSE3";
+        }
+        "SSE2"
     }
 }
 
@@ -138,7 +165,7 @@ fn run() -> Result<(), String> {
         }
     };
     let mut report = format!(
-        "\n--- BUILD v23 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- BUILD v24 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
         media.duration_us,
         media.description,
         pcm.len()
@@ -175,7 +202,7 @@ fn run() -> Result<(), String> {
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
     if logging {
-        uefi::println!("Playback diagnostics saved to HDA23.LOG");
+        uefi::println!("Playback diagnostics saved to HDA24.LOG");
     }
     uefi::println!("Starting playback in 8 seconds. Esc stops playback.");
     boot::stall(Duration::from_secs(8));
@@ -194,12 +221,12 @@ fn run() -> Result<(), String> {
 // The supplied USB log file opts in. Never create files or scan other volumes
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
-    const HEADER: &[u8] = b"UEFI-VIDEO-HDA23";
+    const HEADER: &[u8] = b"UEFI-VIDEO-HDA24";
     let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
-            cstr16!("HDA23.LOG"),
+            cstr16!("HDA24.LOG"),
             FileMode::ReadWrite,
             FileAttribute::empty(),
         )
@@ -278,10 +305,14 @@ struct Renderer {
     source_height: usize,
     columns: Vec<usize>,
     pixels: Vec<BltPixel>,
+    workers: mp::Workers,
+    ticks_per_second: u64,
+    convert_us: u64,
+    blit_us: u64,
 }
 
 impl Renderer {
-    fn new() -> Result<Self, String> {
+    fn new(ticks_per_second: u64) -> Result<Self, String> {
         let handle = boot::get_handle_for_protocol::<GraphicsOutput>()
             .map_err(|error| format!("Graphics Output Protocol not found: {error:?}"))?;
         let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle)
@@ -307,6 +338,10 @@ impl Renderer {
             source_height: 0,
             columns: Vec::new(),
             pixels: Vec::new(),
+            workers: mp::Workers::start(),
+            ticks_per_second,
+            convert_us: 0,
+            blit_us: 0,
         })
     }
 
@@ -341,36 +376,35 @@ impl Renderer {
         }
         let chroma_width = frame.chroma_width() as usize;
         let chroma_height = frame.chroma_height() as usize;
-        presentation::scale(
-            &mut self.pixels,
-            &self.columns,
-            source_height,
-            |source_x, source_y| {
-                let chroma_y = match frame.chroma_format {
-                    ChromaFormat::Yuv420 => (source_y / 2).min(chroma_height.saturating_sub(1)),
-                    ChromaFormat::Yuv422 => source_y.min(chroma_height.saturating_sub(1)),
-                };
-                let chroma_x = (source_x / 2).min(chroma_width.saturating_sub(1));
-                let y = i32::from(frame.y[source_y * source_width + source_x]);
-                let u = i32::from(frame.u[chroma_y * chroma_width + chroma_x]);
-                let v = i32::from(frame.v[chroma_y * chroma_width + chroma_x]);
-                let c = y - 16;
-                let d = u - 128;
-                let e = v - 128;
-                let red = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
-                let green = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
-                let blue = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
-                BltPixel::new(red, green, blue)
-            },
-        );
-        self.gop
+        let t0 = rdtsc();
+        self.workers.run(&mp::Job {
+            y: frame.y.as_ptr(),
+            u: frame.u.as_ptr(),
+            v: frame.v.as_ptr(),
+            columns: self.columns.as_ptr(),
+            pixels: self.pixels.as_mut_ptr(),
+            source_w: source_width,
+            source_h: source_height,
+            chroma_w: chroma_width,
+            chroma_h: chroma_height,
+            target_w: self.target_width,
+            target_h: self.target_height,
+            yuv422: matches!(frame.chroma_format, ChromaFormat::Yuv422),
+        });
+        let t1 = rdtsc();
+        self.convert_us += t1.saturating_sub(t0).saturating_mul(1_000_000) / self.ticks_per_second;
+        let result = self
+            .gop
             .blt(BltOp::BufferToVideo {
                 buffer: &self.pixels,
                 src: BltRegion::Full,
                 dest: (self.offset_x, self.offset_y),
                 dims: (self.target_width, self.target_height),
             })
-            .map_err(|error| format!("GOP blit failed: {error:?}"))
+            .map_err(|error| format!("GOP blit failed: {error:?}"));
+        let t2 = rdtsc();
+        self.blit_us += t2.saturating_sub(t1).saturating_mul(1_000_000) / self.ticks_per_second;
+        result
     }
 }
 
@@ -437,7 +471,9 @@ fn play_video(
     if video_packets.is_empty() {
         return Err(String::from("container has no video packets"));
     }
-    let mut renderer = Renderer::new()?;
+    let mut clock = Clock::calibrate();
+    let mut renderer = Renderer::new(clock.ticks_per_second)?;
+    let mut decode_us: u64 = 0;
     let mut keyboard = boot::get_handle_for_protocol::<Input>()
         .ok()
         .and_then(|handle| boot::open_protocol_exclusive::<Input>(handle).ok());
@@ -463,7 +499,6 @@ fn play_video(
         return Err(String::from("rust_h264 produced no frames"));
     }
     let first_pts_us = frame_queue.front().map(|(_, pts)| *pts).unwrap_or(0);
-    let mut clock = Clock::calibrate();
     if let Some(device) = audio_device.as_deref_mut() {
         device.start();
     }
@@ -476,12 +511,15 @@ fn play_video(
     let mut cancelled = false;
     while !frame_queue.is_empty() || packet_index < video_packets.len() || !decoder_flushed {
         while frame_queue.len() < 12 && packet_index < video_packets.len() {
+            let decode_t0 = rdtsc();
             decode_next_packet(
                 &mut decoder,
                 video_packets[packet_index],
                 avcc.length_size,
                 &mut frame_queue,
             )?;
+            decode_us += rdtsc().saturating_sub(decode_t0).saturating_mul(1_000_000)
+                / clock.ticks_per_second;
             packet_index += 1;
             if let Some(device) = audio_device.as_deref_mut() {
                 device.pump();
@@ -524,8 +562,10 @@ fn play_video(
         if let Some(source) = log {
             if now >= next_log_us {
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={}\n",
-                    frame.width, frame.height, now / 1000, target_us / 1000, max_late_us / 1000
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={}\n",
+                    frame.width, frame.height, now / 1000, target_us / 1000, max_late_us / 1000,
+                    renderer.workers.total_cores, renderer.workers.count,
+                    decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000
                 );
                 if append_audio_log(source, &line).is_none() {
                     log = None;
@@ -550,12 +590,15 @@ fn play_video(
         let _ = append_audio_log(
             source,
             &format!(
-                "{outcome} elapsed_ms={} rendered={rendered} skipped={skipped} max_late_ms={}\n",
+                "{outcome} elapsed_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={}\n",
                 clock.elapsed_us() / 1000,
-                max_late_us / 1000
+                max_late_us / 1000,
+                renderer.workers.total_cores, renderer.workers.count,
+                decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000
             ),
         );
     }
+    renderer.workers.stop();
     uefi::println!("Playback finished: {rendered} frames rendered, {skipped} skipped.");
     boot::stall(Duration::from_secs(3));
     Ok(())
