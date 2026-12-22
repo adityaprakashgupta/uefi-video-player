@@ -71,6 +71,84 @@ fn main() {
     let len = file.metadata().unwrap().len();
     let mut source = FileSource { file, len };
     let name = std::path::Path::new(&path).file_name().unwrap().to_string_lossy();
+    if std::env::var("LAZY_CHECK").is_ok() {
+        // Lazy MKV index: initial segment must be small, the
+        // background walk must reproduce the full index exactly,
+        // and a cue seek must land on a keyframe at/before the
+        // target with packets covering past it.
+        let packet_hash = |media: &media::Media| {
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for packet in &media.packets {
+                fnv(&mut hash, &[packet.kind as u8, packet.keyframe as u8]);
+                fnv(&mut hash, &packet.pts_us.to_le_bytes());
+                fnv(&mut hash, &packet.offset.to_le_bytes());
+                fnv(&mut hash, &packet.len.to_le_bytes());
+            }
+            hash
+        };
+        let (mut media, indexer) = container::demux_lazy(&mut source, &name).unwrap();
+        let mut indexer = indexer.expect("MKV must return a lazy indexer");
+        println!(
+            "lazy initial packets={} reads={} read_bytes={} cues={} duration_us={} done={}",
+            media.packets.len(),
+            media.index_reads,
+            media.index_read_bytes,
+            indexer.cues(),
+            media.duration_us,
+            indexer.is_done()
+        );
+        assert!(!indexer.is_done(), "long file must not index fully at open");
+        assert!(media.duration_us > 500_000_000, "duration must come from Info");
+        while !indexer.is_done() {
+            indexer.extend(&mut media, &mut source, 64).unwrap();
+        }
+        let lazy_hash = packet_hash(&media);
+        println!(
+            "lazy complete packets={} reads={} hash={:016x}",
+            media.packets.len(),
+            media.index_reads,
+            lazy_hash
+        );
+        // Cue seek far into the file, then back near the start.
+        for target_us in [500_000_000u64, 30_000_000] {
+            assert!(
+                indexer.seek_segment(&mut media, &mut source, target_us).unwrap(),
+                "cue seek to {target_us} must succeed"
+            );
+            let key_pts = media
+                .packets
+                .iter()
+                .filter(|p| p.kind == media::PacketKind::Video && p.keyframe)
+                .map(|p| p.pts_us)
+                .filter(|&pts| pts <= target_us as i64)
+                .max()
+                .expect("segment must contain a keyframe at/before target");
+            assert!(
+                indexer.indexed_end_pts_us() >= target_us as i64 + 10_000_000,
+                "segment must cover past the target"
+            );
+            println!(
+                "lazy seek target_us={} segment_start_us={} key_pts_us={} packets={} indexed_end_us={}",
+                target_us,
+                indexer.segment_start_pts_us(),
+                key_pts,
+                media.packets.len(),
+                indexer.indexed_end_pts_us()
+            );
+        }
+        let file = std::fs::File::open(&path).unwrap();
+        let mut source = FileSource { file, len };
+        let full = container::demux(&mut source, &name).unwrap();
+        println!(
+            "full packets={} reads={} hash={:016x}",
+            full.packets.len(),
+            full.index_reads,
+            packet_hash(&full)
+        );
+        assert_eq!(lazy_hash, packet_hash(&full), "lazy walk must match full index");
+        println!("lazy check OK");
+        return;
+    }
     let media = container::demux(&mut source, &name).unwrap();
     println!(
         "{} file_bytes={} packets={} video_packets={} audio_packets={} index_bytes={} duration_us={} rss_kib={}",
@@ -88,14 +166,14 @@ fn main() {
     // consumes it like the DMA refill does, hashing every frame.
     // Peak PCM in RAM is the ring, whatever the duration.
     let ring = audio::PcmRing::new();
-    match audio::AudioProducer::new(&media, ring.clone()) {
+    match audio::AudioProducer::new(&media, ring.clone(), true) {
         Ok(Some(mut producer)) => {
             let seek_us: u64 = std::env::var("AUDIO_SEEK_US")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             if seek_us > 0 {
-                producer.seek(&media, seek_us).unwrap();
+                producer.seek(&media, seek_us, true).unwrap();
             }
             let mut hash: u64 = 0xcbf29ce484222325;
             let mut frames: u64 = 0;
@@ -104,7 +182,7 @@ fn main() {
             let mut chunk = vec![0i16; 4096 * 2];
             loop {
                 producer
-                    .fill_until(&media, &mut source, consumed + 48_000 * 4)
+                    .fill_until(&media, &mut source, consumed + 48_000 * 4, true)
                     .unwrap();
                 let end = ring.end_frame();
                 if end <= consumed {
@@ -113,7 +191,7 @@ fn main() {
                     }
                     // Decoder priming produced nothing yet; ask for more.
                     producer
-                        .fill_until(&media, &mut source, end + 48_000 * 4)
+                        .fill_until(&media, &mut source, end + 48_000 * 4, true)
                         .unwrap();
                     if ring.end_frame() <= consumed {
                         break;

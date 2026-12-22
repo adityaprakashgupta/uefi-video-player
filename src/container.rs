@@ -13,16 +13,38 @@ use crate::media::{AudioCodec, Media, Packet, PacketKind, PacketSource, VideoCod
 /// Packet payloads stay on disk and are read on demand during
 /// playback, so file size no longer bounds memory.
 pub fn demux(source: &mut dyn PacketSource, filename: &str) -> Result<Media, String> {
+    let (mut media, indexer) = demux_lazy(source, filename)?;
+    if let Some(mut indexer) = indexer {
+        indexer.extend_all(&mut media, source)?;
+    }
+    Ok(media)
+}
+
+/// Like [`demux`], but a Matroska file is only indexed far enough
+/// to start playback (tracks, the Cues the SeekHead points at, and
+/// the first seconds of packets). The returned [`MkvIndexer`]
+/// keeps walking the file in small budgets while playback runs,
+/// and jumps straight to a far seek target through the Cues, the
+/// way VLC starts a multi-hour movie instantly instead of
+/// scanning every Block header first (466k packets and ~300k
+/// small reads on the 163-minute test movie, ~10 s before the
+/// first frame). MP4 (moov sample tables) and AVI return no
+/// indexer and are indexed in full, as before.
+pub fn demux_lazy(
+    source: &mut dyn PacketSource,
+    filename: &str,
+) -> Result<(Media, Option<MkvIndexer>), String> {
     let lower = filename.to_ascii_lowercase();
     let mut magic = [0u8; 12];
     let read = source.read_at(0, &mut magic)?;
     let magic = &magic[..read];
     if lower.ends_with(".avi") || magic.starts_with(b"RIFF") {
-        demux_avi(source)
+        Ok((demux_avi(source)?, None))
     } else if lower.ends_with(".mkv") || lower.ends_with(".webm") || magic.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
-        demux_mkv(source)
+        let (media, indexer) = MkvIndexer::open(source)?;
+        Ok((media, Some(indexer)))
     } else {
-        demux_mp4(source)
+        Ok((demux_mp4(source)?, None))
     }
 }
 
@@ -342,8 +364,7 @@ fn reconstruct_avcc(avcc: &shiguredo_mp4::boxes::AvccBox) -> Vec<u8> {
 /// indexing, so the window never goes stale; a demand outside it
 /// simply refills it at the new offset, which keeps the reader's
 /// Cues side-read and any seek working unchanged.
-struct NeedCache<'a> {
-    source: &'a mut dyn PacketSource,
+struct HeaderWindow {
     window: Vec<u8>,
     start: u64,
     valid: usize,
@@ -357,10 +378,9 @@ const NEED_WINDOW_BYTES: usize = 512;
 /// `min(payload_len, BLOCK_PREFIX_CAP)`.
 const BLOCK_PREFIX_CAP: u64 = 64 * 1024;
 
-impl NeedCache<'_> {
-    fn new(source: &mut dyn PacketSource) -> NeedCache<'_> {
-        NeedCache {
-            source,
+impl HeaderWindow {
+    fn new() -> HeaderWindow {
+        HeaderWindow {
             window: Vec::new(),
             start: 0,
             valid: 0,
@@ -369,25 +389,20 @@ impl NeedCache<'_> {
         }
     }
 
-    fn len(&self) -> u64 {
-        self.source.len()
-    }
-
     /// Refill the window at `offset`, reading up to a full window
     /// or to end of file, whichever comes first.
-    fn refill(&mut self, offset: u64) -> Result<(), String> {
+    fn refill(&mut self, source: &mut dyn PacketSource, offset: u64) -> Result<(), String> {
         if self.window.len() < NEED_WINDOW_BYTES {
             self.window.resize(NEED_WINDOW_BYTES, 0);
         }
         self.start = offset;
         self.valid = 0;
-        while self.valid < NEED_WINDOW_BYTES && offset + self.valid as u64 <= self.len() {
-            if offset + self.valid as u64 == self.len() {
+        while self.valid < NEED_WINDOW_BYTES && offset + self.valid as u64 <= source.len() {
+            if offset + self.valid as u64 == source.len() {
                 break;
             }
-            let read = self
-                .source
-                .read_at(offset + self.valid as u64, &mut self.window[self.valid..])?;
+            let read =
+                source.read_at(offset + self.valid as u64, &mut self.window[self.valid..])?;
             if read == 0 {
                 break;
             }
@@ -402,9 +417,9 @@ impl NeedCache<'_> {
     /// `offset` lies outside it. The slice is short only at end
     /// of file or when the window ends first; callers that need
     /// an exact length use `fill`.
-    fn peek(&mut self, offset: u64) -> Result<&[u8], String> {
+    fn peek(&mut self, source: &mut dyn PacketSource, offset: u64) -> Result<&[u8], String> {
         if offset < self.start || offset >= self.start + self.valid as u64 {
-            self.refill(offset)?;
+            self.refill(source, offset)?;
         }
         let from = (offset - self.start) as usize;
         Ok(&self.window[from..self.valid])
@@ -413,11 +428,11 @@ impl NeedCache<'_> {
     /// Fill `out` with exactly `len` bytes at `offset`, from the
     /// window when it fits and directly from the source when it
     /// does not.
-    fn fill(&mut self, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    fn fill(&mut self, source: &mut dyn PacketSource, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<(), String> {
         if len > NEED_WINDOW_BYTES {
             self.reads += 1;
             self.bytes += len as u64;
-            return self.source.read_range_into(offset, len, out);
+            return source.read_range_into(offset, len, out);
         }
         if offset < self.start || offset + len as u64 > self.start + self.valid as u64 {
             // Not covered. Refill at the demand itself so the
@@ -425,10 +440,10 @@ impl NeedCache<'_> {
             // land in the same window. At end of file the refill
             // stays short and the demand is truncated, mirroring
             // the caller's available-bytes clamp.
-            if offset + len as u64 <= self.len() {
-                self.refill(offset)?;
+            if offset + len as u64 <= source.len() {
+                self.refill(source, offset)?;
             } else if offset < self.start || offset >= self.start + self.valid as u64 {
-                self.refill(offset)?;
+                self.refill(source, offset)?;
             }
         }
         let from = (offset - self.start) as usize;
@@ -538,59 +553,296 @@ fn block_header_len(bytes: &[u8]) -> Option<usize> {
     (pos <= bytes.len()).then_some(pos)
 }
 
-fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
-    let limits = Limits::for_file_pipeline(broadcast_core::Profile::Device);
-    let mut reader = Reader::new(
-        Source::Seekable { len: source.len() },
-        Mode::Permissive,
-        limits,
-    );
-    let mut cache = NeedCache::new(source);
-    // What the reader's next demand is expected to be, tracked
-    // from the element headers supplied so far. Only a demand
-    // that exactly matches a pending Block payload (offset and
-    // prefix length) is short-supplied; anything unexpected is
-    // supplied in full, so a tracking miss costs speed, never
-    // correctness.
-    #[derive(Clone, Copy)]
-    enum Expect {
-        Header,
-        Body,
-        BlockPayload { offset: u64, payload_len: u64 },
-    }
-    let mut expect = Expect::Header;
+#[derive(Clone)]
+struct MkvTrack {
+    number: u64,
+    codec_id: String,
+    codec_private: Vec<u8>,
+    default_duration_ns: Option<u64>,
+    channels: Option<u64>,
+    sampling_frequency: Option<f64>,
+}
 
-    #[derive(Clone)]
-    struct Track {
-        number: u64,
-        codec_id: String,
-        codec_private: Vec<u8>,
-        default_duration_ns: Option<u64>,
-        channels: Option<u64>,
-        sampling_frequency: Option<f64>,
-    }
-    #[derive(Clone)]
-    struct RawPacket {
-        track: u64,
-        pts_us: i64,
-        duration_us: u64,
-        offset: u64,
-        len: u32,
-        keyframe: bool,
+#[derive(Clone)]
+struct MkvRawPacket {
+    track: u64,
+    pts_us: i64,
+    duration_us: u64,
+    offset: u64,
+    len: u32,
+    keyframe: bool,
+}
+
+/// What the reader's next demand is expected to be, tracked from
+/// the element headers supplied so far. Only a demand that exactly
+/// matches a pending Block payload (offset and prefix length) is
+/// short-supplied; anything unexpected is supplied in full, so a
+/// tracking miss costs speed, never correctness.
+#[derive(Clone, Copy)]
+enum Expect {
+    Header,
+    Body,
+    BlockPayload { offset: u64, payload_len: u64 },
+}
+
+/// Resumable Matroska indexer. `open` walks only until the tracks
+/// are known, the Cues (side-read through the SeekHead, when the
+/// file has one) are loaded, and the first seconds of packets are
+/// indexed, so playback and the start beep begin immediately even
+/// on a multi-hour movie. `extend` then keeps walking in small
+/// budgets from the playback loop (the AP cores cannot call Boot
+/// Services to read the file, so the BSP interleaves indexing
+/// between frames while decode runs on the workers), and
+/// `seek_segment` jumps the walk through the Cues to a far seek
+/// target instead of scanning everything in between.
+///
+/// The packet index always holds one contiguous segment of the
+/// file: the prefix from the start, or the segment a cue seek
+/// landed in. A seek outside the segment replaces it, exactly
+/// like VLC discarding its read position; the background walk
+/// then re-extends from there.
+pub struct MkvIndexer {
+    reader: Reader,
+    expect: Expect,
+    window: HeaderWindow,
+    /// Reused supply buffer. Block prefixes are short-supplied
+    /// with their header and lace table only (see HeaderWindow),
+    /// so this stays header-sized except for master element
+    /// bodies (Info/Tracks/Cues).
+    supply: Vec<u8>,
+    tracks: Vec<MkvTrack>,
+    selected: bool,
+    video_track: Option<u64>,
+    audio_track: Option<u64>,
+    /// Blocks seen before the Tracks element named the codecs.
+    pending: Vec<MkvRawPacket>,
+    done: bool,
+    cues: usize,
+    info_duration_us: u64,
+    first_pts_us: Option<i64>,
+    max_pts_us: i64,
+    segment_start_pts_us: i64,
+}
+
+/// Seconds of packets indexed before playback starts. Enough for
+/// the audio prefill and the first frames many times over, at
+/// roughly a thousand header reads on a movie instead of 300k.
+const INITIAL_INDEX_US: i64 = 20_000_000;
+/// Cap on one supplied element body. Turns a corrupt element
+/// size into an error instead of a whole-file load.
+const MAX_SUPPLY_BYTES: u64 = 64 * 1024 * 1024;
+
+impl MkvIndexer {
+    fn open(source: &mut dyn PacketSource) -> Result<(Media, MkvIndexer), String> {
+        let limits = Limits::for_file_pipeline(broadcast_core::Profile::Device);
+        let mut indexer = MkvIndexer {
+            reader: Reader::new(
+                Source::Seekable { len: source.len() },
+                Mode::Permissive,
+                limits,
+            ),
+            expect: Expect::Header,
+            window: HeaderWindow::new(),
+            supply: Vec::new(),
+            tracks: Vec::new(),
+            selected: false,
+            video_track: None,
+            audio_track: None,
+            pending: Vec::new(),
+            done: false,
+            cues: 0,
+            info_duration_us: 0,
+            first_pts_us: None,
+            max_pts_us: i64::MIN,
+            segment_start_pts_us: 0,
+        };
+        // Placeholder codec until the Tracks element is read;
+        // select_tracks replaces it before open returns.
+        let mut media = Media {
+            video_codec: VideoCodec::Vp9,
+            audio_codec: None,
+            packets: Vec::new(),
+            duration_us: 0,
+            description: String::from("MKV"),
+            index_reads: 0,
+            index_read_bytes: 0,
+        };
+        loop {
+            if indexer.done {
+                break;
+            }
+            if indexer.selected
+                && (media.packets.len() >= 30_000
+                    || indexer.max_pts_us - indexer.first_pts_us.unwrap_or(0)
+                        >= INITIAL_INDEX_US)
+            {
+                break;
+            }
+            indexer.step(&mut media, source)?;
+        }
+        if !indexer.selected {
+            // Walk ended (or errored out above) without tracks:
+            // run selection so the error names the real problem.
+            indexer.select_tracks(&mut media)?;
+        }
+        indexer.sync_media(&mut media);
+        Ok((media, indexer))
     }
 
-    let mut tracks: Vec<Track> = Vec::new();
-    let mut raw_packets = Vec::new();
-    // Reused supply buffer. Block prefixes are short-supplied
-    // with their header and lace table only (see NeedCache), so
-    // this stays header-sized except for master element bodies
-    // (Info/Tracks/Cues). The cap turns a corrupt element size
-    // into an error instead of a whole-file load.
-    const MAX_SUPPLY_BYTES: u64 = 64 * 1024 * 1024;
-    let mut supply: Vec<u8> = Vec::new();
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
 
-    loop {
-        match reader
+    pub fn cues(&self) -> usize {
+        self.cues
+    }
+
+    /// Latest packet PTS indexed in the current segment.
+    pub fn indexed_end_pts_us(&self) -> i64 {
+        self.max_pts_us
+    }
+
+    /// PTS the current segment starts at (0 for the prefix).
+    pub fn segment_start_pts_us(&self) -> i64 {
+        self.segment_start_pts_us
+    }
+
+    fn sync_media(&self, media: &mut Media) {
+        media.index_reads = self.window.reads;
+        media.index_read_bytes = self.window.bytes;
+        let indexed_end = self.max_pts_us.max(0) as u64;
+        media.duration_us = media.duration_us.max(self.info_duration_us).max(indexed_end);
+    }
+
+    /// Walk at most `max_blocks` more Blocks. Returns true when
+    /// the whole file has been indexed.
+    pub fn extend(
+        &mut self,
+        media: &mut Media,
+        source: &mut dyn PacketSource,
+        max_blocks: usize,
+    ) -> Result<bool, String> {
+        let mut blocks = 0usize;
+        // Needs and metadata steps outnumber Blocks; cap total
+        // steps too so a pathological file cannot spin here.
+        let mut steps = 0usize;
+        while !self.done && blocks < max_blocks && steps < max_blocks * 4 + 1024 {
+            if self.step(media, source)? {
+                blocks += 1;
+            }
+            steps += 1;
+        }
+        self.sync_media(media);
+        Ok(self.done)
+    }
+
+    /// Walk until packets cover `target_us` (or the file ends).
+    pub fn extend_until_pts(
+        &mut self,
+        media: &mut Media,
+        source: &mut dyn PacketSource,
+        target_us: i64,
+    ) -> Result<bool, String> {
+        while !self.done && self.max_pts_us < target_us {
+            let before = media.packets.len();
+            self.extend(media, source, 512)?;
+            if media.packets.len() == before && !self.done {
+                // No selected packets in a whole chunk (subtitle
+                // stretch, say): keep going, the step cap in
+                // extend already bounds each call, but avoid an
+                // unbounded loop on a file that yields nothing.
+                if self.max_pts_us >= target_us {
+                    break;
+                }
+            }
+        }
+        Ok(self.done)
+    }
+
+    pub fn extend_all(
+        &mut self,
+        media: &mut Media,
+        source: &mut dyn PacketSource,
+    ) -> Result<(), String> {
+        while !self.done {
+            self.extend(media, source, 8192)?;
+        }
+        media.finish();
+        self.sync_media(media);
+        Ok(())
+    }
+
+    /// Jump the walk to the last cue point (or indexed Cluster)
+    /// at or before `target_us`, replacing the indexed segment
+    /// with the one starting there, then index a few seconds
+    /// past the target so decode and audio can restart at once.
+    /// Returns false when the file has no usable index for the
+    /// target; the caller then extends sequentially instead.
+    pub fn seek_segment(
+        &mut self,
+        media: &mut Media,
+        source: &mut dyn PacketSource,
+        target_us: u64,
+    ) -> Result<bool, String> {
+        let Some(video_track) = self.video_track else {
+            return Ok(false);
+        };
+        let scale_ns = self.reader.timestamp_scale_ns().max(1);
+        let ticks = i64::try_from(target_us.saturating_mul(1_000) / scale_ns)
+            .unwrap_or(i64::MAX);
+        let Ok(outcome) = self.reader.seek_to(video_track, ticks) else {
+            return Ok(false);
+        };
+        media.packets.clear();
+        self.pending.clear();
+        self.done = false;
+        self.expect = Expect::Header;
+        self.first_pts_us = None;
+        self.max_pts_us = i64::MIN;
+        self.segment_start_pts_us = outcome
+            .timestamp
+            .saturating_mul(i64::try_from(scale_ns).unwrap_or(1_000_000))
+            / 1_000;
+        self.extend_until_pts(
+            media,
+            source,
+            i64::try_from(target_us).unwrap_or(i64::MAX).saturating_add(15_000_000),
+        )?;
+        Ok(true)
+    }
+
+    fn push_packet(&mut self, media: &mut Media, packet: MkvRawPacket) {
+        if !self.selected {
+            self.pending.push(packet);
+            return;
+        }
+        let kind = if Some(packet.track) == self.video_track {
+            PacketKind::Video
+        } else if Some(packet.track) == self.audio_track {
+            PacketKind::Audio
+        } else {
+            return;
+        };
+        self.first_pts_us.get_or_insert(packet.pts_us);
+        self.max_pts_us = self.max_pts_us.max(packet.pts_us);
+        media.packets.push(Packet {
+            kind,
+            keyframe: packet.keyframe,
+            pts_us: packet.pts_us,
+            duration_us: packet.duration_us.min(u64::from(u32::MAX)) as u32,
+            offset: packet.offset,
+            len: packet.len,
+        });
+    }
+
+    /// One reader step. Returns true when it produced a Block.
+    fn step(
+        &mut self,
+        media: &mut Media,
+        source: &mut dyn PacketSource,
+    ) -> Result<bool, String> {
+        match self
+            .reader
             .step()
             .map_err(|error| format!("MKV demux failed: {error}"))?
         {
@@ -602,7 +854,7 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
                         range.len()
                     ));
                 }
-                let available = cache.len().saturating_sub(range.offset());
+                let available = source.len().saturating_sub(range.offset());
                 let size = range.len().min(available) as usize;
                 // A Block prefix demand that matches the pending
                 // Block exactly is supplied with just its header
@@ -613,15 +865,16 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
                 // bodies, resync scans) is supplied in full.
                 let mut supply_len = size;
                 let mut next_expect = Expect::Header;
-                match expect {
+                match self.expect {
                     Expect::BlockPayload {
                         offset,
                         payload_len,
                     } if offset == range.offset()
                         && range.len() == payload_len.min(BLOCK_PREFIX_CAP) =>
                     {
-                        if let Some(header_len) = block_header_len(cache.peek(offset)?)
-                            .filter(|&header_len| header_len <= size)
+                        if let Some(header_len) =
+                            block_header_len(self.window.peek(source, offset)?)
+                                .filter(|&header_len| header_len <= size)
                         {
                             supply_len = header_len;
                         }
@@ -636,7 +889,8 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
                         // fill below then serves it from the same
                         // window without another source read.
                         if range.len() <= 12 {
-                            let header = parse_element_header(cache.peek(range.offset())?);
+                            let header =
+                                parse_element_header(self.window.peek(source, range.offset())?);
                             if let Some((id, payload_len, used)) = header {
                                 next_expect = match id {
                                     // Block / SimpleBlock.
@@ -660,30 +914,47 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
                         }
                     }
                 }
-                expect = next_expect;
-                cache.fill(range.offset(), supply_len, &mut supply)?;
-                reader
-                    .supply(range.offset(), &supply)
+                self.expect = next_expect;
+                self.window.fill(source, range.offset(), supply_len, &mut self.supply)?;
+                self.reader
+                    .supply(range.offset(), &self.supply)
                     .map_err(|error| format!("MKV reader supply failed: {error}"))?;
+                Ok(false)
+            }
+            Step::Info { info, .. } => {
+                if let Some(duration_ticks) = info.duration {
+                    let scale_ns = info.timestamp_scale_ns.max(1) as f64;
+                    self.info_duration_us = (duration_ticks * scale_ns / 1_000.0) as u64;
+                }
+                Ok(false)
             }
             Step::Tracks { tracks: found, .. } => {
-                tracks = found
-                    .iter()
-                    .map(|track| Track {
-                        number: track.track_number(),
-                        codec_id: String::from(track.codec_id()),
-                        codec_private: track.codec_private().to_vec(),
-                        default_duration_ns: track.default_duration_ns(),
-                        channels: track.channels(),
-                        sampling_frequency: track.sampling_frequency(),
-                    })
-                    .collect();
+                if !self.selected {
+                    self.tracks = found
+                        .iter()
+                        .map(|track| MkvTrack {
+                            number: track.track_number(),
+                            codec_id: String::from(track.codec_id()),
+                            codec_private: track.codec_private().to_vec(),
+                            default_duration_ns: track.default_duration_ns(),
+                            channels: track.channels(),
+                            sampling_frequency: track.sampling_frequency(),
+                        })
+                        .collect();
+                    self.select_tracks(media)?;
+                }
+                Ok(false)
+            }
+            Step::Cues(cues) => {
+                self.cues = cues.len();
+                Ok(false)
             }
             Step::Block(block) => {
-                if block.frame.offset().saturating_add(block.frame.len()) > cache.len() {
+                if block.frame.offset().saturating_add(block.frame.len()) > source.len() {
                     return Err(String::from("MKV frame lies outside the file"));
                 }
-                let default_duration_us = tracks
+                let default_duration_us = self
+                    .tracks
                     .iter()
                     .find(|track| track.number == block.track)
                     .and_then(|track| track.default_duration_ns)
@@ -691,213 +962,204 @@ fn demux_mkv(source: &mut dyn PacketSource) -> Result<Media, String> {
                     .unwrap_or(0);
                 let base_pts_us =
                     block.timestamp_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64 / 1_000;
-                raw_packets.push(RawPacket {
-                    track: block.track,
-                    // Laced frames share the block timestamp; their
-                    // cadence is the track default duration.
-                    pts_us: base_pts_us
-                        + i64::try_from(block.lace_index).unwrap_or(0)
-                            * i64::try_from(default_duration_us).unwrap_or(0),
-                    duration_us: block
-                        .duration
-                        .map(|duration| duration.saturating_mul(1_000))
-                        .unwrap_or(default_duration_us),
-                    offset: block.frame.offset(),
-                    len: u32::try_from(block.frame.len())
-                        .map_err(|_| String::from("MKV frame is larger than 4 GiB"))?,
-                    keyframe: block.keyframe,
-                });
+                self.push_packet(
+                    media,
+                    MkvRawPacket {
+                        track: block.track,
+                        // Laced frames share the block timestamp; their
+                        // cadence is the track default duration.
+                        pts_us: base_pts_us
+                            + i64::try_from(block.lace_index).unwrap_or(0)
+                                * i64::try_from(default_duration_us).unwrap_or(0),
+                        duration_us: block
+                            .duration
+                            .map(|duration| duration.saturating_mul(1_000))
+                            .unwrap_or(default_duration_us),
+                        offset: block.frame.offset(),
+                        len: u32::try_from(block.frame.len())
+                            .map_err(|_| String::from("MKV frame is larger than 4 GiB"))?,
+                        keyframe: block.keyframe,
+                    },
+                );
+                Ok(true)
             }
-            Step::Done => break,
-            _ => {}
+            Step::Done => {
+                self.done = true;
+                Ok(false)
+            }
+            _ => Ok(false),
         }
     }
 
-    let video = tracks
-        .iter()
-        .find(|track| {
-            track.codec_id == "V_MPEG4/ISO/AVC"
-                || track.codec_id == "V_VP9"
-                || track.codec_id == "V_VP8"
-                || track.codec_id == "V_AV1"
-                || track.codec_id == "V_MPEG2"
-                || track.codec_id == "V_MPEG1"
-                || track.codec_id.starts_with("V_MPEG4/ISO/")
-        })
-        .ok_or_else(|| {
-            String::from(
-                "MKV has no supported video track (H.264, VP9, VP8, AV1, MPEG-2 or MPEG-4 Part 2)",
-            )
-        })?;
-    let video_track = video.number;
-    let (video_codec, video_name) = if video.codec_id == "V_VP9" {
-        (VideoCodec::Vp9, "VP9")
-    } else if video.codec_id == "V_VP8" {
-        (VideoCodec::Vp8, "VP8")
-    } else if video.codec_id == "V_AV1" {
-        // CodecPrivate is an AV1CodecConfigurationRecord: a 4-byte
-        // header followed by the configuration OBUs.
-        let private = &video.codec_private;
-        let config_obus = if private.len() > 4 && private[0] & 0x80 != 0 {
-            private[4..].to_vec()
-        } else {
-            private.clone()
-        };
-        (VideoCodec::Av1 { config_obus }, "AV1")
-    } else if video.codec_id == "V_MPEG2" || video.codec_id == "V_MPEG1" {
-        (
-            VideoCodec::Mpeg2 {
-                config: video.codec_private.clone(),
-            },
-            "MPEG-2",
-        )
-    } else if video.codec_id.starts_with("V_MPEG4/ISO/") && video.codec_id != "V_MPEG4/ISO/AVC" {
-        (
-            VideoCodec::Mpeg4 {
-                config: video.codec_private.clone(),
-            },
-            "MPEG-4",
-        )
-    } else {
-        let avcc = video.codec_private.clone();
-        if avcc.is_empty() {
-            return Err(String::from("MKV H.264 track has no avcC CodecPrivate"));
-        }
-        (VideoCodec::H264 { avcc }, "H.264")
-    };
-
-    let mut audio_track = None;
-    let mut audio_codec = None;
-    let mut description = format!("MKV: {video_name}");
-    for track in &tracks {
-        if track.number == video_track || audio_track.is_some() {
-            continue;
-        }
-        let codec = match track.codec_id.as_str() {
-            "A_MPEG/L3" => Some(AudioCodec::Mp3),
-            // A_AAC, A_AAC/MPEG2/LC, A_AAC/MPEG4/LC/SBR and friends.
-            // CodecPrivate holds the AudioSpecificConfig.
-            codec if codec == "A_AAC" || codec.starts_with("A_AAC/") => {
-                if track.codec_private.len() >= 2 {
-                    Some(AudioCodec::Aac {
-                        extra_data: track.codec_private.clone(),
-                    })
-                } else {
-                    Some(AudioCodec::Unsupported(String::from(
-                        "MKV AAC track has no AudioSpecificConfig",
-                    )))
-                }
-            }
-            "A_AC3" => Some(AudioCodec::Ac3),
-            "A_DTS" => Some(AudioCodec::Dts),
-            "A_TRUEHD" => Some(AudioCodec::TrueHd),
-            "A_MS/ACM" => wma_from_waveformatex(&track.codec_private),
-            "A_EAC3" => Some(AudioCodec::Unsupported(String::from(
-                "E-AC-3 audio is not supported, only base AC-3",
-            ))),
-            "A_VORBIS" => match vorbis_extra_data(&track.codec_private) {
-                Some(extra_data) => Some(AudioCodec::Vorbis { extra_data }),
-                None => Some(AudioCodec::Unsupported(String::from(
-                    "MKV Vorbis track has malformed CodecPrivate headers",
-                ))),
-            },
-            "A_ALAC" => {
-                // Matroska stores the ALAC magic cookie directly in
-                // CodecPrivate; some muxers wrap it in an alac box.
-                let cookie = if track.codec_private.len() == 24 || track.codec_private.len() == 48
-                {
-                    Some(track.codec_private.clone())
-                } else {
-                    alac_magic_cookie(&track.codec_private)
-                };
-                match cookie {
-                    Some(extra_data) => Some(AudioCodec::Alac { extra_data }),
-                    None => Some(AudioCodec::Unsupported(String::from(
-                        "MKV ALAC track has no magic cookie",
-                    ))),
-                }
-            }
-            "A_OPUS" => {
-                let private = &track.codec_private;
-                if private.len() >= 19 && &private[..8] == b"OpusHead" {
-                    Some(AudioCodec::Opus {
-                        channels: private[9],
-                        pre_skip: u16::from_le_bytes([private[10], private[11]]),
-                        input_sample_rate: u32::from_le_bytes([
-                            private[12], private[13], private[14], private[15],
-                        ]),
-                        output_gain: i16::from_le_bytes([private[16], private[17]]),
-                    })
-                } else {
-                    Some(AudioCodec::Opus {
-                        channels: track.channels.unwrap_or(2) as u8,
-                        pre_skip: 312,
-                        input_sample_rate: track.sampling_frequency.unwrap_or(48_000.0) as u32,
-                        output_gain: 0,
-                    })
-                }
-            }
-            "A_FLAC" => Some(AudioCodec::Flac {
-                header: track.codec_private.clone(),
-            }),
-            "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
-                // Matroska stores PCM bit depth in the Audio element. The
-                // broadcast-matroska TrackInfo currently exposes rate and
-                // channels but not bit depth, so assume the common 16-bit
-                // layout unless CodecPrivate says otherwise.
-                Some(AudioCodec::Pcm {
-                    sample_rate: track.sampling_frequency.unwrap_or(48_000.0) as u32,
-                    channels: track.channels.unwrap_or(2) as u8,
-                    bits_per_sample: 16,
-                    big_endian: track.codec_id == "A_PCM/INT/BIG",
-                    floating_point: track.codec_id == "A_PCM/FLOAT/IEEE",
-                })
-            }
-            codec if codec.starts_with("A_") => Some(AudioCodec::Unsupported(format!(
-                "MKV audio codec {codec} is not supported"
-            ))),
-            _ => None,
-        };
-        if let Some(codec) = codec {
-            audio_track = Some(track.number);
-            description.push_str(" + ");
-            description.push_str(&track.codec_id);
-            audio_codec = Some(codec);
-        }
-    }
-
-    let packets = raw_packets
-        .into_iter()
-        .filter_map(|packet| {
-            let kind = if packet.track == video_track {
-                PacketKind::Video
-            } else if Some(packet.track) == audio_track {
-                PacketKind::Audio
-            } else {
-                return None;
-            };
-            Some(Packet {
-                kind,
-                keyframe: packet.keyframe,
-                pts_us: packet.pts_us,
-                duration_us: packet.duration_us.min(u64::from(u32::MAX)) as u32,
-                offset: packet.offset,
-                len: packet.len,
+    /// Choose the video/audio tracks and codecs from the Tracks
+    /// element, then drain any Blocks that arrived before it.
+    fn select_tracks(&mut self, media: &mut Media) -> Result<(), String> {
+        let tracks = &self.tracks;
+        let video = tracks
+            .iter()
+            .find(|track| {
+                track.codec_id == "V_MPEG4/ISO/AVC"
+                    || track.codec_id == "V_VP9"
+                    || track.codec_id == "V_VP8"
+                    || track.codec_id == "V_AV1"
+                    || track.codec_id == "V_MPEG2"
+                    || track.codec_id == "V_MPEG1"
+                    || track.codec_id.starts_with("V_MPEG4/ISO/")
             })
-        })
-        .collect();
+            .ok_or_else(|| {
+                String::from(
+                    "MKV has no supported video track (H.264, VP9, VP8, AV1, MPEG-2 or MPEG-4 Part 2)",
+                )
+            })?;
+        let video_track = video.number;
+        let (video_codec, video_name) = if video.codec_id == "V_VP9" {
+            (VideoCodec::Vp9, "VP9")
+        } else if video.codec_id == "V_VP8" {
+            (VideoCodec::Vp8, "VP8")
+        } else if video.codec_id == "V_AV1" {
+            // CodecPrivate is an AV1CodecConfigurationRecord: a 4-byte
+            // header followed by the configuration OBUs.
+            let private = &video.codec_private;
+            let config_obus = if private.len() > 4 && private[0] & 0x80 != 0 {
+                private[4..].to_vec()
+            } else {
+                private.clone()
+            };
+            (VideoCodec::Av1 { config_obus }, "AV1")
+        } else if video.codec_id == "V_MPEG2" || video.codec_id == "V_MPEG1" {
+            (
+                VideoCodec::Mpeg2 {
+                    config: video.codec_private.clone(),
+                },
+                "MPEG-2",
+            )
+        } else if video.codec_id.starts_with("V_MPEG4/ISO/") && video.codec_id != "V_MPEG4/ISO/AVC" {
+            (
+                VideoCodec::Mpeg4 {
+                    config: video.codec_private.clone(),
+                },
+                "MPEG-4",
+            )
+        } else {
+            let avcc = video.codec_private.clone();
+            if avcc.is_empty() {
+                return Err(String::from("MKV H.264 track has no avcC CodecPrivate"));
+            }
+            (VideoCodec::H264 { avcc }, "H.264")
+        };
 
-    let mut media = Media {
-        video_codec,
-        audio_codec,
-        packets,
-        duration_us: 0,
-        description,
-        index_reads: cache.reads,
-        index_read_bytes: cache.bytes,
-    };
-    media.finish();
-    Ok(media)
+        let mut audio_track = None;
+        let mut audio_codec = None;
+        let mut description = format!("MKV: {video_name}");
+        for track in tracks {
+            if track.number == video_track || audio_track.is_some() {
+                continue;
+            }
+            let codec = match track.codec_id.as_str() {
+                "A_MPEG/L3" => Some(AudioCodec::Mp3),
+                // A_AAC, A_AAC/MPEG2/LC, A_AAC/MPEG4/LC/SBR and friends.
+                // CodecPrivate holds the AudioSpecificConfig.
+                codec if codec == "A_AAC" || codec.starts_with("A_AAC/") => {
+                    if track.codec_private.len() >= 2 {
+                        Some(AudioCodec::Aac {
+                            extra_data: track.codec_private.clone(),
+                        })
+                    } else {
+                        Some(AudioCodec::Unsupported(String::from(
+                            "MKV AAC track has no AudioSpecificConfig",
+                        )))
+                    }
+                }
+                "A_AC3" => Some(AudioCodec::Ac3),
+                "A_DTS" => Some(AudioCodec::Dts),
+                "A_TRUEHD" => Some(AudioCodec::TrueHd),
+                "A_MS/ACM" => wma_from_waveformatex(&track.codec_private),
+                "A_EAC3" => Some(AudioCodec::Unsupported(String::from(
+                    "E-AC-3 audio is not supported, only base AC-3",
+                ))),
+                "A_VORBIS" => match vorbis_extra_data(&track.codec_private) {
+                    Some(extra_data) => Some(AudioCodec::Vorbis { extra_data }),
+                    None => Some(AudioCodec::Unsupported(String::from(
+                        "MKV Vorbis track has malformed CodecPrivate headers",
+                    ))),
+                },
+                "A_ALAC" => {
+                    // Matroska stores the ALAC magic cookie directly in
+                    // CodecPrivate; some muxers wrap it in an alac box.
+                    let cookie = if track.codec_private.len() == 24 || track.codec_private.len() == 48
+                    {
+                        Some(track.codec_private.clone())
+                    } else {
+                        alac_magic_cookie(&track.codec_private)
+                    };
+                    match cookie {
+                        Some(extra_data) => Some(AudioCodec::Alac { extra_data }),
+                        None => Some(AudioCodec::Unsupported(String::from(
+                            "MKV ALAC track has no magic cookie",
+                        ))),
+                    }
+                }
+                "A_OPUS" => {
+                    let private = &track.codec_private;
+                    if private.len() >= 19 && &private[..8] == b"OpusHead" {
+                        Some(AudioCodec::Opus {
+                            channels: private[9],
+                            pre_skip: u16::from_le_bytes([private[10], private[11]]),
+                            input_sample_rate: u32::from_le_bytes([
+                                private[12], private[13], private[14], private[15],
+                            ]),
+                            output_gain: i16::from_le_bytes([private[16], private[17]]),
+                        })
+                    } else {
+                        Some(AudioCodec::Opus {
+                            channels: track.channels.unwrap_or(2) as u8,
+                            pre_skip: 312,
+                            input_sample_rate: track.sampling_frequency.unwrap_or(48_000.0) as u32,
+                            output_gain: 0,
+                        })
+                    }
+                }
+                "A_FLAC" => Some(AudioCodec::Flac {
+                    header: track.codec_private.clone(),
+                }),
+                "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
+                    // Matroska stores PCM bit depth in the Audio element. The
+                    // broadcast-matroska TrackInfo currently exposes rate and
+                    // channels but not bit depth, so assume the common 16-bit
+                    // layout unless CodecPrivate says otherwise.
+                    Some(AudioCodec::Pcm {
+                        sample_rate: track.sampling_frequency.unwrap_or(48_000.0) as u32,
+                        channels: track.channels.unwrap_or(2) as u8,
+                        bits_per_sample: 16,
+                        big_endian: track.codec_id == "A_PCM/INT/BIG",
+                        floating_point: track.codec_id == "A_PCM/FLOAT/IEEE",
+                    })
+                }
+                codec if codec.starts_with("A_") => Some(AudioCodec::Unsupported(format!(
+                    "MKV audio codec {codec} is not supported"
+                ))),
+                _ => None,
+            };
+            if let Some(codec) = codec {
+                audio_track = Some(track.number);
+                description.push_str(" + ");
+                description.push_str(&track.codec_id);
+                audio_codec = Some(codec);
+            }
+        }
+
+        self.video_track = Some(video_track);
+        self.audio_track = audio_track;
+        self.selected = true;
+        media.video_codec = video_codec;
+        media.audio_codec = audio_codec;
+        media.description = description;
+        let pending = core::mem::take(&mut self.pending);
+        for packet in pending {
+            self.push_packet(media, packet);
+        }
+        Ok(())
+    }
 }
 
 /// Parse a WAVEFORMATEX block (Matroska `A_MS/ACM` CodecPrivate)

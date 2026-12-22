@@ -193,6 +193,10 @@ pub struct AudioProducer {
     /// Indices of the audio packets in the media index (4 bytes
     /// each; the metadata itself is not duplicated).
     packets: Vec<u32>,
+    /// How much of `media.packets` has been scanned for audio
+    /// indices. The lazy MKV indexer grows the packet index
+    /// during playback; `sync` picks the new packets up.
+    scanned: usize,
     next: usize,
     decoder: Box<dyn AudioDecoder>,
     converter: Option<Stereo48k>,
@@ -214,7 +218,7 @@ impl AudioProducer {
     /// there is no audio track. Decoder setup errors (unsupported
     /// codec) return Err so the caller can play video-only, as
     /// before.
-    pub fn new(media: &Media, ring: Arc<PcmRing>) -> Result<Option<Self>, String> {
+    pub fn new(media: &Media, ring: Arc<PcmRing>, index_done: bool) -> Result<Option<Self>, String> {
         let Some(codec) = &media.audio_codec else {
             return Ok(None);
         };
@@ -225,13 +229,14 @@ impl AudioProducer {
             .filter(|(_, packet)| packet.kind == PacketKind::Audio)
             .map(|(index, _)| index as u32)
             .collect();
-        if packets.is_empty() {
+        if packets.is_empty() && media.audio_codec.is_none() {
             return Ok(None);
         }
         let decoder = make_decoder(codec)?;
         let mut producer = Self {
             codec: codec.clone(),
             packets,
+            scanned: media.packets.len(),
             next: 0,
             decoder,
             converter: None,
@@ -244,7 +249,7 @@ impl AudioProducer {
             eof: false,
             decoded_any: false,
         };
-        producer.restart_at(media, 0);
+        producer.restart_at(media, 0, index_done);
         Ok(Some(producer))
     }
 
@@ -254,16 +259,16 @@ impl AudioProducer {
     /// Reset decoder/converter/ring so the timeline restarts at
     /// `target_us`: the covering packet is decoded from its start
     /// and its pre-target frames are discarded.
-    pub fn seek(&mut self, media: &Media, target_us: u64) -> Result<(), String> {
+    pub fn seek(&mut self, media: &Media, target_us: u64, index_done: bool) -> Result<(), String> {
         self.decoder = make_decoder(&self.codec)?;
         self.converter = None;
         self.eof = false;
         self.decoded_any = false;
-        self.restart_at(media, target_us);
+        self.restart_at(media, target_us, index_done);
         Ok(())
     }
 
-    fn restart_at(&mut self, media: &Media, target_us: u64) {
+    fn restart_at(&mut self, media: &Media, target_us: u64, index_done: bool) {
         let target_frame = target_us.saturating_mul(48_000) / 1_000_000;
         self.ring.clear(target_frame);
         self.discard_frames = 0;
@@ -290,7 +295,7 @@ impl AudioProducer {
                     (target_us - packet.pts_us as u64).saturating_mul(48_000) / 1_000_000;
             }
         }
-        if self.next >= self.packets.len() {
+        if index_done && self.next >= self.packets.len() {
             self.eof = true;
         }
     }
@@ -299,12 +304,40 @@ impl AudioProducer {
     /// (absolute timeline) or the track ends. Called from the
     /// playback loop with a few seconds of lookahead; each call
     /// decodes only the packets needed to top the ring up.
+    /// Pick up audio packets the lazy indexer has added since
+    /// the last scan. After a cue seek replaced the indexed
+    /// segment the index shrinks; the caller then resets with
+    /// `reset_index` before seeking audio.
+    pub fn sync(&mut self, media: &Media) {
+        if media.packets.len() < self.scanned {
+            self.reset_index(media);
+            return;
+        }
+        for (index, packet) in media.packets.iter().enumerate().skip(self.scanned) {
+            if packet.kind == PacketKind::Audio {
+                self.packets.push(index as u32);
+            }
+        }
+        self.scanned = media.packets.len();
+    }
+
+    /// Forget every scanned packet index (the indexed segment
+    /// was replaced by a cue seek) and rescan from scratch.
+    pub fn reset_index(&mut self, media: &Media) {
+        self.packets.clear();
+        self.scanned = 0;
+        self.next = 0;
+        self.sync(media);
+    }
+
     pub fn fill_until(
         &mut self,
         media: &Media,
         source: &mut dyn PacketSource,
         target_end_frame: u64,
+        index_done: bool,
     ) -> Result<(), String> {
+        self.sync(media);
         while !self.eof && self.ring.end_frame() < target_end_frame {
             if self.silence_frames > 0 {
                 let frames = self.silence_frames.min(48_000) as usize;
@@ -317,7 +350,14 @@ impl AudioProducer {
                 .get(self.next)
                 .map(|&index| media.packets[index as usize])
             else {
-                self.finish()?;
+                // Indexed packets ran out. Only flush the
+                // decoder when the index is complete; with the
+                // lazy indexer still walking, more packets are
+                // coming and finishing here would silence the
+                // rest of the movie.
+                if index_done {
+                    self.finish()?;
+                }
                 break;
             };
             self.next += 1;

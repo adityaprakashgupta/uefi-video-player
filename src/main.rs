@@ -674,17 +674,27 @@ fn play_file(file: &VideoFile) -> Result<(), String> {
     let file_bytes = source.len();
     marker(log_source, "[stream] index start");
     let index_start_ticks = rdtsc();
-    let media = container::demux(&mut source, &filename)?;
+    // Lazy index: an MKV movie is walked only far enough to
+    // start (tracks, Cues, first seconds); the rest indexes in
+    // the background during playback and far seeks jump through
+    // the Cues. Scanning every Block header of a 163-minute
+    // movie first cost ~10 s before the beep.
+    let (mut media, mut indexer) = container::demux_lazy(&mut source, &filename)?;
     let index_ticks = rdtsc().saturating_sub(index_start_ticks);
+    let index_done = indexer.as_ref().is_none_or(|indexer| indexer.is_done());
     marker(
         log_source,
         &format!(
-            "[stream] index done ticks={index_ticks} reads={} read_bytes={}",
-            media.index_reads, media.index_read_bytes
+            "[stream] index done ticks={index_ticks} reads={} read_bytes={} packets={} cues={} lazy={}",
+            media.index_reads,
+            media.index_read_bytes,
+            media.packets.len(),
+            indexer.as_ref().map_or(0, |indexer| indexer.cues()),
+            !index_done
         ),
     );
     let ring = audio::PcmRing::new();
-    let mut producer = match audio::AudioProducer::new(&media, ring.clone()) {
+    let mut producer = match audio::AudioProducer::new(&media, ring.clone(), index_done) {
         Ok(producer) => producer,
         Err(error) => {
             marker(log_source, &format!("[stream] audio unavailable: {error}"));
@@ -697,7 +707,7 @@ fn play_file(file: &VideoFile) -> Result<(), String> {
         // going until some audio exists or the track ends.
         let mut target = AUDIO_LOOKAHEAD_FRAMES;
         loop {
-            if let Err(error) = p.fill_until(&media, &mut source, target) {
+            if let Err(error) = p.fill_until(&media, &mut source, target, index_done) {
                 marker(log_source, &format!("[stream] audio prefill failed: {error}"));
                 producer = None;
                 break;
@@ -755,7 +765,9 @@ fn play_file(file: &VideoFile) -> Result<(), String> {
     let logging = append_audio_log(log_source, &report).is_some();
     marker(log_source, "[stream] playback start");
     let result = play_video(
-        &media,
+        &mut media,
+        &mut indexer,
+        &filename,
         &mut source,
         producer.as_mut(),
         audio_device.as_mut(),
@@ -1348,8 +1360,30 @@ fn fmt_time(us: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+fn index_is_done(indexer: &Option<container::MkvIndexer>) -> bool {
+    indexer.as_ref().is_none_or(|indexer| indexer.is_done())
+}
+
+/// Pick up video packets the lazy indexer has added. Indices
+/// into `media.packets`, so a growing index never invalidates
+/// the playback position; a replaced segment resets the scan.
+fn sync_video_indices(media: &Media, indices: &mut Vec<u32>, scanned: &mut usize) {
+    if media.packets.len() < *scanned {
+        indices.clear();
+        *scanned = 0;
+    }
+    for (index, packet) in media.packets.iter().enumerate().skip(*scanned) {
+        if packet.kind == PacketKind::Video {
+            indices.push(index as u32);
+        }
+    }
+    *scanned = media.packets.len();
+}
+
 fn play_video(
-    media: &Media,
+    media: &mut Media,
+    indexer: &mut Option<container::MkvIndexer>,
+    filename: &str,
     source: &mut dyn PacketSource,
     mut producer: Option<&mut audio::AudioProducer>,
     mut audio_device: Option<&mut AudioDevice>,
@@ -1367,15 +1401,22 @@ fn play_video(
     };
     // Metadata only: packet payloads are read from disk one at a
     // time into a reused buffer as the decoder asks for them.
-    let video_packets: Vec<Packet> = media
-        .packets
-        .iter()
-        .filter(|packet| packet.kind == PacketKind::Video)
-        .copied()
-        .collect();
+    // Indices into the (possibly still growing) packet index.
+    let mut video_indices: Vec<u32> = Vec::new();
+    let mut scanned_packets = 0usize;
+    sync_video_indices(media, &mut video_indices, &mut scanned_packets);
+    // A lazy segment can start with audio only; walk until the
+    // first video packet shows up or the file ends.
+    while video_indices.is_empty() && !index_is_done(indexer) {
+        if let Some(indexer) = indexer.as_mut() {
+            indexer.extend(media, source, 4096)?;
+        }
+        sync_video_indices(media, &mut video_indices, &mut scanned_packets);
+    }
     let mut packet_buf: Vec<u8> = Vec::new();
     let mut producer_failed = false;
-    if video_packets.is_empty() {
+    let mut index_done_logged = index_is_done(indexer);
+    if video_indices.is_empty() {
         return Err(String::from("container has no video packets"));
     }
     if let Some(source) = log {
@@ -1397,8 +1438,9 @@ fn play_video(
     let mut packet_index = 0usize;
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
-    while frame_queue.len() < 16 && packet_index < video_packets.len() {
-        decode_next_packet(source, &mut *decoder, &video_packets[packet_index], &mut packet_buf, &mut frame_queue)?;
+    while frame_queue.len() < 16 && packet_index < video_indices.len() {
+        let packet = media.packets[video_indices[packet_index] as usize];
+        decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue)?;
         packet_index += 1;
         if let Some(source) = log {
             let _ = append_audio_log(source, &format!("prefill packet={packet_index} frames={}\n", frame_queue.len()));
@@ -1453,7 +1495,7 @@ fn play_video(
     let mut seek_pending_since: Option<u64> = None;
     let mut rendered_at_seek = 0u64;
 
-    'playback: while !frame_queue.is_empty() || packet_index < video_packets.len() || !decoder_flushed {
+    'playback: while !frame_queue.is_empty() || packet_index < video_indices.len() || !decoder_flushed || !index_is_done(indexer) {
         // Handle at most one control per iteration; keys also polled in wait.
         let pending = PENDING_CONTROL.swap(0, core::sync::atomic::Ordering::Acquire);
         let pending_control = match pending {
@@ -1560,12 +1602,78 @@ fn play_video(
                     }
                     last_seek_target = target;
                     last_seek_elapsed_us = seek_now;
+                    // Lazy index: a target outside the indexed
+                    // segment jumps through the Cues (replacing
+                    // the segment, like VLC), a target just past
+                    // the indexed end extends the walk to it.
+                    // Without Cues the walk extends sequentially,
+                    // and a backward seek before the segment
+                    // restarts indexing from the file start.
+                    let mut segment_replaced = false;
+                    if let Some(indexer) = indexer.as_mut() {
+                        let segment_start = indexer.segment_start_pts_us();
+                        let indexed_end = indexer.indexed_end_pts_us();
+                        if target < segment_start
+                            || (!indexer.is_done() && target > indexed_end + 120_000_000)
+                        {
+                            match indexer.seek_segment(media, source, target.max(0) as u64) {
+                                Ok(true) => segment_replaced = true,
+                                Ok(false) if target > indexed_end => {
+                                    let _ = indexer.extend_until_pts(
+                                        media,
+                                        source,
+                                        target + 15_000_000,
+                                    );
+                                }
+                                Ok(false) => {
+                                    if let Ok((fresh_media, fresh_indexer)) =
+                                        container::demux_lazy(source, filename)
+                                    {
+                                        *media = fresh_media;
+                                        if let Some(fresh_indexer) = fresh_indexer {
+                                            *indexer = fresh_indexer;
+                                        }
+                                        let _ = indexer.extend_until_pts(
+                                            media,
+                                            source,
+                                            target + 15_000_000,
+                                        );
+                                        segment_replaced = true;
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Some(log_source) = log {
+                                        let _ = append_audio_log(
+                                            log_source,
+                                            &format!("cue seek failed: {error}\n"),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if !indexer.is_done() && target > indexed_end {
+                            let _ = indexer.extend_until_pts(media, source, target + 15_000_000);
+                        }
+                    }
+                    if segment_replaced {
+                        video_indices.clear();
+                        scanned_packets = 0;
+                        index_done_logged = index_is_done(indexer);
+                        if let Some(producer) = producer.as_deref_mut() {
+                            producer.reset_index(media);
+                        }
+                    }
+                    sync_video_indices(media, &mut video_indices, &mut scanned_packets);
+                    if video_indices.is_empty() {
+                        play_error = Some(String::from("seek landed in a segment with no video packets"));
+                        break 'playback;
+                    }
                     // Last keyframe at or before target; decode restarts
                     // there and PTS catch-up drops frames before target.
                     // Keyframe flags are in the index, so seek
                     // never reads packet payloads to scan.
                     let mut key_index = 0usize;
-                    for (index, packet) in video_packets.iter().enumerate() {
+                    for (index, &packet_index_in_media) in video_indices.iter().enumerate() {
+                        let packet = &media.packets[packet_index_in_media as usize];
                         if packet.keyframe && packet.pts_us <= target {
                             key_index = index;
                         }
@@ -1581,13 +1689,13 @@ fn play_video(
                     }
                     decoder_flushed = false;
                     packet_index = key_index;
-                    let key_pts = video_packets[key_index].pts_us;
+                    let key_pts = media.packets[video_indices[key_index] as usize].pts_us;
                     offset_us = key_pts - clock.elapsed_us() as i64;
                     seek_pending_since = Some(clock.elapsed_us());
                     rendered_at_seek = rendered;
                     last_progress_us = clock.elapsed_us();
                     last_progress_count = rendered + skipped;
-                    seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, log);
+                    seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, index_is_done(indexer), log);
                     let text = format!("SEEK {} / {}", fmt_time(target.max(0) as u64), fmt_time(media.duration_us));
                     renderer.show_overlay(&text);
                     overlay = Some((text, clock.elapsed_us() + 2_000_000));
@@ -1595,6 +1703,45 @@ fn play_video(
                         let _ = append_audio_log(source, &format!("control seek target_ms={} key_ms={} cancelled_jobs={cancelled}\n", target / 1000, key_pts / 1000));
                     }
                     continue 'playback;
+                }
+            }
+        }
+        // Background indexing: a small Block budget per loop
+        // iteration (also while paused) keeps the walk far ahead
+        // of playback at negligible frame cost; decode itself
+        // runs on the AP workers in parallel. If playback ever
+        // closes to within 15 s of the indexed end, extend to
+        // 30 s ahead in one go instead of starving.
+        if !index_is_done(indexer) {
+            let media_now = clock.elapsed_us() as i64 + offset_us;
+            if let Some(indexer) = indexer.as_mut() {
+                let result = if indexer.indexed_end_pts_us() < media_now + 15_000_000 {
+                    indexer.extend_until_pts(media, source, media_now + 30_000_000)
+                } else {
+                    indexer.extend(media, source, 64)
+                };
+                if let Err(error) = result {
+                    if let Some(log_source) = log {
+                        let _ = append_audio_log(
+                            log_source,
+                            &format!("background index failed: {error}\n"),
+                        );
+                    }
+                }
+            }
+            sync_video_indices(media, &mut video_indices, &mut scanned_packets);
+            if index_is_done(indexer) && !index_done_logged {
+                index_done_logged = true;
+                if let Some(log_source) = log {
+                    let _ = append_audio_log(
+                        log_source,
+                        &format!(
+                            "[stream] background index done packets={} reads={} read_bytes={}\n",
+                            media.packets.len(),
+                            media.index_reads,
+                            media.index_read_bytes
+                        ),
+                    );
                 }
             }
         }
@@ -1611,7 +1758,7 @@ fn play_video(
                 (producer.as_deref_mut(), audio_device.as_deref())
             {
                 let target = device.queued_frame() + AUDIO_LOOKAHEAD_FRAMES;
-                if let Err(error) = producer.fill_until(media, source, target) {
+                if let Err(error) = producer.fill_until(media, source, target, index_is_done(indexer)) {
                     producer_failed = true;
                     if let Some(log_source) = log {
                         let _ = append_audio_log(
@@ -1630,20 +1777,20 @@ fn play_video(
                 last_progress_us = clock.elapsed_us();
                 last_progress_count = rendered + skipped;
             } else if clock.elapsed_us().saturating_sub(since) > 5_000_000
-                && packet_index < video_packets.len()
+                && packet_index < video_indices.len()
             {
                 if let Some(source) = log {
                     let _ = append_audio_log(source, &format!(
                         "seek recovery timeout packet={}/{} queue={} rendered={rendered}\n",
-                        packet_index, video_packets.len(), frame_queue.len()));
+                        packet_index, video_indices.len(), frame_queue.len()));
                 }
                 let mut key_index = packet_index;
-                while key_index < video_packets.len()
-                    && !video_packets[key_index].keyframe
+                while key_index < video_indices.len()
+                    && !media.packets[video_indices[key_index] as usize].keyframe
                 {
                     key_index += 1;
                 }
-                if key_index >= video_packets.len() {
+                if key_index >= video_indices.len() {
                     break 'playback;
                 }
                 let _ = mp::quiesce_jobs();
@@ -1654,9 +1801,9 @@ fn play_video(
                 }
                 decoder_flushed = false;
                 packet_index = key_index;
-                let key_pts = video_packets[key_index].pts_us;
+                let key_pts = media.packets[video_indices[key_index] as usize].pts_us;
                 offset_us = key_pts - clock.elapsed_us() as i64;
-                seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, log);
+                seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, index_is_done(indexer), log);
                 seek_pending_since = Some(clock.elapsed_us());
                 rendered_at_seek = rendered;
                 continue 'playback;
@@ -1669,20 +1816,20 @@ fn play_video(
                 last_progress_count = progress;
                 last_progress_us = now_wd;
             } else if now_wd.saturating_sub(last_progress_us) > 3_000_000
-                && packet_index < video_packets.len()
+                && packet_index < video_indices.len()
             {
                 if let Some(source) = log {
                     let _ = append_audio_log(source, &format!(
                         "stall watchdog elapsed_ms={} packet={}/{} queue={} rendered={rendered} skipped={skipped}\n",
-                        now_wd / 1000, packet_index, video_packets.len(), frame_queue.len()));
+                        now_wd / 1000, packet_index, video_indices.len(), frame_queue.len()));
                 }
                 let mut key_index = packet_index;
-                while key_index < video_packets.len()
-                    && !video_packets[key_index].keyframe
+                while key_index < video_indices.len()
+                    && !media.packets[video_indices[key_index] as usize].keyframe
                 {
                     key_index += 1;
                 }
-                if key_index >= video_packets.len() {
+                if key_index >= video_indices.len() {
                     break 'playback;
                 }
                 let _ = mp::quiesce_jobs();
@@ -1693,9 +1840,9 @@ fn play_video(
                 }
                 decoder_flushed = false;
                 packet_index = key_index;
-                let key_pts = video_packets[key_index].pts_us;
+                let key_pts = media.packets[video_indices[key_index] as usize].pts_us;
                 offset_us = key_pts - clock.elapsed_us() as i64;
-                seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, log);
+                seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, index_is_done(indexer), log);
                 seek_pending_since = Some(clock.elapsed_us());
                 rendered_at_seek = rendered;
                 last_progress_us = clock.elapsed_us();
@@ -1703,9 +1850,10 @@ fn play_video(
                 continue 'playback;
             }
         }
-        while frame_queue.len() < 16 && packet_index < video_packets.len() {
+        while frame_queue.len() < 16 && packet_index < video_indices.len() {
             let decode_t0 = rdtsc();
-            if let Err(error) = decode_next_packet(source, &mut *decoder, &video_packets[packet_index], &mut packet_buf, &mut frame_queue) {
+            let packet = media.packets[video_indices[packet_index] as usize];
+            if let Err(error) = decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue) {
                 play_error = Some(error);
                 break 'playback;
             }
@@ -1723,7 +1871,16 @@ fn play_video(
         if PENDING_CONTROL.load(core::sync::atomic::Ordering::Acquire) != 0 {
             continue 'playback;
         }
-        if packet_index >= video_packets.len() && !decoder_flushed {
+        if packet_index >= video_indices.len() && !decoder_flushed {
+            if !index_is_done(indexer) {
+                // Indexed segment ran out, file has not: walk
+                // more of it instead of flushing the decoder.
+                if let Some(indexer) = indexer.as_mut() {
+                    let _ = indexer.extend(media, source, 4096);
+                }
+                sync_video_indices(media, &mut video_indices, &mut scanned_packets);
+                continue 'playback;
+            }
             decoder.flush();
             while let Some(frame) = decoder.receive_frame() {
                 frame_queue.push_back(frame);
@@ -1791,11 +1948,11 @@ fn play_video(
             if now >= next_log_us {
                 let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
                     decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000,
-                    arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch
+                    arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch, media.packets.len(), index_is_done(indexer)
                 );
                 if append_audio_log(source, &line).is_none() {
                     log = None;
@@ -1899,13 +2056,15 @@ fn seek_audio(
     source: &mut dyn PacketSource,
     audio_device: &mut Option<&mut AudioDevice>,
     target_us: u64,
+    index_done: bool,
     log: Option<Handle>,
 ) {
     if !*producer_failed {
         if let Some(producer) = producer.as_deref_mut() {
+            producer.sync(media);
             let target_frame = target_us.saturating_mul(48_000) / 1_000_000;
-            let result = producer.seek(media, target_us).and_then(|()| {
-                producer.fill_until(media, source, target_frame + AUDIO_LOOKAHEAD_FRAMES)
+            let result = producer.seek(media, target_us, index_done).and_then(|()| {
+                producer.fill_until(media, source, target_frame + AUDIO_LOOKAHEAD_FRAMES, index_done)
             });
             if let Err(error) = result {
                 *producer_failed = true;
