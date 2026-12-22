@@ -238,7 +238,8 @@ pub fn probe_log() -> String {
                 let bar0 = bar_address(bars[0], bars[1]);
                 if bar0 != 0 && memsize_mib != 0 && memsize_mib != u32::MAX {
                     let tmr_offset = ((memsize_mib as u64) << 20) - (64 << 10);
-                    log.push_str(&discovery_log(bar0 + tmr_offset));
+                    let _ = bar0;
+                    log.push_str(&discovery_log(bar5, tmr_offset));
                 } else {
                     log.push_str("vcn-probe discovery skipped reason=no-vram-aperture\n");
                 }
@@ -262,14 +263,30 @@ fn rd32(buf: &[u8], off: usize) -> u32 {
 
 /// Parse the IP discovery binary at `tmr_cpu_addr` (BAR0 aperture mapping
 /// of VRAM top - 64 KiB) and log every IP block. Read-only.
-fn discovery_log(tmr_cpu_addr: u64) -> String {
+fn mmio_write32(base: u64, dword_index: u32, value: u32) {
+    // SAFETY: only used for MM_INDEX/MM_INDEX_HI, the documented VRAM
+    // indirect-access window registers, with memory decode enabled.
+    unsafe { core::ptr::write_volatile((base + (dword_index as u64) * 4) as *mut u32, value) }
+}
+
+fn discovery_log(bar5: u64, tmr_offset: u64) -> String {
+    // BAR0 aperture is smaller than the 512 MiB carveout, so the TMR at
+    // VRAM top is unreachable directly (reads returned 0xffffffff).
+    // Use MM_INDEX/MM_DATA indirect access like amdgpu_device_mm_access.
+    const MM_INDEX: u32 = 0x0;
+    const MM_DATA: u32 = 0x1;
+    const MM_INDEX_HI: u32 = 0x6;
     let mut buf = alloc::vec![0u8; DISCOVERY_TMR_SIZE];
+    let mut hi = u32::MAX;
     for (i, chunk) in buf.chunks_mut(4).enumerate() {
-        // SAFETY: BAR0 is the VRAM aperture firmware left mapped with
-        // memory decode enabled; offset is inside the 512 MiB carveout.
-        let word = unsafe {
-            core::ptr::read_volatile((tmr_cpu_addr + (i as u64) * 4) as *const u32)
-        };
+        let pos = tmr_offset + (i as u64) * 4;
+        let tmp = (pos >> 31) as u32;
+        mmio_write32(bar5, MM_INDEX, (pos as u32) | 0x8000_0000);
+        if tmp != hi {
+            mmio_write32(bar5, MM_INDEX_HI, tmp);
+            hi = tmp;
+        }
+        let word = mmio_read32(bar5, MM_DATA);
         chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
     }
     parse_discovery(&buf)
