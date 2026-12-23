@@ -22,6 +22,22 @@ static DONE: AtomicU32 = AtomicU32::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static NEXT_ROW: AtomicUsize = AtomicUsize::new(0);
 static STARTED: AtomicUsize = AtomicUsize::new(0);
+// Dedicated audio pump: one AP claims this role and only refills the HDA
+// DMA ring, so a saturated BSP can never starve audio into looping.
+static AUDIO_CTX: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_FN: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AUDIO_CLAIMED: AtomicBool = AtomicBool::new(false);
+pub fn set_audio_pump(ctx: usize, func: usize) {
+    AUDIO_CTX.store(ctx, Ordering::Release);
+    AUDIO_FN.store(func, Ordering::Release);
+    AUDIO_CLAIMED.store(false, Ordering::Release);
+    AUDIO_ACTIVE.store(true, Ordering::Release);
+}
+pub fn clear_audio_pump() {
+    AUDIO_ACTIVE.store(false, Ordering::Release);
+}
+pub fn audio_pump_active() -> bool { AUDIO_ACTIVE.load(Ordering::Acquire) }
 
 // General job queue for decode picture jobs submitted by the coordinator.
 struct JobQueue { lock: AtomicBool, jobs: UnsafeCell<Vec<Box<dyn FnOnce() + Send>>> }
@@ -145,7 +161,25 @@ extern "efiapi" fn worker(_arg: *mut c_void) {
     STARTED.fetch_add(1, Ordering::AcqRel);
     let mut seen = 0u32;
     let mut idle = 0u32;
+    let mut audio_role = false;
     loop {
+        if AUDIO_ACTIVE.load(Ordering::Acquire)
+            && (audio_role || !AUDIO_CLAIMED.swap(true, Ordering::AcqRel))
+        {
+            audio_role = true;
+            let func = AUDIO_FN.load(Ordering::Acquire);
+            if func != 0 {
+                let pump: extern "C" fn(usize) = unsafe { core::mem::transmute(func) };
+                pump(AUDIO_CTX.load(Ordering::Acquire));
+            }
+            if STOP.load(Ordering::Acquire) { return; }
+            core::hint::spin_loop();
+            continue;
+        }
+        if audio_role && !AUDIO_ACTIVE.load(Ordering::Acquire) {
+            audio_role = false;
+            AUDIO_CLAIMED.store(false, Ordering::Release);
+        }
         let generation = GENERATION.load(Ordering::Acquire);
         if generation == seen {
             if STOP.load(Ordering::Acquire) {

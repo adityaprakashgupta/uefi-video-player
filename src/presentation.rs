@@ -4,8 +4,12 @@
 /// decoding alone is slower than the video, never let lateness suppress
 /// every subsequent display update.
 pub fn should_skip(now_us: u64, target_us: u64, last_blit: Option<u64>, more: bool) -> bool {
-    more && now_us.saturating_sub(target_us) > 250_000
-        && last_blit.is_some_and(|last| now_us.saturating_sub(last) < 100_000)
+    // v31 aggressive 60fps policy: a frame already >8ms late cannot be
+    // converted+blitted (~18ms at 1080p) inside its 16.7ms slot. Skip its
+    // convert/blit entirely, but still display at least every ~33ms so
+    // effective output stays near 30fps instead of freezing.
+    more && now_us.saturating_sub(target_us) > 8_000
+        && last_blit.is_some_and(|last| now_us.saturating_sub(last) < 33_000)
 }
 
 /// The layout is constant between resolution changes. Reuse each converted

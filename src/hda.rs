@@ -1,6 +1,6 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use core::arch::asm;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use uefi::boot;
@@ -37,9 +37,10 @@ pub struct Hda {
     codec: u8,
     pci_id: u32,
     pcm: Vec<i16>,
-    next_frame: usize,
-    next_descriptor: usize,
-    started: bool,
+    next_frame: AtomicUsize,
+    next_descriptor: AtomicUsize,
+    started: AtomicBool,
+    ap_pump: AtomicBool,
     pub description: String,
     diagnostics: Vec<String>,
     corb_entries: u16,
@@ -100,9 +101,10 @@ impl Hda {
             codec: 0,
             pci_id: controller.pci_id,
             pcm: Vec::new(),
-            next_frame: 0,
-            next_descriptor: 0,
-            started: false,
+            next_frame: AtomicUsize::new(0),
+            next_descriptor: AtomicUsize::new(0),
+            started: AtomicBool::new(false),
+            ap_pump: AtomicBool::new(false),
             description: String::new(),
             diagnostics: Vec::new(),
             corb_entries: 256,
@@ -157,7 +159,7 @@ impl Hda {
         for descriptor in 0..DESCRIPTOR_COUNT {
             self.fill_descriptor(descriptor);
         }
-        self.next_descriptor = 0;
+        self.next_descriptor.store(0, Ordering::Release);
         compiler_fence(Ordering::SeqCst);
         self.run_stream();
     }
@@ -171,7 +173,7 @@ impl Hda {
             self.write32(0x38, sync | bit);
         }
         self.write8(sd, self.read8(sd) | 2);
-        self.started = true;
+        self.started.store(true, Ordering::Release);
         if self.pci_id == RAVEN {
             let _ = self.wait_until(|| self.read8(sd + 3) & 0x20 != 0);
             self.write32(0x38, sync & !bit);
@@ -197,28 +199,45 @@ impl Hda {
             self.read32(sd + 4),
             self.position(),
             self.read8(sd + 3),
-            self.next_frame
+            self.next_frame.load(Ordering::Acquire)
         )
     }
 
     pub fn pump(&mut self) {
-        if !self.started {
+        // When the dedicated AP owns refill, BSP must not race it.
+        if self.ap_pump.load(Ordering::Acquire) { return; }
+        self.pump_shared();
+    }
+    fn pump_shared(&self) {
+        if !self.started.load(Ordering::Acquire) {
             return;
         }
         let position = self.read32(self.stream_offset + 0x04) as usize; // LPIB
         let current = (position / BUFFER_BYTES) % DESCRIPTOR_COUNT;
-        while self.next_descriptor != current {
-            let descriptor = self.next_descriptor;
+        loop {
+            let descriptor = self.next_descriptor.load(Ordering::Acquire);
+            if descriptor == current { break; }
             self.fill_descriptor(descriptor);
-            self.next_descriptor = (descriptor + 1) % DESCRIPTOR_COUNT;
+            self.next_descriptor.store((descriptor + 1) % DESCRIPTOR_COUNT, Ordering::Release);
         }
+    }
+    extern "C" fn pump_ap(ctx: usize) {
+        // SAFETY: ctx is the Hda device, alive until clear_audio_pump()
+        // plus a settle stall in play_video before stop/drop.
+        unsafe { (*(ctx as *const Self)).pump_shared(); }
+    }
+    pub fn register_ap_pump(&mut self) -> bool {
+        self.ap_pump.store(true, Ordering::Release);
+        crate::mp::set_audio_pump(self as *mut Self as usize, Self::pump_ap as usize);
+        true
     }
 
     pub fn stop(&mut self) {
-        if self.started {
+        if self.started.load(Ordering::Acquire) {
             let sd = self.stream_offset;
             self.write8(sd, self.read8(sd) & !2);
-            self.started = self.wait_until(|| self.read8(sd) & 2 == 0).is_err();
+            let still = self.wait_until(|| self.read8(sd) & 2 == 0).is_err();
+            self.started.store(still, Ordering::Release);
         }
     }
 
@@ -372,8 +391,8 @@ impl Hda {
             }
             self.flush_cache(offset, BUFFER_BYTES);
         }
-        self.next_frame = 0;
-        self.next_descriptor = 0;
+        self.next_frame.store(0, Ordering::Release);
+        self.next_descriptor.store(0, Ordering::Release);
         compiler_fence(Ordering::SeqCst);
         let wall_before = self.read32(0x30);
         self.run_stream();
@@ -392,7 +411,7 @@ impl Hda {
             "stream probe LPIB={lpib} SDSTS={status:#04x} WALCLK delta={}",
             wall_after.wrapping_sub(wall_before)
         ));
-        if self.started || status & 0x18 != 0 || (lpib == 0 && dma_pos == 0) {
+        if self.started.load(Ordering::Acquire) || status & 0x18 != 0 || (lpib == 0 && dma_pos == 0) {
             self.diagnostics
                 .push(String::from("HDA probe stalled or DMA error"));
             return Err(());
@@ -884,7 +903,7 @@ impl Hda {
         }
     }
 
-    fn fill_descriptor(&mut self, descriptor: usize) {
+    fn fill_descriptor(&self, descriptor: usize) {
         let offset = BUFFER_OFFSET + descriptor * BUFFER_BYTES;
         // SAFETY: buffer is inside the DMA allocation.
         let buffer = unsafe {
@@ -893,8 +912,9 @@ impl Hda {
                 FRAMES_PER_DESCRIPTOR * 2,
             )
         };
+        let base_frame = self.next_frame.fetch_add(FRAMES_PER_DESCRIPTOR, Ordering::AcqRel);
         for frame in 0..FRAMES_PER_DESCRIPTOR {
-            let source = self.next_frame + frame;
+            let source = base_frame + frame;
             let (left, right) = if source * 2 + 1 < self.pcm.len() {
                 (self.pcm[source * 2], self.pcm[source * 2 + 1])
             } else {
@@ -903,7 +923,6 @@ impl Hda {
             buffer[frame * 2] = left;
             buffer[frame * 2 + 1] = right;
         }
-        self.next_frame += FRAMES_PER_DESCRIPTOR;
         self.flush_cache(offset, BUFFER_BYTES);
     }
 
