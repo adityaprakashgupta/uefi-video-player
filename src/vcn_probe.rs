@@ -709,7 +709,7 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> (String, Opti
     }
     let mut wptr = 0u32;
     let mut fence_val = 0u32;
-    let mut submit = |log: &mut String, name: &str, cmd_id: u32, fields: &[u32]| -> bool {
+    let mut submit = |log: &mut String, name: &str, cmd_id: u32, fields: &[u32]| -> (bool, u64) {
         for off in (PSP_CMD_OFF..PSP_CMD_OFF + 1024).step_by(4) {
             vram_write32(bar5, off, 0);
         }
@@ -749,22 +749,26 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> (String, Opti
             "vcn-probe stage3 {name} fence_ok={} fence={got} polls={polls} resp_status={status:#x} fw_addr={fw_addr_hi:#x}_{fw_addr_lo:08x}\n",
             got == fence_val
         ));
-        got == fence_val && status == 0
+        (got == fence_val && status == 0,
+         ((fw_addr_hi as u64) << 32) | fw_addr_lo as u64)
     };
     let tmr_mc = fb_base + PSP_TMR_OFF;
-    if !submit(&mut log, "setup_tmr", 5, &[tmr_mc as u32, (tmr_mc >> 32) as u32, PSP_TMR_SIZE, 2, PSP_TMR_OFF as u32, (PSP_TMR_OFF >> 32) as u32]) {
+    if !submit(&mut log, "setup_tmr", 5, &[tmr_mc as u32, (tmr_mc >> 32) as u32, PSP_TMR_SIZE, 2, PSP_TMR_OFF as u32, (PSP_TMR_OFF >> 32) as u32]).0 {
         log.push_str("vcn-probe stage3 aborted reason=setup-tmr-failed\n");
         return (log, None);
     }
     if let Some(fw) = fw_payload {
         let fw_mc = fb_base + VCN_FW_OFF;
         // GFX_FW_TYPE_VCN = 13
-        if !submit(&mut log, "load_ip_fw_vcn", 6, &[fw_mc as u32, (fw_mc >> 32) as u32, fw.len() as u32, 13]) {
+        let (ok, tmr_fw_mc) = submit(&mut log, "load_ip_fw_vcn", 6, &[fw_mc as u32, (fw_mc >> 32) as u32, fw.len() as u32, 13]);
+        if !ok || tmr_fw_mc == 0 {
             log.push_str("vcn-probe stage3 aborted reason=load-ip-fw-failed\n");
             return (log, None);
         }
-        log.push_str("vcn-probe stage3 firmware_loaded=1 next=gmc-mmhub+vcn-start+ring-smoke\n");
-        return (log, Some((fb_base, fw.len() as u32, fb_base + PSP_TMR_OFF)));
+        // Kernel mc_resume uses resp.fw_addr (ucode tmr_mc_addr), not
+        // the TMR base: PSP places VCN fw at an offset inside the TMR.
+        log.push_str(&format!("vcn-probe stage3 firmware_loaded=1 tmr_fw_mc={tmr_fw_mc:#x} next=gmc-mmhub+vcn-start+ring-smoke\n"));
+        return (log, Some((fb_base, fw.len() as u32, tmr_fw_mc)));
     } else {
         log.push_str("vcn-probe stage3 firmware_missing=1 file=GREEN_SARDINE_VCN.BIN\n");
     }
@@ -806,16 +810,19 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     sink("vcn-probe heartbeat stage4 pgfsm start\n");
     // disable_static_power_gating (no PG support branch)
     w(0x0000, 1 | 1<<2 | 2<<4 | 2<<6 | 2<<8 | 2<<10 | 2<<12 | 2<<14 | 2<<16 | 2<<18);
-    let mut p = 0; while r(0x0001) & 0xfffff != 0 && p < 1_000_000 { p += 1; core::hint::spin_loop(); }
-    w(0x0004, r(0x0004) & !0x103);
+    // PG branch: UVDM/UVDU on (0), other tiles off (2) => 0xaaaaa0.
+    let mut p = 0; while r(0x0001) & 0xfffff != 0xaaaaa0 && p < 1_000_000 { p += 1; core::hint::spin_loop(); }
+    w(0x0004, (r(0x0004) & !0x103) | 0x100); // PG_EN
     log_line!("vcn-probe stage4 pgfsm_status={:#010x} polls={p} power_status={:#010x}\n", r(0x0001), r(0x0004));
     sink("vcn-probe heartbeat stage4 clock-gating start\n");
     // busy + clock gating disable (simplified: gate all on, modes off)
-    w(0x026f, r(0x026f) | 0x100); // UVD_BUSY approx bit8? kernel UVD_STATUS__UVD_BUSY
-    w(0x01ea, 0);
-    w(0x05a4, 0x3fffffff);
-    w(0x01ec, r(0x01ec) & 0x0000_ffff);
-    w(0x05a6, 0);
+    w(0x026f, r(0x026f) | 0x100); // UVD_STATUS AVP_BUSY
+    // vcn_v2_0_disable_clock_gating exact masks
+    w(0x01ec, (r(0x01ec) & !1) | (1 << 2) | (4 << 6));
+    w(0x01ea, r(0x01ea) & !0x000f_ffff);
+    w(0x01ec, r(0x01ec) & !0xffff_f800);
+    w(0x05a4, r(0x05a4) | 0x01ff_ffff);
+    w(0x05a6, r(0x05a6) & !0x3ff);
     // VCPU clock, master int off
     w(0x0258, r(0x0258) | 0x200);
     w(0x0200, r(0x0200) & !2);
@@ -845,10 +852,19 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     w(0x01fd, r(0x01fd) & !0x100);
     w(0x0260, r(0x0260) & !0x2004);
     w(0x022d, 0);
-    // wait VCPU report bit1
-    let mut p = 0u32; let mut status = 0;
-    while p < 2_000_000 { status = r(0x026f); if status & 2 != 0 { break; } p += 1; core::hint::spin_loop(); }
-    log_line!("vcn-probe stage4 vcpu_report status={status:#010x} polls={p} scratch9={:#010x}\n", r(0x001d));
+    // wait VCPU report bit1, kernel retries VCPU reset up to 10x
+    let mut p = 0u32; let mut status = 0; let mut tries = 0u32;
+    while tries < 10 {
+        let mut q = 0u32;
+        while q < 2_000_000 { status = r(0x026f); if status & 2 != 0 { break; } q += 1; core::hint::spin_loop(); }
+        p += q; tries += 1;
+        if status & 2 != 0 { break; }
+        w(0x0260, r(0x0260) | 0x8);
+        for _ in 0..200_000 { core::hint::spin_loop(); }
+        w(0x0260, r(0x0260) & !0x8);
+        for _ in 0..200_000 { core::hint::spin_loop(); }
+    }
+    log_line!("vcn-probe stage4 vcpu_report status={status:#010x} polls={p} tries={tries} scratch9={:#010x} soft_reset={:#010x} cgc_gate={:#010x} power_status={:#010x}\n", r(0x001d), r(0x0260), r(0x01ea), r(0x0004));
     w(0x0200, r(0x0200) | 2);
     w(0x026f, r(0x026f) & !(2 << 1));
     w(0x0263, 0); // RB VMID
