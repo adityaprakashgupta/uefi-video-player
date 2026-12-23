@@ -50,8 +50,8 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v33 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
-    uefi::println!("[v33] entry ok, SSE enable ok");
+    uefi::println!("UEFI Video Player - BUILD v34 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
+    uefi::println!("[v34] entry ok, SSE enable ok");
     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
@@ -146,9 +146,9 @@ fn run() -> Result<(), String> {
     let (filename, data, source) = load_runtime_video()?;
     let file_bytes = data.len();
     uefi::println!("Loaded {filename}: {file_bytes} bytes");
-    marker(source, "[v33] demux start");
+    marker(source, "[v34] demux start");
     let media = container::demux(&data, &filename)?;
-    marker(source, "[v33] demux done");
+    marker(source, "[v34] demux done");
     drop(data);
     uefi::println!(
         "{} | {} packets | {:.1} seconds",
@@ -156,7 +156,7 @@ fn run() -> Result<(), String> {
         media.packets.len(),
         media.duration_us as f64 / 1_000_000.0
     );
-    marker(source, "[v33] audio decode start");
+    marker(source, "[v34] audio decode start");
     let mut pcm = match audio::decode_audio(&media) {
         Ok(pcm) => {
             if pcm.is_empty() {
@@ -174,14 +174,14 @@ fn run() -> Result<(), String> {
             Vec::new()
         }
     };
-    marker(source, "[v33] audio decode done");
+    marker(source, "[v34] audio decode done");
     let mut report = format!(
-        "\n--- BUILD v33 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- BUILD v34 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
         media.duration_us,
         media.description,
         pcm.len()
     );
-    marker(source, "[v33] HDA init start");
+    marker(source, "[v34] HDA init start");
     let mut audio_device = if !pcm.is_empty() {
         match Hda::new(&mut pcm) {
             Ok(device) => {
@@ -211,13 +211,13 @@ fn run() -> Result<(), String> {
             uefi::println!("Continuing with video only.");
         }
     }
-    marker(source, "[v33] HDA init done");
+    marker(source, "[v34] HDA init done");
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
     if logging {
-        uefi::println!("Playback diagnostics saved to HDA33.LOG");
+        uefi::println!("Playback diagnostics saved to HDA34.LOG");
     }
-    marker(source, "[v33] playback start (arena prewarm + MP inside)");
+    marker(source, "[v34] playback start (arena prewarm + MP inside)");
     uefi::println!("Starting playback in 8 seconds.");
     uefi::println!("Controls: Space/P play-pause | Left/Right seek -/+10s | Up/Down volume | M mute | Esc stop");
     boot::stall(Duration::from_secs(8));
@@ -241,12 +241,12 @@ fn marker(source: Handle, text: &str) {
 // The supplied USB log file opts in. Never create files or scan other volumes
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
-    const HEADER: &[u8] = b"UEFI-VIDEO-HDA33";
+    const HEADER: &[u8] = b"UEFI-VIDEO-HDA34";
     let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
-            cstr16!("HDA33.LOG"),
+            cstr16!("HDA34.LOG"),
             FileMode::ReadWrite,
             FileAttribute::empty(),
         )
@@ -352,7 +352,7 @@ impl Renderer {
             PixelFormat::Rgb => (gop.frame_buffer().as_mut_ptr(), mode_info.stride(), Some(false)),
             _ => (core::ptr::null_mut(), screen_width, None),
         };
-        uefi::println!("[v33] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
+        uefi::println!("[v34] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
         let black = vec![BltPixel::new(0, 0, 0); screen_width * screen_height];
         gop.blt(BltOp::BufferToVideo {
             buffer: &black,
@@ -361,11 +361,11 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        uefi::println!("[v33] arena prewarm start");
+        uefi::println!("[v34] arena prewarm start");
         arena::prewarm(4);
-        uefi::println!("[v33] arena ready, starting MP workers...");
+        uefi::println!("[v34] arena ready, starting MP workers...");
         let workers = mp::Workers::start();
-        uefi::println!("[v33] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
+        uefi::println!("[v34] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
         }
@@ -659,7 +659,7 @@ fn play_video(
     } else {
         1
     };
-    uefi::println!("[v33] frame-threaded decode threads={decode_threads}");
+    uefi::println!("[v34] frame-threaded decode threads={decode_threads}");
     let video_packets: Vec<_> = media
         .packets
         .iter()
@@ -710,7 +710,7 @@ fn play_video(
         Some(device) => device.register_ap_pump(),
         None => false,
     };
-    uefi::println!("[v33] audio dedicated AP pump={audio_ap}");
+    uefi::println!("[v34] audio dedicated AP pump={audio_ap}");
     if let Some(source) = log {
         let _ = append_audio_log(source, &format!("audio_ap_pump={audio_ap}\n"));
     }
@@ -728,6 +728,8 @@ fn play_video(
     let mut volume: i32 = 100;
     let mut muted = false;
     let mut overlay: Option<(String, u64)> = None; // text, expiry elapsed_us
+    let mut last_progress_us = 0u64;
+    let mut last_progress_count = 0u64;
 
     'playback: while !frame_queue.is_empty() || packet_index < video_packets.len() || !decoder_flushed {
         // Handle at most one control per iteration; keys also polled in wait.
@@ -821,8 +823,50 @@ fn play_video(
             }
         }
         if paused {
+            last_progress_us = clock.elapsed_us();
             boot::stall(Duration::from_millis(10));
             continue 'playback;
+        }
+        // Watchdog: no frame rendered/skipped for 3s while packets remain
+        // means decode stalled. Log it and restart decode at next keyframe
+        // instead of freezing forever with audio running.
+        {
+            let now_wd = clock.elapsed_us();
+            let progress = rendered + skipped;
+            if progress != last_progress_count {
+                last_progress_count = progress;
+                last_progress_us = now_wd;
+            } else if now_wd.saturating_sub(last_progress_us) > 3_000_000
+                && packet_index < video_packets.len()
+            {
+                let media_now = now_wd as i64 + offset_us;
+                if let Some(source) = log {
+                    let _ = append_audio_log(source, &format!(
+                        "stall watchdog elapsed_ms={} pts_ms={} packet={}/{} queue={} rendered={rendered} skipped={skipped}\n",
+                        now_wd / 1000, media_now.max(0) / 1000, packet_index,
+                        video_packets.len(), frame_queue.len()));
+                }
+                let mut key_index = packet_index;
+                while key_index < video_packets.len()
+                    && !is_keyframe(video_packets[key_index], avcc.length_size)
+                {
+                    key_index += 1;
+                }
+                if key_index >= video_packets.len() {
+                    break 'playback;
+                }
+                decoder = make_decoder(&avcc)?;
+                frame_queue.clear();
+                decoder_flushed = false;
+                packet_index = key_index;
+                let key_pts = video_packets[key_index].pts_us;
+                offset_us = key_pts - clock.elapsed_us() as i64;
+                if let Some(device) = audio_device.as_deref_mut() {
+                    device.seek_to_us(key_pts.max(0) as u64);
+                }
+                last_progress_us = clock.elapsed_us();
+                continue 'playback;
+            }
         }
         while frame_queue.len() < 16 && packet_index < video_packets.len() {
             let decode_t0 = rdtsc();
@@ -839,12 +883,14 @@ fn play_video(
                 device.pump();
             }
         }
-        if frame_queue.is_empty() && packet_index >= video_packets.len() && !decoder_flushed {
+        if packet_index >= video_packets.len() && !decoder_flushed {
             for frame in decoder.flush_with_meta() {
                 frame_queue.push_back(frame);
             }
             decoder_flushed = true;
-            continue 'playback;
+            if frame_queue.is_empty() {
+                break 'playback;
+            }
         }
         let Some((mut frame, mut pts_us)) = frame_queue.pop_front() else {
             continue 'playback;
