@@ -5,8 +5,8 @@ edition = "2021"
 
 [dependencies]
 uefi = { version = "0.41", features = ["alloc", "logger", "panic_handler"] }
-# Vendored rust_h264 0.6.1 with one change: scalar kernels on UEFI,
-# because x86_64-unknown-uefi is soft-float and cannot compile its SSE path.
+# Vendored rust_h264 0.6.1 with UEFI SIMD and no_std frame threading;
+# see README for details.
 rust_h264 = { path = "vendor/rust_h264", default-features = false }
 nanoaudio-core = "0.1"
 nanoaudio-mp3 = { version = "0.1", default-features = false }
