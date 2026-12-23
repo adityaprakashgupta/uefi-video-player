@@ -512,7 +512,7 @@ fn vcn_regs_log(bar5: u64, vcn_base1: u32, phase: &str) -> String {
 fn smu_send(bar5: u64, mp1_base: u32, msg: u32, arg: u32) -> (u32, u32, u32) {
     // Wait for any previous response, as smu_v12_0_wait_for_response.
     let mut polls = 0u32;
-    while mmio_read32(bar5, mp1_base + MP1_C2PMSG_90_RESP) == 0 && polls < 2_000_000 {
+    while mmio_read32(bar5, mp1_base + MP1_C2PMSG_90_RESP) == 0 && polls < 200_000 {
         polls += 1;
         core::hint::spin_loop();
     }
@@ -521,7 +521,7 @@ fn smu_send(bar5: u64, mp1_base: u32, msg: u32, arg: u32) -> (u32, u32, u32) {
     mmio_write32(bar5, mp1_base + MP1_C2PMSG_66_MSG, msg);
     let mut resp_polls = 0u32;
     let mut resp = 0u32;
-    while resp_polls < 2_000_000 {
+    while resp_polls < 200_000 {
         resp = mmio_read32(bar5, mp1_base + MP1_C2PMSG_90_RESP);
         if resp != 0 {
             break;
@@ -813,9 +813,11 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     w(0x0004, (r(0x0004) & !3) | 2);
     w(0x0000, 2 | 2<<2 | 2<<4 | 2<<6 | 2<<8 | 2<<10 | 2<<12 | 2<<14 | 2<<16 | 2<<18);
     let mut p = 0; while r(0x0001) & 0xfffff != 0xaaaaa && p < 1000 { p += 1; core::hint::spin_loop(); }
-    // Clear PAUSE_DPG_REQ (bit9): firmware left it set (0x906), which
-    // keeps DPG paused and the block gated (status=0xffffffff).
-    w(0x0004, (r(0x0004) | 0x104) & !0x200);
+    // Kernel start_dpg_mode only sets PG_MODE|PG_EN and leaves
+    // PAUSE_DPG_REQ (bit9, power_status=0x906) alone. Clearing it
+    // here hung the next VID-domain ring access (picker never came),
+    // so stay kernel-exact.
+    w(0x0004, r(0x0004) | 0x104);
     log_line!("vcn-probe stage4 dpg pgfsm_status={:#010x} polls={p} power_status={:#010x}\n", r(0x0001), r(0x0004));
     // DPG table at S4_FENCE_OFF+0x1000, entries (internal_offset,value).
     // Internal: base1 byte addr 0x1f800+reg*4; AON (<0x1fa00) -> 0x30000+,
@@ -864,22 +866,32 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     w(0x0200, r(0x0200) | 2);
     w(0x026f, r(0x026f) & !(2 << 1));
     w(0x0263, 0); // RB VMID
-    // Stall DPG power-up during ring setup, unstall after (kernel order).
-    w(0x0004, r(0x0004) | 0x8000_0000);
     sink("vcn-probe heartbeat stage4 ring-setup start\n");
-    // ring setup
+    // Kernel order: RBC_RB_CNTL first, then stall DPG before the
+    // WPTR/RPTR reset, unstall after. Heartbeat before every step so
+    // a hang leaves the exact step in the log.
     let rb_bufsz = 16u32; // order_base_2(64KiB)
+    sink("vcn-probe heartbeat stage4 ring-cntl start\n");
     w(0x0269, rb_bufsz | (1 << 8) | (1 << 16) | (1 << 24) | (1 << 28));
+    sink("vcn-probe heartbeat stage4 ring-stall start\n");
+    w(0x0004, r(0x0004) | 0x8000_0000);
     vram_write32(bar5, S4_FW_SHARED_OFF + 56, 1 << 8); // decode_queue_mode=FW_QUEUE_RING_RESET approx byte57
     let ring_mc = fb_base + S4_RING_OFF;
+    sink("vcn-probe heartbeat stage4 ring-base start\n");
     w(0x0629, ring_mc as u32); w(0x0628, (ring_mc >> 32) as u32);
+    sink("vcn-probe heartbeat stage4 ring-rptr start\n");
     w(0x0264, 0);
     let rptr = r(0x0264);
+    sink("vcn-probe heartbeat stage4 ring-wptr start\n");
     w(0x0265, rptr);
     vram_write32(bar5, S4_FW_SHARED_OFF + 56, 0);
+    sink("vcn-probe heartbeat stage4 ring-unstall start\n");
     w(0x0004, r(0x0004) & !0x8000_0000);
+    sink("vcn-probe heartbeat stage4 ring-wake start\n");
+    // Bounded wake wait on the AON power_status register only; the
+    // VID-domain STATUS read happens once in the log line below.
     let mut p = 0u32;
-    while r(0x026f) == 0xffff_ffff && p < 200_000 { p += 1; core::hint::spin_loop(); }
+    while r(0x0004) & 1 == 0 && p < 20_000 { p += 1; core::hint::spin_loop(); }
     log_line!("vcn-probe stage4 ring_mc={ring_mc:#x} rptr={rptr} status={:#010x} power_status={:#010x} wake_polls={p}\n", r(0x026f), r(0x0004));
     // smoke job packets (internal regs): data0=0x504 data1=0x505 cmd=0x503 ctx=0x1fd nop=0x53f
     let pkt0 = |reg: u32| reg & 0xffff;
