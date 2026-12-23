@@ -328,7 +328,11 @@ pub fn probe_log(fw: Option<&[u8]>) -> String {
                     // register offsets above were verified against.
                     if device_id == 0x1638 {
                         log.push_str(&stage2_log(bar5, &blocks));
-                        log.push_str(&stage3_log(bar5, &blocks, fw));
+                        let (s3, s4args) = stage3_log(bar5, &blocks, fw);
+                        log.push_str(&s3);
+                        if let Some((fb, fw_len, fw_mc)) = s4args {
+                            log.push_str(&stage4_log(bar5, &blocks, fb, fw_len, fw_mc));
+                        }
                     }
                 } else {
                     log.push_str("vcn-probe discovery skipped reason=no-vram-aperture\n");
@@ -648,11 +652,11 @@ fn wait_bit31(bar5: u64, reg: u32) -> (bool, u32, u32) {
     }
 }
 
-fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> String {
+fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> (String, Option<(u64, u32, u64)>) {
     let mut log = String::new();
     let (Some(mp0), Some(mmhub)) = (find_block(blocks, HW_ID_MP0), find_block(blocks, HW_ID_MMHUB))
     else {
-        return "vcn-probe stage3 skipped reason=mp0-or-mmhub-missing\n".into();
+        return ("vcn-probe stage3 skipped reason=mp0-or-mmhub-missing\n".into(), None);
     };
     let mp0_base = mp0.bases[0];
     let fb_base = ((mmio_read32(bar5, mmhub.bases[0] + 0x82c) & 0x00ff_ffff) as u64) << 24;
@@ -664,7 +668,7 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> String {
     ));
     if fb_base == 0 {
         log.push_str("vcn-probe stage3 aborted reason=fb-base-zero\n");
-        return log;
+        return (log, None);
     }
     // Zero ring/cmd/fence, copy firmware.
     for off in (PSP_RING_OFF..PSP_FENCE_OFF + 0x1000).step_by(4) {
@@ -693,7 +697,7 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> String {
     ));
     if !ok {
         log.push_str("vcn-probe stage3 aborted reason=ring-create-timeout sos_maybe_not_loaded=1\n");
-        return log;
+        return (log, None);
     }
     let mut wptr = 0u32;
     let mut fence_val = 0u32;
@@ -742,18 +746,125 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> String {
     let tmr_mc = fb_base + PSP_TMR_OFF;
     if !submit(&mut log, "setup_tmr", 5, &[tmr_mc as u32, (tmr_mc >> 32) as u32, PSP_TMR_SIZE, 2, PSP_TMR_OFF as u32, (PSP_TMR_OFF >> 32) as u32]) {
         log.push_str("vcn-probe stage3 aborted reason=setup-tmr-failed\n");
-        return log;
+        return (log, None);
     }
     if let Some(fw) = fw_payload {
         let fw_mc = fb_base + VCN_FW_OFF;
         // GFX_FW_TYPE_VCN = 13
         if !submit(&mut log, "load_ip_fw_vcn", 6, &[fw_mc as u32, (fw_mc >> 32) as u32, fw.len() as u32, 13]) {
             log.push_str("vcn-probe stage3 aborted reason=load-ip-fw-failed\n");
-            return log;
+            return (log, None);
         }
         log.push_str("vcn-probe stage3 firmware_loaded=1 next=gmc-mmhub+vcn-start+ring-smoke\n");
+        return (log, Some((fb_base, fw.len() as u32, fb_base + PSP_TMR_OFF)));
     } else {
         log.push_str("vcn-probe stage3 firmware_missing=1 file=GREEN_SARDINE_VCN.BIN\n");
     }
+    (log, None)
+}
+// ---- Stage 4: VCN start + decode ring fence smoke ----
+// Port of amdgpu vcn_v2_0_start (non-DPG path) and mc_resume for PSP
+// firmware load. Buffers in VRAM above the PSP TMR, MC addresses
+// (fb_base+offset). Ring submission writes RBC_RB_WPTR directly (the
+// kernel's no-doorbell fallback). Smoke job: start/nop/fence/end,
+// fence value polled in VRAM. H.264 IB decode is the next stage once
+// the fence proves firmware executes ring packets.
+const S4_BASE_OFF: u64 = 486 << 20;
+const S4_FW_SHARED_OFF: u64 = S4_BASE_OFF;
+const S4_STACK_OFF: u64 = S4_BASE_OFF + 0x1_0000;
+const S4_CONTEXT_OFF: u64 = S4_STACK_OFF + 0x2_0000;
+const S4_RING_OFF: u64 = S4_CONTEXT_OFF + 0x8_0000;
+const S4_RING_SIZE: u32 = 0x1_0000;
+const S4_FENCE_OFF: u64 = S4_RING_OFF + 0x1_0000;
+
+fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u64) -> String {
+    let mut log = String::new();
+    let (Some(vcn), Some(mp1)) = (find_block(blocks, HW_ID_VCN), find_block(blocks, HW_ID_MP1))
+    else { return "vcn-probe stage4 skipped reason=blocks-missing\n".into() };
+    let b = vcn.bases[1];
+    let r = |off: u32| mmio_read32(bar5, b + off);
+    let w = |off: u32, v: u32| mmio_write32(bar5, b + off, v);
+    // Zero fw_shared/stack/context/ring/fence (1.2 MiB via MM window).
+    for off in (S4_BASE_OFF..S4_FENCE_OFF + 0x1000).step_by(4) { vram_write32(bar5, off, 0); }
+    // fw_shared: present_flag_0 at 0, multi_queue.decode_queue_mode at 57.
+    vram_write32(bar5, S4_FW_SHARED_OFF, 1 << 8);
+    let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_UP_VCN, 0);
+    log.push_str(&format!("vcn-probe stage4 powerup resp={resp:#x} polls={polls} status={:#010x}\n", r(0x026f)));
+    if resp != 1 { return log; }
+    // disable_static_power_gating (no PG support branch)
+    w(0x0000, 1 | 1<<2 | 2<<4 | 2<<6 | 2<<8 | 2<<10 | 2<<12 | 2<<14 | 2<<16 | 2<<18);
+    let mut p = 0; while r(0x0001) & 0xfffff != 0 && p < 1_000_000 { p += 1; core::hint::spin_loop(); }
+    w(0x0004, r(0x0004) & !0x103);
+    log.push_str(&format!("vcn-probe stage4 pgfsm_status={:#010x} polls={p} power_status={:#010x}\n", r(0x0001), r(0x0004)));
+    // busy + clock gating disable (simplified: gate all on, modes off)
+    w(0x026f, r(0x026f) | 0x100); // UVD_BUSY approx bit8? kernel UVD_STATUS__UVD_BUSY
+    w(0x01ea, 0);
+    w(0x05a4, 0x3fffffff);
+    w(0x01ec, r(0x01ec) & 0x0000_ffff);
+    w(0x05a6, 0);
+    // VCPU clock, master int off
+    w(0x0258, r(0x0258) | 0x200);
+    w(0x0200, r(0x0200) & !2);
+    // LMI_CTRL
+    w(0x0226, r(0x0226) | 0x100 | 0x1000 | 0x2000 | 0x20_0000);
+    // MPC
+    w(0x0237, (r(0x0237) & !0x38) | (2 << 3));
+    w(0x0239, 0x4321); w(0x023b, 0x4321); w(0x023d, 0x210);
+    // mc_resume: cache0=fw in TMR, cache1=stack, cache2=context, nc0=fw_shared
+    let fw_size = (fw_len + 4 + 0xfff) & !0xfff;
+    w(0x061f, fw_mc as u32); w(0x061e, (fw_mc >> 32) as u32);
+    w(0x0242, 0); w(0x0243, fw_size);
+    let stack_mc = fb_base + S4_STACK_OFF;
+    w(0x05ac, stack_mc as u32); w(0x05ad, (stack_mc >> 32) as u32);
+    w(0x0244, 0); w(0x0245, 128 * 1024);
+    let ctx_mc = fb_base + S4_CONTEXT_OFF;
+    w(0x05b0, ctx_mc as u32); w(0x05b1, (ctx_mc >> 32) as u32);
+    w(0x0246, 0); w(0x0247, 512 * 1024);
+    let shared_mc = fb_base + S4_FW_SHARED_OFF;
+    w(0x0623, shared_mc as u32); w(0x0622, (shared_mc >> 32) as u32);
+    w(0x0254, 0); w(0x0255, 0x1000);
+    log.push_str(&format!("vcn-probe stage4 mc_resume fw_mc={fw_mc:#x} fw_size={fw_size:#x} stack_mc={stack_mc:#x} ctx_mc={ctx_mc:#x} shared_mc={shared_mc:#x} addr_config={:#010x}\n", r(0x004a)));
+    // release VCPU reset, LMI channels
+    w(0x0260, r(0x0260) & !0x8);
+    w(0x01fd, r(0x01fd) & !0x100);
+    w(0x0260, r(0x0260) & !0x2004);
+    w(0x022d, 0);
+    // wait VCPU report bit1
+    let mut p = 0u32; let mut status = 0;
+    while p < 20_000_000 { status = r(0x026f); if status & 2 != 0 { break; } p += 1; core::hint::spin_loop(); }
+    log.push_str(&format!("vcn-probe stage4 vcpu_report status={status:#010x} polls={p} scratch9={:#010x}\n", r(0x001d)));
+    w(0x0200, r(0x0200) | 2);
+    w(0x026f, r(0x026f) & !(2 << 1));
+    w(0x0263, 0); // RB VMID
+    // ring setup
+    let rb_bufsz = 16u32; // order_base_2(64KiB)
+    w(0x0269, rb_bufsz | (1 << 8) | (1 << 16) | (1 << 24) | (1 << 28));
+    vram_write32(bar5, S4_FW_SHARED_OFF + 56, 1 << 8); // decode_queue_mode=FW_QUEUE_RING_RESET approx byte57
+    let ring_mc = fb_base + S4_RING_OFF;
+    w(0x0629, ring_mc as u32); w(0x0628, (ring_mc >> 32) as u32);
+    w(0x0264, 0);
+    let rptr = r(0x0264);
+    w(0x0265, rptr);
+    vram_write32(bar5, S4_FW_SHARED_OFF + 56, 0);
+    log.push_str(&format!("vcn-probe stage4 ring_mc={ring_mc:#x} rptr={rptr} status={:#010x}\n", r(0x026f)));
+    // smoke job packets (internal regs): data0=0x504 data1=0x505 cmd=0x503 ctx=0x1fd nop=0x53f
+    let pkt0 = |reg: u32| reg & 0xffff;
+    let fence_mc = fb_base + S4_FENCE_OFF;
+    let job: [u32; 24] = [
+        pkt0(0x504), 0, pkt0(0x503), 0x8000_0000 | (0xa << 1), // start
+        pkt0(0x53f), 0, pkt0(0x53f), 0, // nops
+        pkt0(0x1fd), 0x5a5a, pkt0(0x504), fence_mc as u32,
+        pkt0(0x505), (fence_mc >> 32) as u32 & 0xff, pkt0(0x503), 0x8000_0000, // fence
+        pkt0(0x504), 0, pkt0(0x505), 0, pkt0(0x503), 0x8000_0000 | (1 << 1), // trap
+        pkt0(0x503), 0x8000_0000 | (0xb << 1), // end
+    ];
+    for (i, v) in job.iter().enumerate() { vram_write32(bar5, S4_RING_OFF + (i as u64) * 4, *v); }
+    w(0x0265, job.len() as u32);
+    let mut p = 0u32; let mut fence = 0;
+    while p < 20_000_000 { fence = vram_read32(bar5, S4_FENCE_OFF); if fence == 0x5a5a { break; } p += 1; core::hint::spin_loop(); }
+    log.push_str(&format!("vcn-probe stage4 smoke fence={fence:#x} ok={} polls={p} rptr={} wptr={} status={:#010x} scratch9={:#010x}\n",
+        fence == 0x5a5a, r(0x0264), r(0x0265), r(0x026f), r(0x001d)));
+    let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_DOWN_VCN, 0);
+    log.push_str(&format!("vcn-probe stage4 powerdown resp={resp:#x} polls={polls} next=h264-ib-decode-hash\n"));
     log
 }
