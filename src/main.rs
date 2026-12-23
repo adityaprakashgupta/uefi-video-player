@@ -69,14 +69,14 @@ fn main() -> Status {
             // firmware a successful return from a boot-menu entry
             // stops boot processing on a blank screen with just a
             // cursor instead of moving on to the next boot option
-            // (Windows). A reset re-enters the normal boot order,
-            // which boots Windows exactly as it did before the
-            // pendrive was picked from the boot menu. Cold, not
-            // warm: after the VCN probe leaves the GPU in a DPG
-            // state whose SMU power-down timed out, a warm reset
-            // hung on the same underscore screen, while a cold
-            // reset reinitialises the GPU/display path.
-            uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
+            // (Windows). Warm and cold resets both hung on the
+            // same underscore screen after the VCN probe left the
+            // GPU in a DPG state whose SMU power-down timed out;
+            // pressing Esc a few times in firmware eventually let
+            // boot continue. Returning an error instead asks the
+            // boot manager to try the next boot option in this
+            // same session, where GOP is still working.
+            Status::ABORTED
         }
         Err(_message) => {
             // No stdout writes anywhere: uefi::println! panics when the
@@ -415,7 +415,7 @@ fn run() -> Result<(), String> {
                 let _ = append_audio_log(
                     files[0].source,
                     &format!(
-                        "exit esc workers_started={} workers_exited={} rav1d_claimed={} active_jobs={} cold reset to boot order\n",
+                        "exit esc workers_started={} workers_exited={} rav1d_claimed={} active_jobs={} error return to boot manager\n",
                         mp::workers_started(),
                         mp::workers_exited(),
                         mp::rav1d_claimed_count(),
