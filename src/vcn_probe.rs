@@ -607,7 +607,7 @@ mod tests {
 // 1024-byte cmd_resp with resp at +864.
 const VRAM_STAGE3_OFF: u64 = 480 << 20;
 const PSP_RING_OFF: u64 = VRAM_STAGE3_OFF;
-const PSP_RING_SIZE: u32 = 0x1_0000;
+const PSP_RING_SIZE: u32 = 0x1000;
 const PSP_CMD_OFF: u64 = VRAM_STAGE3_OFF + 0x1_0000;
 const PSP_FENCE_OFF: u64 = VRAM_STAGE3_OFF + 0x1_1000;
 const VCN_FW_OFF: u64 = VRAM_STAGE3_OFF + 0x2_0000;
@@ -670,7 +670,13 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> String {
     for off in (PSP_RING_OFF..PSP_FENCE_OFF + 0x1000).step_by(4) {
         vram_write32(bar5, off, 0);
     }
-    if let Some(fw) = fw {
+    let fw_payload: Option<&[u8]> = fw.and_then(|f| {
+        if f.len() < 32 { return None; }
+        let off = rd32(f, 24) as usize;
+        let size = rd32(f, 20) as usize;
+        f.get(off..off + size)
+    });
+    if let Some(fw) = fw_payload {
         vram_write_bytes(bar5, VCN_FW_OFF, fw);
         let check = vram_read32(bar5, VCN_FW_OFF);
         log.push_str(&format!("vcn-probe stage3 fw_copied first_word={check:#010x}\n"));
@@ -695,14 +701,12 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> String {
         for off in (PSP_CMD_OFF..PSP_CMD_OFF + 1024).step_by(4) {
             vram_write32(bar5, off, 0);
         }
-        vram_write32(bar5, PSP_CMD_OFF, 1024);
-        vram_write32(bar5, PSP_CMD_OFF + 4, 1);
         vram_write32(bar5, PSP_CMD_OFF + 8, cmd_id);
         for (i, f) in fields.iter().enumerate() {
             vram_write32(bar5, PSP_CMD_OFF + 28 + (i as u64) * 4, *f);
         }
         fence_val += 1;
-        let frame = PSP_RING_OFF + wptr as u64;
+        let frame = PSP_RING_OFF + (wptr as u64) * 4;
         for off in (frame..frame + 64).step_by(4) {
             vram_write32(bar5, off, 0);
         }
@@ -710,11 +714,11 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> String {
         let fence_mc = fb_base + PSP_FENCE_OFF;
         vram_write32(bar5, frame, cmd_mc as u32);
         vram_write32(bar5, frame + 4, (cmd_mc >> 32) as u32);
-        vram_write32(bar5, frame + 8, 1024);
+        vram_write32(bar5, frame + 8, 0);
         vram_write32(bar5, frame + 12, fence_mc as u32);
         vram_write32(bar5, frame + 16, (fence_mc >> 32) as u32);
         vram_write32(bar5, frame + 20, fence_val);
-        wptr = (wptr + 64) % PSP_RING_SIZE;
+        wptr = (wptr + 16) % (PSP_RING_SIZE / 4);
         mmio_write32(bar5, mp0_base + MP0_C2PMSG_67, wptr);
         let mut polls = 0u32;
         let mut got = 0u32;
@@ -736,11 +740,11 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> String {
         got == fence_val && status == 0
     };
     let tmr_mc = fb_base + PSP_TMR_OFF;
-    if !submit(&mut log, "setup_tmr", 5, &[tmr_mc as u32, (tmr_mc >> 32) as u32, PSP_TMR_SIZE, 0, 0, 0]) {
+    if !submit(&mut log, "setup_tmr", 5, &[tmr_mc as u32, (tmr_mc >> 32) as u32, PSP_TMR_SIZE, 2, PSP_TMR_OFF as u32, (PSP_TMR_OFF >> 32) as u32]) {
         log.push_str("vcn-probe stage3 aborted reason=setup-tmr-failed\n");
         return log;
     }
-    if let Some(fw) = fw {
+    if let Some(fw) = fw_payload {
         let fw_mc = fb_base + VCN_FW_OFF;
         // GFX_FW_TYPE_VCN = 13
         if !submit(&mut log, "load_ip_fw_vcn", 6, &[fw_mc as u32, (fw_mc >> 32) as u32, fw.len() as u32, 13]) {
