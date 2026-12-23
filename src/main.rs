@@ -50,8 +50,8 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    uefi::println!("UEFI Video Player - BUILD v31 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
-    uefi::println!("[v31] entry ok, SSE enable ok");
+    uefi::println!("UEFI Video Player - BUILD v32 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
+    uefi::println!("[v32] entry ok, SSE enable ok");
     uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
@@ -128,9 +128,9 @@ fn run() -> Result<(), String> {
     let (filename, data, source) = load_runtime_video()?;
     let file_bytes = data.len();
     uefi::println!("Loaded {filename}: {file_bytes} bytes");
-    marker(source, "[v31] demux start");
+    marker(source, "[v32] demux start");
     let media = container::demux(&data, &filename)?;
-    marker(source, "[v31] demux done");
+    marker(source, "[v32] demux done");
     drop(data);
     uefi::println!(
         "{} | {} packets | {:.1} seconds",
@@ -138,7 +138,7 @@ fn run() -> Result<(), String> {
         media.packets.len(),
         media.duration_us as f64 / 1_000_000.0
     );
-    marker(source, "[v31] audio decode start");
+    marker(source, "[v32] audio decode start");
     let mut pcm = match audio::decode_audio(&media) {
         Ok(pcm) => {
             if pcm.is_empty() {
@@ -156,14 +156,14 @@ fn run() -> Result<(), String> {
             Vec::new()
         }
     };
-    marker(source, "[v31] audio decode done");
+    marker(source, "[v32] audio decode done");
     let mut report = format!(
-        "\n--- BUILD v31 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- BUILD v32 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
         media.duration_us,
         media.description,
         pcm.len()
     );
-    marker(source, "[v31] HDA init start");
+    marker(source, "[v32] HDA init start");
     let mut audio_device = if !pcm.is_empty() {
         match Hda::new(&mut pcm) {
             Ok(device) => {
@@ -193,13 +193,13 @@ fn run() -> Result<(), String> {
             uefi::println!("Continuing with video only.");
         }
     }
-    marker(source, "[v31] HDA init done");
+    marker(source, "[v32] HDA init done");
     report.push('\n');
     let logging = append_audio_log(source, &report).is_some();
     if logging {
-        uefi::println!("Playback diagnostics saved to HDA31.LOG");
+        uefi::println!("Playback diagnostics saved to HDA32.LOG");
     }
-    marker(source, "[v31] playback start (arena prewarm + MP inside)");
+    marker(source, "[v32] playback start (arena prewarm + MP inside)");
     uefi::println!("Starting playback in 8 seconds. Esc stops playback.");
     boot::stall(Duration::from_secs(8));
     let result = play_video(&media, audio_device.as_mut(), logging.then_some(source));
@@ -222,12 +222,12 @@ fn marker(source: Handle, text: &str) {
 // The supplied USB log file opts in. Never create files or scan other volumes
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
-    const HEADER: &[u8] = b"UEFI-VIDEO-HDA31";
+    const HEADER: &[u8] = b"UEFI-VIDEO-HDA32";
     let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
-            cstr16!("HDA31.LOG"),
+            cstr16!("HDA32.LOG"),
             FileMode::ReadWrite,
             FileAttribute::empty(),
         )
@@ -333,7 +333,7 @@ impl Renderer {
             PixelFormat::Rgb => (gop.frame_buffer().as_mut_ptr(), mode_info.stride(), Some(false)),
             _ => (core::ptr::null_mut(), screen_width, None),
         };
-        uefi::println!("[v31] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
+        uefi::println!("[v32] framebuffer direct={} stride={fb_stride} screen={screen_width}x{screen_height}", fb_bgr.is_some());
         let black = vec![BltPixel::new(0, 0, 0); screen_width * screen_height];
         gop.blt(BltOp::BufferToVideo {
             buffer: &black,
@@ -342,11 +342,11 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        uefi::println!("[v31] arena prewarm start");
+        uefi::println!("[v32] arena prewarm start");
         arena::prewarm(4);
-        uefi::println!("[v31] arena ready, starting MP workers...");
+        uefi::println!("[v32] arena ready, starting MP workers...");
         let workers = mp::Workers::start();
-        uefi::println!("[v31] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
+        uefi::println!("[v32] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
         }
@@ -522,7 +522,7 @@ fn play_video(
     } else {
         1
     };
-    uefi::println!("[v31] frame-threaded decode threads={decode_threads}");
+    uefi::println!("[v32] frame-threaded decode threads={decode_threads}");
     let mut decoder = ThreadedDecoder::with_max_depth(decode_threads, 16);
     for nal in avcc.sps_nals.iter().chain(avcc.pps_nals.iter()) {
         decoder
@@ -567,7 +567,7 @@ fn play_video(
         Some(device) => device.register_ap_pump(),
         None => false,
     };
-    uefi::println!("[v31] audio dedicated AP pump={audio_ap}");
+    uefi::println!("[v32] audio dedicated AP pump={audio_ap}");
     if let Some(source) = log {
         let _ = append_audio_log(source, &format!("audio_ap_pump={audio_ap}\n"));
     }
@@ -604,10 +604,10 @@ fn play_video(
             decoder_flushed = true;
             continue;
         }
-        let Some((frame, pts_us)) = frame_queue.pop_front() else {
+        let Some((mut frame, mut pts_us)) = frame_queue.pop_front() else {
             continue;
         };
-        let target_us = pts_us.saturating_sub(first_pts_us).max(0) as u64;
+        let mut target_us = pts_us.saturating_sub(first_pts_us).max(0) as u64;
         if wait_until(
             target_us,
             &clock,
@@ -616,6 +616,24 @@ fn play_video(
         ) {
             cancelled = true;
             break;
+        }
+        // PTS catch-up: if rendering fell behind, drop stale queued frames
+        // without convert/blit and display the frame whose PTS is closest
+        // to (but not after) now. One frame per display slot keeps video
+        // at real-time speed in sync with audio even at 60fps source.
+        loop {
+            let now = clock.elapsed_us();
+            let Some((_, next_pts)) = frame_queue.front() else { break };
+            let next_target = next_pts.saturating_sub(first_pts_us).max(0) as u64;
+            if next_target <= now {
+                skipped += 1;
+                let (f, p) = frame_queue.pop_front().unwrap();
+                frame = f;
+                pts_us = p;
+                target_us = next_target;
+            } else {
+                break;
+            }
         }
         let now = clock.elapsed_us();
         max_late_us = max_late_us.max(now.saturating_sub(target_us));
