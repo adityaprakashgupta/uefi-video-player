@@ -813,7 +813,9 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     w(0x0004, (r(0x0004) & !3) | 2);
     w(0x0000, 2 | 2<<2 | 2<<4 | 2<<6 | 2<<8 | 2<<10 | 2<<12 | 2<<14 | 2<<16 | 2<<18);
     let mut p = 0; while r(0x0001) & 0xfffff != 0xaaaaa && p < 1000 { p += 1; core::hint::spin_loop(); }
-    w(0x0004, r(0x0004) | 0x104);
+    // Clear PAUSE_DPG_REQ (bit9): firmware left it set (0x906), which
+    // keeps DPG paused and the block gated (status=0xffffffff).
+    w(0x0004, (r(0x0004) | 0x104) & !0x200);
     log_line!("vcn-probe stage4 dpg pgfsm_status={:#010x} polls={p} power_status={:#010x}\n", r(0x0001), r(0x0004));
     // DPG table at S4_FENCE_OFF+0x1000, entries (internal_offset,value).
     // Internal: base1 byte addr 0x1f800+reg*4; AON (<0x1fa00) -> 0x30000+,
@@ -862,6 +864,8 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     w(0x0200, r(0x0200) | 2);
     w(0x026f, r(0x026f) & !(2 << 1));
     w(0x0263, 0); // RB VMID
+    // Stall DPG power-up during ring setup, unstall after (kernel order).
+    w(0x0004, r(0x0004) | 0x8000_0000);
     sink("vcn-probe heartbeat stage4 ring-setup start\n");
     // ring setup
     let rb_bufsz = 16u32; // order_base_2(64KiB)
@@ -873,7 +877,10 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     let rptr = r(0x0264);
     w(0x0265, rptr);
     vram_write32(bar5, S4_FW_SHARED_OFF + 56, 0);
-    log_line!("vcn-probe stage4 ring_mc={ring_mc:#x} rptr={rptr} status={:#010x}\n", r(0x026f));
+    w(0x0004, r(0x0004) & !0x8000_0000);
+    let mut p = 0u32;
+    while r(0x026f) == 0xffff_ffff && p < 200_000 { p += 1; core::hint::spin_loop(); }
+    log_line!("vcn-probe stage4 ring_mc={ring_mc:#x} rptr={rptr} status={:#010x} power_status={:#010x} wake_polls={p}\n", r(0x026f), r(0x0004));
     // smoke job packets (internal regs): data0=0x504 data1=0x505 cmd=0x503 ctx=0x1fd nop=0x53f
     let pkt0 = |reg: u32| reg & 0xffff;
     let fence_mc = fb_base + S4_FENCE_OFF;
@@ -892,6 +899,8 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     while p < 20_000 { fence = vram_read32(bar5, S4_FENCE_OFF); if fence == 0x5a5a { break; } p += 1; core::hint::spin_loop(); }
     log_line!("vcn-probe stage4 smoke fence={fence:#x} ok={} polls={p} rptr={} wptr={} status={:#010x} scratch9={:#010x}\n",
         fence == 0x5a5a, r(0x0264), r(0x0265), r(0x026f), r(0x001d));
+    // Kernel stop_dpg: unpause, clear PG_MODE, then SMU power off.
+    w(0x0004, r(0x0004) & !0x204);
     let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_DOWN_VCN, 0);
     log_line!("vcn-probe stage4 powerdown resp={resp:#x} polls={polls} next=h264-ib-decode-hash\n");
 }
