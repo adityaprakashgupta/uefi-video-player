@@ -313,11 +313,18 @@ fn run() -> Result<(), String> {
         );
     }
     if let Some(first) = files.first() {
-        // GPU VCN PoC, step 1: read-only probe. This runs once at
-        // startup so a single boot records both AMD GPUs, their BARs,
-        // IP-discovery bootstrap registers, and PSP status. It makes
-        // no PCI writes and sends no PSP/SMU mailbox commands.
-        let _ = append_audio_log(first.source, &vcn_probe::probe_log(read_vcn_firmware(first.source).as_deref()));
+        // GPU VCN PoC. This deliberately runs before the picker so
+        // one boot records the whole bring-up, but every stage now
+        // flushes heartbeat lines as it goes: the stage-4 build
+        // appeared to hang with only the memory-pool line in the
+        // log because the probe used to buffer its entire log in a
+        // String and append it only after returning.
+        let _ = append_audio_log(first.source, "vcn-probe heartbeat main before-firmware-read\n");
+        let firmware = read_vcn_firmware(first.source);
+        let _ = append_audio_log(first.source, "vcn-probe heartbeat main firmware-read-done\n");
+        vcn_probe::probe_log(firmware.as_deref(), &mut |chunk| {
+            let _ = append_audio_log(first.source, chunk);
+        });
     }
     if files.is_empty() {
         return Err(String::from(
