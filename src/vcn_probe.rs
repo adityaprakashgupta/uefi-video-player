@@ -807,64 +807,58 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_UP_VCN, 0);
     log_line!("vcn-probe stage4 powerup resp={resp:#x} polls={polls} status={:#010x}\n", r(0x026f));
     if resp != 1 { return; }
-    sink("vcn-probe heartbeat stage4 pgfsm start\n");
-    // disable_static_power_gating (no PG support branch)
-    w(0x0000, 1 | 1<<2 | 2<<4 | 2<<6 | 2<<8 | 2<<10 | 2<<12 | 2<<14 | 2<<16 | 2<<18);
-    // PG branch: UVDM/UVDU on (0), other tiles off (2) => 0xaaaaa0.
-    let mut p = 0; while r(0x0001) & 0xfffff != 0xaaaaa0 && p < 1_000_000 { p += 1; core::hint::spin_loop(); }
-    w(0x0004, (r(0x0004) & !0x103) | 0x100); // PG_EN
-    log_line!("vcn-probe stage4 pgfsm_status={:#010x} polls={p} power_status={:#010x}\n", r(0x0001), r(0x0004));
-    sink("vcn-probe heartbeat stage4 clock-gating start\n");
-    // busy + clock gating disable (simplified: gate all on, modes off)
-    w(0x026f, r(0x026f) | 0x100); // UVD_STATUS AVP_BUSY
-    // vcn_v2_0_disable_clock_gating exact masks
-    w(0x01ec, (r(0x01ec) & !1) | (1 << 2) | (4 << 6));
-    w(0x01ea, r(0x01ea) & !0x000f_ffff);
-    w(0x01ec, r(0x01ec) & !0xffff_f800);
-    w(0x05a4, r(0x05a4) | 0x01ff_ffff);
-    w(0x05a6, r(0x05a6) & !0x3ff);
-    // VCPU clock, master int off
-    w(0x0258, r(0x0258) | 0x200);
-    w(0x0200, r(0x0200) & !2);
-    // LMI_CTRL
-    w(0x0226, r(0x0226) | 0x100 | 0x1000 | 0x2000 | 0x20_0000);
-    // MPC
-    w(0x0237, (r(0x0237) & !0x38) | (2 << 3));
-    w(0x0239, 0x4321); w(0x023b, 0x4321); w(0x023d, 0x210);
-    sink("vcn-probe heartbeat stage4 mc-resume start\n");
-    // mc_resume: cache0=fw in TMR, cache1=stack, cache2=context, nc0=fw_shared
-    let fw_size = (fw_len + 4 + 0xfff) & !0xfff;
-    w(0x061f, fw_mc as u32); w(0x061e, (fw_mc >> 32) as u32);
-    w(0x0242, 0); w(0x0243, fw_size);
-    let stack_mc = fb_base + S4_STACK_OFF;
-    w(0x05ac, stack_mc as u32); w(0x05ad, (stack_mc >> 32) as u32);
-    w(0x0244, 0); w(0x0245, 128 * 1024);
+    sink("vcn-probe heartbeat stage4 dpg start\n");
+    // Cezanne DPG indirect SRAM: enable static PG (all tiles off),
+    // PG_MODE|PG_EN, table via PSP LOAD_IP_FW type 49 (VCN0_RAM).
+    w(0x0004, (r(0x0004) & !3) | 2);
+    w(0x0000, 2 | 2<<2 | 2<<4 | 2<<6 | 2<<8 | 2<<10 | 2<<12 | 2<<14 | 2<<16 | 2<<18);
+    let mut p = 0; while r(0x0001) & 0xfffff != 0xaaaaa && p < 1000 { p += 1; core::hint::spin_loop(); }
+    w(0x0004, r(0x0004) | 0x104);
+    log_line!("vcn-probe stage4 dpg pgfsm_status={:#010x} polls={p} power_status={:#010x}\n", r(0x0001), r(0x0004));
+    // DPG table at S4_FENCE_OFF+0x1000, entries (internal_offset,value).
+    // Internal: base1 byte addr 0x1f800+reg*4; AON (<0x1fa00) -> 0x30000+,
+    // VID -> addr-0x1fa00; dword offset = internal>>2.
     let ctx_mc = fb_base + S4_CONTEXT_OFF;
-    w(0x05b0, ctx_mc as u32); w(0x05b1, (ctx_mc >> 32) as u32);
-    w(0x0246, 0); w(0x0247, 512 * 1024);
     let shared_mc = fb_base + S4_FW_SHARED_OFF;
-    w(0x0623, shared_mc as u32); w(0x0622, (shared_mc >> 32) as u32);
-    w(0x0254, 0); w(0x0255, 0x1000);
-    log_line!("vcn-probe stage4 mc_resume fw_mc={fw_mc:#x} fw_size={fw_size:#x} stack_mc={stack_mc:#x} ctx_mc={ctx_mc:#x} shared_mc={shared_mc:#x} addr_config={:#010x}\n", r(0x004a));
-    sink("vcn-probe heartbeat stage4 vcpu-reset-release start\n");
-    // release VCPU reset, LMI channels
-    w(0x0260, r(0x0260) & !0x8);
-    w(0x01fd, r(0x01fd) & !0x100);
-    w(0x0260, r(0x0260) & !0x2004);
-    w(0x022d, 0);
-    // wait VCPU report bit1, kernel retries VCPU reset up to 10x
-    let mut p = 0u32; let mut status = 0; let mut tries = 0u32;
-    while tries < 10 {
-        let mut q = 0u32;
-        while q < 2_000_000 { status = r(0x026f); if status & 2 != 0 { break; } q += 1; core::hint::spin_loop(); }
-        p += q; tries += 1;
-        if status & 2 != 0 { break; }
-        w(0x0260, r(0x0260) | 0x8);
-        for _ in 0..200_000 { core::hint::spin_loop(); }
-        w(0x0260, r(0x0260) & !0x8);
-        for _ in 0..200_000 { core::hint::spin_loop(); }
+    let entries: [(u32,u32); 36] = [
+        (0x01ec, (1<<2)|(4<<6)), (0x01ea, 0), (0x05a4, 1), (0x05a6, 0),
+        (0x0258, 0xff<<16 | 0x200 | 0x4000), (0x0200, 0),
+        (0x0226, 0x100|0x200|0x1000|0x2000|0x4000|0x8000|(8) | 0x10_0000),
+        (0x0237, 2<<3), (0x0239, 0x4321), (0x023b, 0x4321), (0x023d, 0x210),
+        (0x061f,0),(0x061e,0),(0x0242,0),(0x0243,0),
+        (0x05ac,0),(0x05ad,0),(0x0244,0),(0x0245,128*1024),
+        (0x05b0,ctx_mc as u32),(0x05b1,(ctx_mc>>32) as u32),(0x0246,0),(0x0247,512*1024),
+        (0x0623,shared_mc as u32),(0x0622,(shared_mc>>32) as u32),(0x0254,0),(0x0255,0x1000),
+        (0x004a, r(0x004a)), (0x026c,0x10),(0x026b,0x3),
+        (0x0260,0),(0x01fd,0x1f<<8),(0x0200,2),
+        (0x0263,0),(0x0266,0),(0x026a,0),
+    ];
+    let table_off = S4_FENCE_OFF + 0x1000;
+    for (i,(reg,val)) in entries.iter().enumerate() {
+        let addr = 0x1f800 + reg*4;
+        let internal = if addr < 0x1fa00 { addr - 0x1f800 + 0x30000 } else { addr - 0x1fa00 };
+        vram_write32(bar5, table_off + (i as u64)*8, internal>>2);
+        vram_write32(bar5, table_off + (i as u64)*8 + 4, *val);
     }
-    log_line!("vcn-probe stage4 vcpu_report status={status:#010x} polls={p} tries={tries} scratch9={:#010x} soft_reset={:#010x} cgc_gate={:#010x} power_status={:#010x}\n", r(0x001d), r(0x0260), r(0x01ea), r(0x0004));
+    // PSP submit LOAD_IP_FW type49, continuing ring wptr=32 fence=3.
+    for off in (PSP_CMD_OFF..PSP_CMD_OFF+1024).step_by(4) { vram_write32(bar5, off, 0); }
+    vram_write32(bar5, PSP_CMD_OFF+8, 6);
+    let table_mc = fb_base + table_off;
+    for (i,f) in [table_mc as u32,(table_mc>>32) as u32,(entries.len()*8) as u32,49].iter().enumerate() {
+        vram_write32(bar5, PSP_CMD_OFF+28+(i as u64)*4, *f);
+    }
+    let frame = PSP_RING_OFF + 32*4;
+    for off in (frame..frame+64).step_by(4) { vram_write32(bar5, off, 0); }
+    let cmd_mc = fb_base + PSP_CMD_OFF; let fence_mc2 = fb_base + PSP_FENCE_OFF;
+    vram_write32(bar5, frame, cmd_mc as u32); vram_write32(bar5, frame+4,(cmd_mc>>32) as u32);
+    vram_write32(bar5, frame+12, fence_mc2 as u32); vram_write32(bar5, frame+16,(fence_mc2>>32) as u32);
+    vram_write32(bar5, frame+20, 3);
+    let mp0 = find_block(blocks, HW_ID_MP0).map(|x| x.bases[0]).unwrap_or(0x16000);
+    mmio_write32(bar5, mp0 + MP0_C2PMSG_67, 48);
+    let mut p=0u32; let mut got=0;
+    while p<200_000 { got=vram_read32(bar5, PSP_FENCE_OFF); if got==3 {break;} p+=1; core::hint::spin_loop(); }
+    log_line!("vcn-probe stage4 dpg_sram fence={got} polls={p} resp_status={:#x} entries={} power_status={:#010x} status={:#010x} scratch9={:#010x}\n", vram_read32(bar5, PSP_CMD_OFF+864), entries.len(), r(0x0004), r(0x026f), r(0x001d));
+    log_line!("vcn-probe stage4 mc_resume fw_mc={fw_mc:#x} fw_size={:#x} ctx_mc={ctx_mc:#x} shared_mc={shared_mc:#x} addr_config={:#010x}\n", (fw_len+4+0xfff)&!0xfff, r(0x004a));
     w(0x0200, r(0x0200) | 2);
     w(0x026f, r(0x026f) & !(2 << 1));
     w(0x0263, 0); // RB VMID
@@ -895,7 +889,7 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     for (i, v) in job.iter().enumerate() { vram_write32(bar5, S4_RING_OFF + (i as u64) * 4, *v); }
     w(0x0265, job.len() as u32);
     let mut p = 0u32; let mut fence = 0;
-    while p < 200_000 { fence = vram_read32(bar5, S4_FENCE_OFF); if fence == 0x5a5a { break; } p += 1; core::hint::spin_loop(); }
+    while p < 20_000 { fence = vram_read32(bar5, S4_FENCE_OFF); if fence == 0x5a5a { break; } p += 1; core::hint::spin_loop(); }
     log_line!("vcn-probe stage4 smoke fence={fence:#x} ok={} polls={p} rptr={} wptr={} status={:#010x} scratch9={:#010x}\n",
         fence == 0x5a5a, r(0x0264), r(0x0265), r(0x026f), r(0x001d));
     let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_DOWN_VCN, 0);
