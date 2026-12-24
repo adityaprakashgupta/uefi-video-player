@@ -1167,6 +1167,9 @@ fn stage5_log(
     let mut ib = Vec::new();
     ib_send_cmd(&mut ib, 5, session_mc); // SESSION_CONTEXT_BUFFER
     ib_send_cmd(&mut ib, 0, emb_mc); // MSG_BUFFER
+    // Mesa radv pads the IB to a 16-dword boundary with 0x81ff
+    // nops; firmware is unhappy otherwise. Create IB is 12 dwords.
+    while ib.len() % 16 != 0 { ib.push(0x81ff); }
     for (i, v) in ib.iter().enumerate() {
         vram_write32(bar5, S5_IB_OFF + (i as u64) * 4, *v);
     }
@@ -1247,6 +1250,7 @@ fn stage5_log(
     ib_send_cmd(&mut ib, 2, fb_base + S5_TARGET_OFF); // DECODING_TARGET
     ib.push(0x506); // ENGINE_CNTL
     ib.push(1);
+    while ib.len() % 16 != 0 { ib.push(0x81ff); }
     for (i, v) in ib.iter().enumerate() {
         vram_write32(bar5, S5_IB_OFF + 0x1000 + (i as u64) * 4, *v);
     }
