@@ -41,6 +41,11 @@ oximedia-vp8 = { path = "vendor/oximedia-vp8" }
 # scalar kernels, single-threaded, spin-lock shims for parking_lot.
 rav1d = { path = "vendor/rav1d", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 
+# Vendored oxideav MPEG-1/2 and MPEG-4 Part 2 decoders (MIT),
+# decoder-only, patched for no_std UEFI.
+oxideav-mpeg12video = { path = "vendor/oxideav-mpeg12video" }
+oxideav-mpeg4video = { path = "vendor/oxideav-mpeg4video" }
+
 [profile.release]
 opt-level = 2
 lto = false

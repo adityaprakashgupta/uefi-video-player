@@ -117,6 +117,8 @@ pub fn make_decoder(
         VideoCodec::Vp9 => Box::new(Vp9Decoder::new(threads)),
         VideoCodec::Vp8 => Box::new(Vp8Decoder::new()),
         VideoCodec::Av1 { config_obus } => Box::new(Av1Decoder::new(config_obus.clone())?),
+        VideoCodec::Mpeg2 { config } => Box::new(Mpeg2Decoder::new(config.clone())?),
+        VideoCodec::Mpeg4 { config } => Box::new(Mpeg4Decoder::new(config.clone())?),
     })
 }
 
@@ -608,4 +610,229 @@ fn av1_packet_is_keyframe(data: &[u8]) -> bool {
         offset = offset.saturating_add(size);
     }
     false
+}
+
+/// MPEG-1/MPEG-2 through the vendored `oxideav-mpeg12video`
+/// decoder, single-core (its slice-band threads are serialised for
+/// UEFI). Packets are pictures in coded order; the decoder reorders
+/// B-frames for display. Container PTS values are display stamps, so
+/// they are kept sorted and handed out in display order.
+struct Mpeg2Decoder {
+    config: Vec<u8>,
+    inner: oxideav_mpeg12video::video_sequence::SequenceDecoder,
+    ready: VecDeque<VideoFrame>,
+    pending_pts: Vec<i64>,
+}
+
+impl Mpeg2Decoder {
+    fn new(config: Vec<u8>) -> Result<Self, String> {
+        let mut decoder = Self {
+            config,
+            inner: oxideav_mpeg12video::video_sequence::SequenceDecoder::new(),
+            ready: VecDeque::new(),
+            pending_pts: Vec::new(),
+        };
+        decoder.feed_config();
+        Ok(decoder)
+    }
+
+    fn feed_config(&mut self) {
+        if !self.config.is_empty() {
+            let config = self.config.clone();
+            self.inner.push(&config);
+        }
+    }
+
+    fn drain(&mut self) -> Result<(), String> {
+        loop {
+            match self.inner.next_frame() {
+                Ok(Some(frame)) => {
+                    let pts_us = if self.pending_pts.is_empty() {
+                        0
+                    } else {
+                        self.pending_pts.remove(0)
+                    };
+                    self.ready.push_back(convert_mpeg2_frame(frame, pts_us));
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => return Err(format!("MPEG-2 decode failed: {error}")),
+            }
+        }
+    }
+}
+
+fn convert_mpeg2_frame(
+    frame: oxideav_mpeg12video::video_sequence::DecodedFrame,
+    pts_us: i64,
+) -> VideoFrame {
+    let buffer = frame.frame;
+    let (width, height) = (buffer.width, buffer.height);
+    let (cw, ch) = match buffer.chroma_format {
+        oxideav_mpeg12video::sequence_extension::ChromaFormat::Yuv422 => (width.div_ceil(2), height),
+        oxideav_mpeg12video::sequence_extension::ChromaFormat::Yuv444 => (width, height),
+        _ => (width.div_ceil(2), height.div_ceil(2)),
+    };
+    VideoFrame {
+        width: width as u32,
+        height: height as u32,
+        y: buffer.y.packed_rect(width, height),
+        u: buffer.cb.packed_rect(cw, ch),
+        v: buffer.cr.packed_rect(cw, ch),
+        pts_us,
+        bit_depth: 8,
+        chroma_format: match buffer.chroma_format {
+            oxideav_mpeg12video::sequence_extension::ChromaFormat::Yuv422 => ChromaFormat::Yuv422,
+            oxideav_mpeg12video::sequence_extension::ChromaFormat::Yuv444 => ChromaFormat::Yuv444,
+            _ => ChromaFormat::Yuv420,
+        },
+        // Sequence display extension colour is not surfaced by the
+        // decoder; MPEG-2 content is overwhelmingly BT.601 limited.
+        color_matrix: ColorMatrix::Bt601,
+        full_range: false,
+    }
+}
+
+impl VideoDecoder for Mpeg2Decoder {
+    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
+        // Keep display stamps sorted: coded order differs from
+        // display order around B-frames.
+        let at = self.pending_pts.partition_point(|&pts| pts < packet.pts_us);
+        self.pending_pts.insert(at, packet.pts_us);
+        self.inner.push(&packet.data);
+        self.inner.end_access_unit();
+        self.drain()
+    }
+
+    fn receive_frame(&mut self) -> Option<VideoFrame> {
+        self.ready.pop_front()
+    }
+
+    fn flush(&mut self) {
+        self.inner.finish();
+        let _ = self.drain();
+    }
+
+    fn seek_reset(&mut self) -> Result<(), String> {
+        let inner = oxideav_mpeg12video::video_sequence::SequenceDecoder::new();
+        self.inner = inner;
+        self.ready.clear();
+        self.pending_pts.clear();
+        self.feed_config();
+        Ok(())
+    }
+
+    fn is_keyframe(&self, packet: &Packet) -> bool {
+        // Picture start code 00 00 01 00, then temporal_reference
+        // (10 bits) and picture_coding_type (3 bits, 1 = I).
+        packet.data.windows(6).any(|window| {
+            window[..4] == [0, 0, 1, 0] && (window[5] >> 3) & 0x07 == 1
+        })
+    }
+}
+
+/// MPEG-4 Part 2 through the vendored `oxideav-mpeg4video` decoder,
+/// single-core. Packets are VOPs in coded order; the decoder
+/// reorders B-VOPs and keeps each packet's PTS attached to its frame.
+struct Mpeg4Decoder {
+    config: Vec<u8>,
+    inner: oxideav_mpeg4video::Mpeg4VideoDecoder,
+    ready: VecDeque<VideoFrame>,
+}
+
+impl Mpeg4Decoder {
+    fn new(config: Vec<u8>) -> Result<Self, String> {
+        let mut decoder = Self {
+            config,
+            inner: oxideav_mpeg4video::Mpeg4VideoDecoder::new(),
+            ready: VecDeque::new(),
+        };
+        decoder.feed_config()?;
+        Ok(decoder)
+    }
+
+    fn feed_config(&mut self) -> Result<(), String> {
+        if !self.config.is_empty() {
+            let config = self.config.clone();
+            let frames = self
+                .inner
+                .decode(&config)
+                .map_err(|error| format!("MPEG-4 config decode failed: {error:?}"))?;
+            self.queue(frames);
+            self.ready.clear();
+        }
+        Ok(())
+    }
+
+    fn queue(&mut self, frames: Vec<oxideav_mpeg4video::framestore::DecodedFrame>) {
+        // Visible size from the VOL header; decoded planes are padded
+        // to whole macroblocks.
+        let (visible_w, visible_h) = self
+            .inner
+            .vol()
+            .map(|vol| (usize::from(vol.width), usize::from(vol.height)))
+            .unwrap_or((0, 0));
+        for frame in frames {
+            let (width, height) = (frame.width(), frame.height());
+            let (crop_w, crop_h) = if visible_w > 0 && visible_w <= width {
+                (visible_w, visible_h.min(height))
+            } else {
+                (width, height)
+            };
+            let crop = |plane: &[u8], stride: usize, w: usize, h: usize| {
+                let mut out = Vec::with_capacity(w * h);
+                for row in 0..h {
+                    let start = row * stride;
+                    out.extend_from_slice(&plane[start..start + w]);
+                }
+                out
+            };
+            self.ready.push_back(VideoFrame {
+                width: crop_w as u32,
+                height: crop_h as u32,
+                y: crop(frame.luma_samples(), width, crop_w, crop_h),
+                u: crop(frame.cb_samples(), width / 2, crop_w.div_ceil(2), crop_h.div_ceil(2)),
+                v: crop(frame.cr_samples(), width / 2, crop_w.div_ceil(2), crop_h.div_ceil(2)),
+                pts_us: frame.pts().unwrap_or(0),
+                bit_depth: 8,
+                chroma_format: ChromaFormat::Yuv420,
+                color_matrix: ColorMatrix::Bt601,
+                full_range: false,
+            });
+        }
+    }
+}
+
+impl VideoDecoder for Mpeg4Decoder {
+    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
+        let frames = self
+            .inner
+            .decode_with_pts(&packet.data, Some(packet.pts_us))
+            .map_err(|error| format!("MPEG-4 decode failed: {error:?}"))?;
+        self.queue(frames);
+        Ok(())
+    }
+
+    fn receive_frame(&mut self) -> Option<VideoFrame> {
+        self.ready.pop_front()
+    }
+
+    fn flush(&mut self) {
+        let frames = self.inner.flush();
+        self.queue(frames);
+    }
+
+    fn seek_reset(&mut self) -> Result<(), String> {
+        let inner = oxideav_mpeg4video::Mpeg4VideoDecoder::new();
+        self.inner = inner;
+        self.ready.clear();
+        self.feed_config()
+    }
+
+    fn is_keyframe(&self, packet: &Packet) -> bool {
+        // VOP start code 00 00 01 B6, then vop_coding_type (2 bits,
+        // 0 = I-VOP) at the top of the next byte.
+        packet.data.windows(5).any(|window| {
+            window[..4] == [0, 0, 1, 0xb6] && window[4] >> 6 == 0
+        })
+    }
 }
