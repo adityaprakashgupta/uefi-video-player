@@ -55,9 +55,16 @@ pub enum AudioCodec {
 }
 
 #[derive(Clone, Debug)]
+pub enum VideoCodec {
+    H264 {
+        /// AVCDecoderConfigurationRecord (`avcC`) payload.
+        avcc: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub struct Media {
-    /// AVCDecoderConfigurationRecord (`avcC`) payload.
-    pub avcc: Vec<u8>,
+    pub video_codec: VideoCodec,
     pub audio_codec: Option<AudioCodec>,
     pub packets: Vec<Packet>,
     pub duration_us: u64,
@@ -67,7 +74,7 @@ pub struct Media {
 impl Media {
     pub fn finish(&mut self) {
         // Keep container/decode order. Sorting video packets by PTS would
-        // break H.264 B-frame decoding; OrderedDecoder reorders decoded
+        // break H.264 B-frame decoding; the video decoder reorders decoded
         // frames for display using the PTS metadata attached to each packet.
         self.duration_us = self
             .packets

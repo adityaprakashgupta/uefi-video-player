@@ -5,7 +5,7 @@ use broadcast_matroska::reader::{Mode, Reader, Source, Step};
 use shiguredo_mp4::boxes::SampleEntry;
 use shiguredo_mp4::demux::{Input, Mp4FileDemuxer};
 
-use crate::media::{AudioCodec, Media, Packet, PacketKind};
+use crate::media::{AudioCodec, Media, Packet, PacketKind, VideoCodec};
 
 pub fn demux(data: &[u8], filename: &str) -> Result<Media, String> {
     let lower = filename.to_ascii_lowercase();
@@ -209,7 +209,7 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
         .collect();
 
     let mut media = Media {
-        avcc,
+        video_codec: VideoCodec::H264 { avcc },
         audio_codec,
         packets,
         duration_us: 0,
@@ -453,7 +453,7 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
         .collect();
 
     let mut media = Media {
-        avcc,
+        video_codec: VideoCodec::H264 { avcc },
         audio_codec,
         packets,
         duration_us: 0,
