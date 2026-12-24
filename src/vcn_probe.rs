@@ -835,15 +835,15 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     let shared_mc = fb_base + S4_FW_SHARED_OFF;
     let entries: [(u32,u32); 33] = [
         (0x01ec, (1<<2)|(4<<6)), (0x01ea, 0), (0x05a4, 1), (0x05a6, 0),
-        (0x0258, 0xff<<16 | 0x200 | 0x4000), (0x0200, 0),
-        (0x0226, 0x100|0x200|0x1000|0x2000|0x4000|0x8000|(8) | 0x10_0000),
-        (0x0237, 2<<3), (0x0239, 0x4321), (0x023b, 0x4321), (0x023d, 0x210),
+        (0x0258, 0xff<<20 | 0x200 | 0x2_0000), (0x0200, 0),
+        (0x0226, 0x100|0x200|0x4000|0x1000|0x2000|0x20_0000|8 | 0x10_0000),
+        (0x0237, 2<<3), (0x0239, 0x040c_2040), (0x023b, 0x040c_2040), (0x023d, 0x88),
         (0x061f,0),(0x061e,0),(0x0242,0),(0x0243,0),
         (0x05ac,0),(0x05ad,0),(0x0244,0),(0x0245,128*1024),
         (0x05b0,ctx_mc as u32),(0x05b1,(ctx_mc>>32) as u32),(0x0246,0),(0x0247,512*1024),
         (0x0623,shared_mc as u32),(0x0622,(shared_mc>>32) as u32),(0x0254,0),(0x0255,0x1000),
         (0x004a, r(0x004a)), (0x026c,0x10),(0x026b,0x3),
-        (0x0260,0),(0x01fd,0x1f<<8),(0x0200,2),
+        (0x0260,0),(0x01fd,0x1f<<17),(0x0200,2),
     ];
     let table_off = S4_FENCE_OFF + 0x1000;
     for (i,(reg,val)) in entries.iter().enumerate() {
@@ -969,6 +969,7 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     // indicators (status, scratch9, gp_scratch9, context) en route.
     log_line!("vcn-probe stage4 vcpu pre-submit status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x} soft_reset={:#010x} vcpu_cntl={:#010x} rb_cntl={:#010x} ring_base_lo={:#010x} ring_base_hi={:#010x}\n",
         r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d), r(0x05cb), r(0x027d), r(0x0260), r(0x0258), r(0x0269), r(0x0629), r(0x0628));
+    log_line!("vcn-probe stage4 regs pre-submit cgc_ctrl={:#010x} cgc_gate={:#010x} suvd_gate={:#010x} lmi_ctrl={:#010x} lmi_ctrl2={:#010x} mpc_cntl={:#010x} muxa={:#010x} mux={:#010x} fw_bar={:#010x}_{:08x} fw_size={:#x} stack_bar={:#010x}_{:08x} stack_size={:#x} ctx_bar={:#010x}_{:08x} nc_bar={:#010x}_{:08x} addr_config={:#010x}\n", r(0x01ec), r(0x01ea), r(0x05a4), r(0x0226), r(0x01fd), r(0x0237), r(0x0239), r(0x023d), r(0x061e), r(0x061f), r(0x0243), r(0x05ad), r(0x05ac), r(0x0245), r(0x05b1), r(0x05b0), r(0x0622), r(0x0623), r(0x004a));
     // Bounded fence wait: 1M VRAM polls with a heartbeat log every
     // 100k, so a dead firmware returns to the picker instead of
     // looking like a hang, and the log shows boot progress.
