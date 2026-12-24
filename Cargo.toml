@@ -19,6 +19,11 @@ broadcast-core = { version = "0", default-features = false }
 # x86_64-unknown-uefi, while 1.7 does.
 wide = { version = "=1.7.0", default-features = false }
 
+# Vendored Symphonia codec crates (MPL-2.0) patched for no_std UEFI;
+# only the decoders are used, demuxing is done by this player.
+symphonia-core = { path = "vendor/symphonia-core" }
+symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
+
 [profile.release]
 opt-level = 2
 lto = false

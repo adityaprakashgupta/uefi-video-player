@@ -6,7 +6,7 @@ A Rust UEFI application that plays video with sound before any operating system 
 
 - H.264/AVC decoding with SSSE3 SIMD kernels and frame-threaded decoding across CPU cores through the UEFI MP Services Protocol
 - MP4 and MKV/WebM containers
-- Opus, MP3, FLAC and PCM audio decoding
+- AAC, Opus, MP3, FLAC and PCM audio decoding
 - Direct HD Audio driver for physical laptops and desktops, with an ICH AC97 driver for VirtualBox/QEMU
 - GOP rendering with PTS-based frame dropping, so playback stays in real time and in sync with audio even when the source frame rate is higher than the display path can sustain
 - Playback controls: pause, seek, volume and mute
@@ -16,8 +16,8 @@ Tested on an MSI Bravo 15 (Ryzen 7 5800H, Realtek ALC256): 1280x720 at 30 fps pl
 ## Supported media
 
 - Video: H.264/AVC, 8-bit. HEVC, VP9 and AV1 are not decoded.
-- MP4 audio: Opus, FLAC or MP3. AAC is not decoded and plays silently.
-- MKV audio: Opus, MP3, FLAC or PCM. AAC is not decoded.
+- MP4 audio: AAC-LC, Opus, FLAC or MP3.
+- MKV audio: AAC-LC, Opus, MP3, FLAC or PCM.
 - The whole file is loaded into RAM (512 MiB maximum) and audio is decoded to PCM before playback starts.
 
 Convert a video into a compatible file with FFmpeg:

@@ -6,14 +6,20 @@ use nanoaudio_core::{Configuration, Format};
 use nanoaudio_flac::FlacDecoder;
 use nanoaudio_mp3::Mp3Decoder;
 use nanoaudio_opus::OpusDecoder;
+use symphonia_codec_aac::AacDecoder;
+use symphonia_core::audio::{AudioBufferRef, Signal};
+use symphonia_core::codecs::{
+    CodecParameters, Decoder as SymphoniaDecoder, DecoderOptions, CODEC_TYPE_AAC,
+};
+use symphonia_core::formats::Packet as SymphoniaPacket;
 
 use crate::media::{AudioCodec, Media, PacketKind};
 
 pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub const OUTPUT_CHANNELS: usize = 2;
 
-/// Decode the selected audio track with nanoaudio and convert it to the
-/// 48 kHz, stereo, signed-16-bit PCM format used by the AC97 driver.
+/// Decode the selected audio track and convert it to the 48 kHz, stereo,
+/// signed-16-bit PCM format used by the audio drivers.
 pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
     let Some(codec) = &media.audio_codec else {
         return Ok(Vec::new());
@@ -28,6 +34,7 @@ pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
     }
 
     let (samples, configuration) = match codec {
+        AudioCodec::Aac { extra_data } => decode_aac(&packets, extra_data)?,
         AudioCodec::Mp3 => {
             let mut input = Vec::new();
             for packet in &packets {
@@ -115,6 +122,78 @@ pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
         output = shifted;
     }
     Ok(output)
+}
+
+/// Decode AAC-LC packets with the vendored Symphonia decoder. Output is
+/// interleaved stereo i16 at the stream's own sample rate; the caller
+/// resamples to 48 kHz. A packet that fails to decode becomes 1024 frames
+/// of silence so the audio stays in sync with the video.
+fn decode_aac(
+    packets: &[&crate::media::Packet],
+    extra_data: &[u8],
+) -> Result<(Vec<i16>, Configuration), String> {
+    let mut params = CodecParameters::new();
+    params
+        .for_codec(CODEC_TYPE_AAC)
+        .with_extra_data(Vec::from(extra_data).into_boxed_slice());
+    let mut decoder = AacDecoder::try_new(&params, &DecoderOptions::default())
+        .map_err(|error| format!("AAC decoder setup failed: {error}"))?;
+
+    let mut samples = Vec::new();
+    let mut sample_rate = OUTPUT_SAMPLE_RATE;
+    let mut decoded_packets = 0usize;
+    let mut last_error = String::new();
+
+    for (index, packet) in packets.iter().enumerate() {
+        let symphonia_packet =
+            SymphoniaPacket::new_from_slice(0, index as u64 * 1024, 1024, &packet.data);
+        match decoder.decode(&symphonia_packet) {
+            Ok(AudioBufferRef::F32(buffer)) => {
+                decoded_packets += 1;
+                sample_rate = buffer.spec().rate;
+                let channels = buffer.spec().channels.count().max(1);
+                for frame in 0..buffer.frames() {
+                    // Downmix to stereo: mono is duplicated, extra
+                    // channels are averaged into their side.
+                    let (mut left, mut left_count) = (0.0f32, 0usize);
+                    let (mut right, mut right_count) = (0.0f32, 0usize);
+                    for channel in 0..channels {
+                        let value = buffer.chan(channel)[frame];
+                        if channels == 1 || channel % 2 == 0 {
+                            left += value;
+                            left_count += 1;
+                        }
+                        if channels == 1 || channel % 2 == 1 {
+                            right += value;
+                            right_count += 1;
+                        }
+                    }
+                    samples.push(float_to_i16(left / left_count.max(1) as f32));
+                    samples.push(float_to_i16(right / right_count.max(1) as f32));
+                }
+            }
+            Ok(_) => {
+                last_error = String::from("unexpected AAC sample format");
+                samples.resize(samples.len() + 1024 * OUTPUT_CHANNELS, 0);
+            }
+            Err(error) => {
+                last_error = format!("{error}");
+                samples.resize(samples.len() + 1024 * OUTPUT_CHANNELS, 0);
+            }
+        }
+    }
+
+    if decoded_packets == 0 {
+        return Err(format!("AAC decode failed: {last_error}"));
+    }
+    Ok((
+        samples,
+        Configuration::new(sample_rate, OUTPUT_CHANNELS as u8, Format::I16),
+    ))
+}
+
+fn float_to_i16(value: f32) -> i16 {
+    (value.clamp(-1.0, 1.0) * 32_767.0) as i16
 }
 
 fn decode_with_nanoaudio<D>(decoder: &mut D, input: &[u8]) -> Result<(Vec<i16>, Configuration), String>

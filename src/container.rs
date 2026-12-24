@@ -124,11 +124,28 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
                 if object_type == 0x6b || object_type == 0x69 {
                     audio_codec = Some(AudioCodec::Mp3);
                     description.push_str(" + MP3");
+                } else if object_type == 0x40 {
+                    // MPEG-4 Audio (AAC). The decoder-specific info in
+                    // the esds descriptor is the AudioSpecificConfig.
+                    match &mp4a.esds_box.es.dec_config_descr.dec_specific_info {
+                        Some(info) if info.payload.len() >= 2 => {
+                            audio_codec = Some(AudioCodec::Aac {
+                                extra_data: info.payload.clone(),
+                            });
+                            description.push_str(" + AAC");
+                        }
+                        _ => {
+                            audio_codec = Some(AudioCodec::Unsupported(String::from(
+                                "MP4 AAC track has no AudioSpecificConfig",
+                            )));
+                            description.push_str(" + unsupported AAC audio");
+                        }
+                    }
                 } else {
                     audio_codec = Some(AudioCodec::Unsupported(format!(
-                        "MP4 audio object type 0x{object_type:02x} (AAC is not decoded by nanoaudio)"
+                        "MP4 audio object type 0x{object_type:02x} is not supported"
                     )));
-                    description.push_str(" + unsupported AAC audio");
+                    description.push_str(" + unsupported audio");
                 }
             }
             _ => {}
@@ -295,6 +312,19 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
         }
         let codec = match track.codec_id.as_str() {
             "A_MPEG/L3" => Some(AudioCodec::Mp3),
+            // A_AAC, A_AAC/MPEG2/LC, A_AAC/MPEG4/LC/SBR and friends.
+            // CodecPrivate holds the AudioSpecificConfig.
+            codec if codec == "A_AAC" || codec.starts_with("A_AAC/") => {
+                if track.codec_private.len() >= 2 {
+                    Some(AudioCodec::Aac {
+                        extra_data: track.codec_private.clone(),
+                    })
+                } else {
+                    Some(AudioCodec::Unsupported(String::from(
+                        "MKV AAC track has no AudioSpecificConfig",
+                    )))
+                }
+            }
             "A_OPUS" => {
                 let private = &track.codec_private;
                 if private.len() >= 19 && &private[..8] == b"OpusHead" {
@@ -332,7 +362,7 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
                 })
             }
             codec if codec.starts_with("A_") => Some(AudioCodec::Unsupported(format!(
-                "MKV audio codec {codec} is not decoded by nanoaudio"
+                "MKV audio codec {codec} is not supported"
             ))),
             _ => None,
         };

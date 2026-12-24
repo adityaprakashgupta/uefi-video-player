@@ -13,3 +13,5 @@ shiguredo_mp4 = "2026"
 broadcast-matroska = { version = "0", default-features = false }
 broadcast-core = { version = "0", default-features = false }
 wide = { version = "=1.7.0", default-features = false }
+symphonia-core = { path = "../../vendor/symphonia-core" }
+symphonia-codec-aac = { path = "../../vendor/symphonia-codec-aac" }
