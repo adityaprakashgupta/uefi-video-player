@@ -335,7 +335,7 @@ pub fn probe_log(fw: Option<&[u8]>, sink: &mut dyn FnMut(&str)) {
                         sink(&s3);
                         if let Some((fb, fw_len, fw_mc)) = s4args {
                             sink("vcn-probe heartbeat stage4 start\n");
-                            stage4_log(bar5, &blocks, fb, fw_len, fw_mc, sink);
+                            stage4_log(bar5, bar_address(bars[2], bars[3]), &blocks, fb, fw_len, fw_mc, sink);
                             sink("vcn-probe heartbeat stage4 returned\n");
                         } else {
                             sink("vcn-probe heartbeat stage4 skipped\n");
@@ -789,7 +789,7 @@ const S4_RING_OFF: u64 = S4_CONTEXT_OFF + 0x8_0000;
 const S4_RING_SIZE: u32 = 0x1_0000;
 const S4_FENCE_OFF: u64 = S4_RING_OFF + 0x1_0000;
 
-fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u64, sink: &mut dyn FnMut(&str)) {
+fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u64, sink: &mut dyn FnMut(&str)) {
     macro_rules! log_line {
         ($($arg:tt)*) => { sink(&format!($($arg)*)) };
     }
@@ -913,7 +913,31 @@ fn stage4_log(bar5: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u
     ];
     sink("vcn-probe heartbeat stage4 smoke-submit start\n");
     for (i, v) in job.iter().enumerate() { vram_write32(bar5, S4_RING_OFF + (i as u64) * 4, *v); }
+    // Kernel DPG submit (vcn_v2_0_dec_ring_set_wptr): SCRATCH2 shadow
+    // wptr|0x80000000, then the doorbell. Writing RBC_RB_WPTR alone
+    // never wakes DPG firmware (rptr stayed 0, fence never landed).
+    // Decode submission also unpauses DPG (NJ req clear, no wait);
+    // setting NJ req is the pause request used for encode.
+    // Doorbell: VCN0_1 qword index 0xf8, dword index 0x1f0 in BAR2.
+    // MMSCH0 range (NBIO base_idx 2 + 0x1d3): OFFSET=0x1f0, SIZE=8.
+    const DB_INDEX: u32 = 0x1f0;
+    let nbif = find_block(blocks, 108).map(|x| x.bases[2]).unwrap_or(0xd20);
+    let mmsch = nbif + 0x01d3;
+    let aper = nbif + 0x00c0;
+    let mmsch_before = mmio_read32(bar5, mmsch);
+    let aper_before = mmio_read32(bar5, aper);
+    mmio_write32(bar5, aper, aper_before | 1);
+    mmio_write32(bar5, mmsch, (mmsch_before & !0x001f_0ffc) | (DB_INDEX << 2) | (8 << 16));
+    w(0x0014, r(0x0014) & !4);
+    w(0x0016, job.len() as u32 | 0x8000_0000); // UVD_SCRATCH2
     w(0x0265, job.len() as u32);
+    if doorbell_bar != 0 {
+        // SAFETY: BAR2 is the AMD doorbell aperture; DB_INDEX is the
+        // kernel-assigned VCN decode doorbell dword offset.
+        unsafe { core::ptr::write_volatile((doorbell_bar + (DB_INDEX as u64) * 4) as *mut u32, job.len() as u32) }
+    }
+    log_line!("vcn-probe stage4 doorbell bar={doorbell_bar:#x} index={DB_INDEX:#x} mmsch_before={mmsch_before:#010x} mmsch_after={:#010x} aper_before={aper_before:#010x} aper_after={:#010x} scratch2={:#010x} dpg_pause={:#010x}\n",
+        mmio_read32(bar5, mmsch), mmio_read32(bar5, aper), r(0x0016), r(0x0014));
     let mut p = 0u32; let mut fence = 0;
     while p < 20_000 { fence = vram_read32(bar5, S4_FENCE_OFF); if fence == 0x5a5a { break; } p += 1; core::hint::spin_loop(); }
     log_line!("vcn-probe stage4 smoke fence={fence:#x} ok={} polls={p} rptr={} wptr={} status={:#010x} scratch9={:#010x}\n",
