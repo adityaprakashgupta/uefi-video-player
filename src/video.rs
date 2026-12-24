@@ -42,13 +42,15 @@ impl VideoFrame {
     pub fn chroma_width(&self) -> u32 {
         match self.chroma_format {
             ChromaFormat::Yuv444 => self.width,
-            _ => self.width / 2,
+            // Packed planes carry ceil(width / 2) samples, which
+            // matters at odd widths (VP8/VP9).
+            _ => self.width.div_ceil(2),
         }
     }
 
     pub fn chroma_height(&self) -> u32 {
         match self.chroma_format {
-            ChromaFormat::Yuv420 => self.height / 2,
+            ChromaFormat::Yuv420 => self.height.div_ceil(2),
             _ => self.height,
         }
     }
@@ -99,6 +101,7 @@ pub fn make_decoder(
     Ok(match codec {
         VideoCodec::H264 { avcc } => Box::new(H264Decoder::new(avcc.clone(), threads)?),
         VideoCodec::Vp9 => Box::new(Vp9Decoder::new(threads)),
+        VideoCodec::Vp8 => Box::new(Vp8Decoder::new()),
     })
 }
 
@@ -310,5 +313,64 @@ impl VideoDecoder for Vp9Decoder {
         let show_existing = (first >> bit) & 1;
         let frame_type = (first >> (bit + 1)) & 1;
         show_existing == 0 && frame_type == 0
+    }
+}
+
+/// VP8 through the vendored `oximedia-vp8` decoder. Packets are
+/// whole VP8 frames as stored in MKV/WebM/MP4. VP8 has no frame
+/// reordering and no tile parallelism, so decoding is single-core;
+/// hidden alternate-reference frames are consumed inside the
+/// decoder and never queued for display.
+struct Vp8Decoder {
+    inner: oximedia_vp8::Vp8Decoder,
+    ready: VecDeque<VideoFrame>,
+}
+
+impl Vp8Decoder {
+    fn new() -> Self {
+        Self {
+            inner: oximedia_vp8::Vp8Decoder::new(),
+            ready: VecDeque::new(),
+        }
+    }
+}
+
+impl VideoDecoder for Vp8Decoder {
+    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
+        let frame = self
+            .inner
+            .decode_frame(&packet.data)
+            .map_err(|error| format!("VP8 decode failed: {error}"))?;
+        if frame.show_frame {
+            self.ready.push_back(VideoFrame {
+                width: frame.width,
+                height: frame.height,
+                y: frame.y,
+                u: frame.u,
+                v: frame.v,
+                pts_us: packet.pts_us,
+                bit_depth: 8,
+                chroma_format: ChromaFormat::Yuv420,
+            });
+        }
+        Ok(())
+    }
+
+    fn receive_frame(&mut self) -> Option<VideoFrame> {
+        self.ready.pop_front()
+    }
+
+    fn flush(&mut self) {}
+
+    fn seek_reset(&mut self) -> Result<(), String> {
+        self.inner.reset();
+        self.ready.clear();
+        Ok(())
+    }
+
+    fn is_keyframe(&self, packet: &Packet) -> bool {
+        // Frame tag bit 0: 0 = key frame, 1 = inter frame
+        // (RFC 6386 section 9.1).
+        packet.data.first().is_some_and(|tag| tag & 1 == 0)
     }
 }

@@ -100,6 +100,11 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
                 video_codec = Some(VideoCodec::Vp9);
                 description.push_str(" VP9");
             }
+            SampleEntry::Vp08(_) if video_track.is_none() => {
+                video_track = Some(*track_id);
+                video_codec = Some(VideoCodec::Vp8);
+                description.push_str(" VP8");
+            }
             SampleEntry::Opus(opus) if audio_track.is_none() => {
                 audio_track = Some(*track_id);
                 audio_codec = Some(AudioCodec::Opus {
@@ -195,7 +200,7 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
 
     let (Some(video_track), Some(video_codec)) = (video_track, video_codec) else {
         return Err(String::from(
-            "MP4 has no supported video track (H.264 avc1 or VP9 vp09)",
+            "MP4 has no supported video track (H.264 avc1, VP9 vp09 or VP8 vp08)",
         ));
     };
 
@@ -338,13 +343,21 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
 
     let video = tracks
         .iter()
-        .find(|track| track.codec_id == "V_MPEG4/ISO/AVC" || track.codec_id == "V_VP9")
+        .find(|track| {
+            track.codec_id == "V_MPEG4/ISO/AVC"
+                || track.codec_id == "V_VP9"
+                || track.codec_id == "V_VP8"
+        })
         .ok_or_else(|| {
-            String::from("MKV has no supported video track (H.264 V_MPEG4/ISO/AVC or V_VP9)")
+            String::from(
+                "MKV has no supported video track (H.264 V_MPEG4/ISO/AVC, V_VP9 or V_VP8)",
+            )
         })?;
     let video_track = video.number;
     let (video_codec, video_name) = if video.codec_id == "V_VP9" {
         (VideoCodec::Vp9, "VP9")
+    } else if video.codec_id == "V_VP8" {
+        (VideoCodec::Vp8, "VP8")
     } else {
         let avcc = video.codec_private.clone();
         if avcc.is_empty() {

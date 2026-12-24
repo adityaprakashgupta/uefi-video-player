@@ -1,0 +1,8 @@
+[package]
+name = "oximedia-vp8"
+version = "0.2.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pure-Rust VP8 video decoder, vendored from oximedia-codec and patched for no_std UEFI"
+
+[dependencies]

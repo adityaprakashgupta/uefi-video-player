@@ -51,13 +51,13 @@ fn main() -> Status {
     }
     uefi::println!("UEFI Video Player - BUILD v37 SIMD SSSE3+MP frame-threaded decode ({simd_mode})");
     uefi::println!("[v37] entry ok, SSE enable ok");
-    uefi::println!("Looking for VIDEO.MP4 or VIDEO.MKV on a FAT filesystem...");
+    uefi::println!("Looking for VIDEO.MP4, VIDEO.MKV or VIDEO.WEBM on a FAT filesystem...");
     match run() {
         Ok(()) => Status::SUCCESS,
         Err(message) => {
             uefi::println!("Error: {message}");
             uefi::println!(
-                "Put VIDEO.MP4 or VIDEO.MKV beside BOOTX64.EFI or in the filesystem root."
+                "Put VIDEO.MP4, VIDEO.MKV or VIDEO.WEBM beside BOOTX64.EFI or in the filesystem root."
             );
             boot::stall(Duration::from_secs(10));
             Status::ABORTED
