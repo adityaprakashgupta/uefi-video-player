@@ -98,6 +98,7 @@ pub fn make_decoder(
 ) -> Result<Box<dyn VideoDecoder>, String> {
     Ok(match codec {
         VideoCodec::H264 { avcc } => Box::new(H264Decoder::new(avcc.clone(), threads)?),
+        VideoCodec::Vp9 => Box::new(Vp9Decoder::new(threads)),
     })
 }
 
@@ -197,5 +198,117 @@ impl VideoDecoder for H264Decoder {
         parse_avcc(&packet.data, self.length_size)
             .iter()
             .any(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
+    }
+}
+
+/// VP9 through the vendored `vp9-mt` decoder. Tile columns decode on
+/// the host executor cores (MP Services AP pool, registered in main);
+/// without an executor it runs single-core. Packets are whole VP9
+/// frames or superframes as stored in MKV/WebM/MP4. VP9 has no frame
+/// reordering: shown frames come out in packet order, hidden alt-ref
+/// frames are consumed inside the decoder.
+struct Vp9Decoder {
+    threads: usize,
+    inner: vp9_mt::Vp9Decoder,
+    ready: VecDeque<VideoFrame>,
+}
+
+impl Vp9Decoder {
+    fn new(threads: usize) -> Self {
+        Self {
+            threads,
+            inner: vp9_mt::Vp9Decoder::with_threads(threads.max(1)),
+            ready: VecDeque::new(),
+        }
+    }
+
+    fn drain(&mut self) {
+        loop {
+            match self.inner.next_picture() {
+                Ok(picture) => self.ready.push_back(convert_picture(&picture)),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Copy a decoded VP9 picture into tightly packed 8-bit planes.
+/// 10/12-bit samples are shifted down to 8 bits until the renderer
+/// grows a native high-bit-depth path.
+fn convert_picture(picture: &vp9_mt::Picture) -> VideoFrame {
+    let shift = picture.bit_depth().saturating_sub(8);
+    let plane = |index: usize| {
+        let (samples, stride) = picture.plane(index);
+        let (width, height) = picture.plane_size(index);
+        let mut out = Vec::with_capacity(width * height);
+        for row in 0..height {
+            out.extend(
+                samples[row * stride..row * stride + width]
+                    .iter()
+                    .map(|sample| (sample >> shift).min(255) as u8),
+            );
+        }
+        out
+    };
+    VideoFrame {
+        width: picture.width(),
+        height: picture.height(),
+        y: plane(0),
+        u: plane(1),
+        v: plane(2),
+        pts_us: picture.pts.unwrap_or(0),
+        bit_depth: 8,
+        chroma_format: match picture.subsampling() {
+            (1, 1) => ChromaFormat::Yuv420,
+            (1, 0) => ChromaFormat::Yuv422,
+            _ => ChromaFormat::Yuv444,
+        },
+    }
+}
+
+impl VideoDecoder for Vp9Decoder {
+    fn send_packet(&mut self, packet: &Packet) -> Result<(), String> {
+        self.inner
+            .push(&packet.data, Some(packet.pts_us))
+            .map_err(|error| format!("VP9 decode failed: {error}"))?;
+        self.drain();
+        Ok(())
+    }
+
+    fn receive_frame(&mut self) -> Option<VideoFrame> {
+        self.ready.pop_front()
+    }
+
+    fn flush(&mut self) {
+        self.drain();
+    }
+
+    fn seek_reset(&mut self) -> Result<(), String> {
+        // vp9-mt flush() only marks end-of-stream; a fresh decoder is
+        // the clean seek restart, built before the old one drops.
+        let inner = vp9_mt::Vp9Decoder::with_threads(self.threads.max(1));
+        self.inner = inner;
+        self.ready.clear();
+        Ok(())
+    }
+
+    fn is_keyframe(&self, packet: &Packet) -> bool {
+        // Uncompressed header: frame marker (2 bits), profile (2 bits),
+        // show_existing_frame (1 bit), frame_type (1 bit, 0 = key).
+        // Profile 3 carries one extra reserved bit before show_existing.
+        let Some(&first) = packet.data.first() else {
+            return false;
+        };
+        if first & 0x03 != 0x02 {
+            return false;
+        }
+        let profile = ((first >> 2) & 1) | (((first >> 3) & 1) << 1);
+        let mut bit = 4;
+        if profile == 3 {
+            bit += 1;
+        }
+        let show_existing = (first >> bit) & 1;
+        let frame_type = (first >> (bit + 1)) & 1;
+        show_existing == 0 && frame_type == 0
     }
 }

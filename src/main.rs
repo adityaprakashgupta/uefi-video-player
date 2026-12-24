@@ -373,6 +373,7 @@ impl Renderer {
         uefi::println!("[v37] MP cores={} workers={} status={}", workers.total_cores, workers.count, workers.status);
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
+            vp9_mt::set_executor(mp::submit);
         }
         Ok(Self {
             gop,
