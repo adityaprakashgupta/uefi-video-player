@@ -5,6 +5,8 @@ mod media;
 mod container;
 #[path = "../../../src/audio.rs"]
 mod audio;
+#[path = "../../../src/presentation.rs"]
+mod presentation;
 #[path = "../../../src/video.rs"]
 mod video;
 
@@ -22,17 +24,56 @@ fn main() {
     let mut decoder = video::make_decoder(&media.video_codec, 1).unwrap();
     let mut frames = 0;
     let mut dims = (0, 0);
+    let mut first: Option<video::VideoFrame> = None;
     for packet in media.packets.iter().filter(|p| p.kind == media::PacketKind::Video) {
         decoder.send_packet(packet).unwrap();
         while let Some(frame) = decoder.receive_frame() {
             frames += 1;
             dims = (frame.width, frame.height);
+            if first.is_none() {
+                first = Some(frame);
+            }
         }
     }
     decoder.flush();
     while let Some(frame) = decoder.receive_frame() {
         frames += 1;
         dims = (frame.width, frame.height);
+        if first.is_none() {
+            first = Some(frame);
+        }
     }
     println!("frames={} dims={}x{}", frames, dims.0, dims.1);
+    if let Some(frame) = first {
+        // Convert the centre pixel through the renderer's converter.
+        let bps = frame.bytes_per_sample();
+        let sample = |plane: &[u8], index: usize| -> i32 {
+            if bps == 2 {
+                i32::from(u16::from_le_bytes([plane[index * 2], plane[index * 2 + 1]]))
+            } else {
+                i32::from(plane[index])
+            }
+        };
+        let (cx, cy) = (frame.width as usize / 2, frame.height as usize / 2);
+        let (ccx, ccy) = (
+            (cx * frame.chroma_width() as usize / frame.width as usize)
+                .min(frame.chroma_width() as usize - 1),
+            (cy * frame.chroma_height() as usize / frame.height as usize)
+                .min(frame.chroma_height() as usize - 1),
+        );
+        let converter = presentation::ColorConverter::new(
+            frame.bit_depth,
+            frame.color_matrix,
+            frame.full_range,
+        );
+        let (r, g, b) = converter.convert(
+            sample(&frame.y, cy * frame.width as usize + cx),
+            sample(&frame.u, ccy * frame.chroma_width() as usize + ccx),
+            sample(&frame.v, ccy * frame.chroma_width() as usize + ccx),
+        );
+        println!(
+            "bit_depth={} matrix={:?} full_range={} centre_rgb=({},{},{})",
+            frame.bit_depth, frame.color_matrix, frame.full_range, r, g, b
+        );
+    }
 }

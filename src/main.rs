@@ -398,9 +398,9 @@ impl Renderer {
     }
 
     fn render(&mut self, frame: &VideoFrame, overlay: Option<&str>) -> Result<(), String> {
-        if frame.bit_depth != 8 {
+        if !matches!(frame.bit_depth, 8 | 10 | 12) {
             return Err(format!(
-                "only 8-bit video is rendered by this player, got {}-bit",
+                "only 8/10/12-bit video is rendered by this player, got {}-bit",
                 frame.bit_depth
             ));
         }
@@ -460,7 +460,17 @@ impl Renderer {
             chroma_h: chroma_height,
             target_w: self.target_width,
             target_h: self.target_height,
-            yuv422: matches!(frame.chroma_format, ChromaFormat::Yuv422),
+            chroma_sub_x: matches!(
+                frame.chroma_format,
+                ChromaFormat::Yuv420 | ChromaFormat::Yuv422
+            ),
+            chroma_sub_y: matches!(
+                frame.chroma_format,
+                ChromaFormat::Yuv420 | ChromaFormat::Yuv440
+            ),
+            bit_depth: frame.bit_depth,
+            color_matrix: frame.color_matrix,
+            full_range: frame.full_range,
         };
         if RENDER_PARALLEL {
             self.workers.run(&job);
