@@ -938,10 +938,26 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     }
     log_line!("vcn-probe stage4 doorbell bar={doorbell_bar:#x} index={DB_INDEX:#x} mmsch_before={mmsch_before:#010x} mmsch_after={:#010x} aper_before={aper_before:#010x} aper_after={:#010x} scratch2={:#010x} dpg_pause={:#010x}\n",
         mmio_read32(bar5, mmsch), mmio_read32(bar5, aper), r(0x0016), r(0x0014));
+    // Firmware boots when the tiles wake; the non-DPG kernel path
+    // waits for UVD_STATUS VCPU_REPORT (bit 1) for up to a second.
+    // The old 20k fence poll could expire before the VCPU even
+    // started, so poll far longer and sample the firmware-running
+    // indicators (status, scratch9, gp_scratch9, context) en route.
+    log_line!("vcn-probe stage4 vcpu pre-submit status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x} soft_reset={:#010x} vcpu_cntl={:#010x} rb_cntl={:#010x} ring_base_lo={:#010x} ring_base_hi={:#010x}\n",
+        r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d), r(0x05cb), r(0x027d), r(0x0260), r(0x0258), r(0x0269), r(0x0629), r(0x0628));
     let mut p = 0u32; let mut fence = 0;
-    while p < 20_000 { fence = vram_read32(bar5, S4_FENCE_OFF); if fence == 0x5a5a { break; } p += 1; core::hint::spin_loop(); }
-    log_line!("vcn-probe stage4 smoke fence={fence:#x} ok={} polls={p} rptr={} wptr={} status={:#010x} scratch9={:#010x}\n",
-        fence == 0x5a5a, r(0x0264), r(0x0265), r(0x026f), r(0x001d));
+    while p < 2_000_000 {
+        fence = vram_read32(bar5, S4_FENCE_OFF);
+        if fence == 0x5a5a { break; }
+        p += 1;
+        if p % 200_000 == 0 {
+            log_line!("vcn-probe stage4 smoke-wait polls={p} fence={fence:#x} rptr={} status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x} power_status={:#010x} pgfsm_status={:#010x}\n",
+                r(0x0264), r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d), r(0x05cb), r(0x027d), r(0x0004), r(0x0001));
+        }
+        core::hint::spin_loop();
+    }
+    log_line!("vcn-probe stage4 smoke fence={fence:#x} ok={} polls={p} rptr={} wptr={} status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x}\n",
+        fence == 0x5a5a, r(0x0264), r(0x0265), r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d), r(0x05cb), r(0x027d));
     // Kernel stop_dpg: unpause, clear PG_MODE, then SMU power off.
     w(0x0014, r(0x0014) & !4);
     w(0x0004, r(0x0004) & !4);
