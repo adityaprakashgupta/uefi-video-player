@@ -7,9 +7,12 @@ use nanoaudio_flac::FlacDecoder;
 use nanoaudio_mp3::Mp3Decoder;
 use nanoaudio_opus::OpusDecoder;
 use symphonia_codec_aac::AacDecoder;
+use symphonia_codec_alac::AlacDecoder;
+use symphonia_codec_vorbis::VorbisDecoder;
 use symphonia_core::audio::{AudioBufferRef, Signal};
 use symphonia_core::codecs::{
-    CodecParameters, Decoder as SymphoniaDecoder, DecoderOptions, CODEC_TYPE_AAC,
+    CodecParameters, CodecType, Decoder as SymphoniaDecoder, DecoderOptions, CODEC_TYPE_AAC,
+    CODEC_TYPE_ALAC, CODEC_TYPE_VORBIS,
 };
 use symphonia_core::formats::Packet as SymphoniaPacket;
 
@@ -34,7 +37,31 @@ pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
     }
 
     let (samples, configuration) = match codec {
-        AudioCodec::Aac { extra_data } => decode_aac(&packets, extra_data)?,
+        AudioCodec::Aac { extra_data } => {
+            decode_symphonia::<AacDecoder>(&packets, extra_data, CODEC_TYPE_AAC, "AAC", 1024)?
+        }
+        AudioCodec::Vorbis { extra_data } => decode_symphonia::<VorbisDecoder>(
+            &packets,
+            extra_data,
+            CODEC_TYPE_VORBIS,
+            "Vorbis",
+            0,
+        )?,
+        AudioCodec::Alac { extra_data } => {
+            // The magic cookie starts with the frame length; a failed
+            // packet becomes that many frames of silence to keep sync.
+            let frame_length = extra_data
+                .get(..4)
+                .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+                .unwrap_or(4096);
+            decode_symphonia::<AlacDecoder>(
+                &packets,
+                extra_data,
+                CODEC_TYPE_ALAC,
+                "ALAC",
+                frame_length,
+            )?
+        }
         AudioCodec::Mp3 => {
             let mut input = Vec::new();
             for packet in &packets {
@@ -124,20 +151,26 @@ pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
     Ok(output)
 }
 
-/// Decode AAC-LC packets with the vendored Symphonia decoder. Output is
+/// Decode packets with a vendored Symphonia decoder. Output is
 /// interleaved stereo i16 at the stream's own sample rate; the caller
-/// resamples to 48 kHz. A packet that fails to decode becomes 1024 frames
-/// of silence so the audio stays in sync with the video.
-fn decode_aac(
+/// resamples to 48 kHz. A packet that fails to decode becomes
+/// `silence_frames` frames of silence so the audio stays in sync with
+/// the video (0 for variable-length codecs such as Vorbis, whose first
+/// packet also legitimately produces no output while the decoder primes
+/// its overlap-add state).
+fn decode_symphonia<D: SymphoniaDecoder>(
     packets: &[&crate::media::Packet],
     extra_data: &[u8],
+    codec_type: CodecType,
+    name: &str,
+    silence_frames: usize,
 ) -> Result<(Vec<i16>, Configuration), String> {
     let mut params = CodecParameters::new();
     params
-        .for_codec(CODEC_TYPE_AAC)
+        .for_codec(codec_type)
         .with_extra_data(Vec::from(extra_data).into_boxed_slice());
-    let mut decoder = AacDecoder::try_new(&params, &DecoderOptions::default())
-        .map_err(|error| format!("AAC decoder setup failed: {error}"))?;
+    let mut decoder = D::try_new(&params, &DecoderOptions::default())
+        .map_err(|error| format!("{name} decoder setup failed: {error}"))?;
 
     let mut samples = Vec::new();
     let mut sample_rate = OUTPUT_SAMPLE_RATE;
@@ -148,48 +181,65 @@ fn decode_aac(
         let symphonia_packet =
             SymphoniaPacket::new_from_slice(0, index as u64 * 1024, 1024, &packet.data);
         match decoder.decode(&symphonia_packet) {
-            Ok(AudioBufferRef::F32(buffer)) => {
+            Ok(buffer) => {
                 decoded_packets += 1;
                 sample_rate = buffer.spec().rate;
-                let channels = buffer.spec().channels.count().max(1);
-                for frame in 0..buffer.frames() {
-                    // Downmix to stereo: mono is duplicated, extra
-                    // channels are averaged into their side.
-                    let (mut left, mut left_count) = (0.0f32, 0usize);
-                    let (mut right, mut right_count) = (0.0f32, 0usize);
-                    for channel in 0..channels {
-                        let value = buffer.chan(channel)[frame];
-                        if channels == 1 || channel % 2 == 0 {
-                            left += value;
-                            left_count += 1;
-                        }
-                        if channels == 1 || channel % 2 == 1 {
-                            right += value;
-                            right_count += 1;
-                        }
-                    }
-                    samples.push(float_to_i16(left / left_count.max(1) as f32));
-                    samples.push(float_to_i16(right / right_count.max(1) as f32));
-                }
-            }
-            Ok(_) => {
-                last_error = String::from("unexpected AAC sample format");
-                samples.resize(samples.len() + 1024 * OUTPUT_CHANNELS, 0);
+                append_downmixed(&buffer, &mut samples);
             }
             Err(error) => {
                 last_error = format!("{error}");
-                samples.resize(samples.len() + 1024 * OUTPUT_CHANNELS, 0);
+                samples.resize(samples.len() + silence_frames * OUTPUT_CHANNELS, 0);
             }
         }
     }
 
     if decoded_packets == 0 {
-        return Err(format!("AAC decode failed: {last_error}"));
+        return Err(format!("{name} decode failed: {last_error}"));
     }
     Ok((
         samples,
         Configuration::new(sample_rate, OUTPUT_CHANNELS as u8, Format::I16),
     ))
+}
+
+/// Downmix one planar Symphonia buffer to interleaved stereo i16: mono
+/// is duplicated, extra channels are averaged into their side.
+fn append_downmixed(buffer: &AudioBufferRef<'_>, samples: &mut Vec<i16>) {
+    let channels = buffer.spec().channels.count().max(1);
+    for frame in 0..buffer.frames() {
+        let (mut left, mut left_count) = (0.0f32, 0usize);
+        let (mut right, mut right_count) = (0.0f32, 0usize);
+        for channel in 0..channels {
+            let value = match buffer {
+                AudioBufferRef::F32(buf) => buf.chan(channel)[frame],
+                AudioBufferRef::S32(buf) => buf.chan(channel)[frame] as f32 / 2_147_483_648.0,
+                AudioBufferRef::S16(buf) => f32::from(buf.chan(channel)[frame]) / 32_768.0,
+                AudioBufferRef::S24(buf) => buf.chan(channel)[frame].0 as f32 / 8_388_608.0,
+                AudioBufferRef::S8(buf) => f32::from(buf.chan(channel)[frame]) / 128.0,
+                AudioBufferRef::U8(buf) => (f32::from(buf.chan(channel)[frame]) - 128.0) / 128.0,
+                AudioBufferRef::U16(buf) => {
+                    (f32::from(buf.chan(channel)[frame]) - 32_768.0) / 32_768.0
+                }
+                AudioBufferRef::U24(buf) => {
+                    (buf.chan(channel)[frame].0 as f32 - 8_388_608.0) / 8_388_608.0
+                }
+                AudioBufferRef::U32(buf) => {
+                    (buf.chan(channel)[frame] as f64 - 2_147_483_648.0) as f32 / 2_147_483_648.0
+                }
+                AudioBufferRef::F64(buf) => buf.chan(channel)[frame] as f32,
+            };
+            if channels == 1 || channel % 2 == 0 {
+                left += value;
+                left_count += 1;
+            }
+            if channels == 1 || channel % 2 == 1 {
+                right += value;
+                right_count += 1;
+            }
+        }
+        samples.push(float_to_i16(left / left_count.max(1) as f32));
+        samples.push(float_to_i16(right / right_count.max(1) as f32));
+    }
 }
 
 fn float_to_i16(value: f32) -> i16 {

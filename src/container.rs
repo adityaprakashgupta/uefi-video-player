@@ -148,6 +148,23 @@ fn demux_mp4(data: &[u8]) -> Result<Media, String> {
                     description.push_str(" + unsupported audio");
                 }
             }
+            SampleEntry::Unknown(unknown)
+                if audio_track.is_none() && unknown.box_type.as_bytes() == b"alac" =>
+            {
+                audio_track = Some(*track_id);
+                match alac_magic_cookie(&unknown.payload) {
+                    Some(cookie) => {
+                        audio_codec = Some(AudioCodec::Alac { extra_data: cookie });
+                        description.push_str(" + ALAC");
+                    }
+                    None => {
+                        audio_codec = Some(AudioCodec::Unsupported(String::from(
+                            "MP4 ALAC track has no magic cookie",
+                        )));
+                        description.push_str(" + unsupported ALAC audio");
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -325,6 +342,28 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
                     )))
                 }
             }
+            "A_VORBIS" => match vorbis_extra_data(&track.codec_private) {
+                Some(extra_data) => Some(AudioCodec::Vorbis { extra_data }),
+                None => Some(AudioCodec::Unsupported(String::from(
+                    "MKV Vorbis track has malformed CodecPrivate headers",
+                ))),
+            },
+            "A_ALAC" => {
+                // Matroska stores the ALAC magic cookie directly in
+                // CodecPrivate; some muxers wrap it in an alac box.
+                let cookie = if track.codec_private.len() == 24 || track.codec_private.len() == 48
+                {
+                    Some(track.codec_private.clone())
+                } else {
+                    alac_magic_cookie(&track.codec_private)
+                };
+                match cookie {
+                    Some(extra_data) => Some(AudioCodec::Alac { extra_data }),
+                    None => Some(AudioCodec::Unsupported(String::from(
+                        "MKV ALAC track has no magic cookie",
+                    ))),
+                }
+            }
             "A_OPUS" => {
                 let private = &track.codec_private;
                 if private.len() >= 19 && &private[..8] == b"OpusHead" {
@@ -402,4 +441,64 @@ fn demux_mkv(data: &[u8]) -> Result<Media, String> {
     };
     media.finish();
     Ok(media)
+}
+
+/// Extract the ALAC magic cookie from an MP4 `alac` sample entry payload.
+/// The payload is the audio sample entry fields followed by a nested
+/// `alac` box whose content is a version/flags word and the 24-byte
+/// cookie, optionally followed by a 24-byte channel layout (`chan`) box
+/// making a 48-byte cookie.
+fn alac_magic_cookie(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut offset = 0usize;
+    while offset + 8 <= payload.len() {
+        if &payload[offset + 4..offset + 8] == b"alac" {
+            let size = u32::from_be_bytes([
+                payload[offset],
+                payload[offset + 1],
+                payload[offset + 2],
+                payload[offset + 3],
+            ]) as usize;
+            // Box header (8) plus version/flags (4) precede the cookie.
+            let start = offset + 12;
+            let end = offset.saturating_add(size).min(payload.len());
+            if end > start && (end - start == 24 || end - start == 48) {
+                return Some(payload[start..end].to_vec());
+            }
+        }
+        offset += 1;
+    }
+    None
+}
+
+/// Matroska stores the three Vorbis headers in CodecPrivate using Xiph
+/// lacing: a header-count byte, lace sizes for all but the last header,
+/// then the identification, comment and setup headers concatenated.
+/// The decoder wants only the identification and setup headers.
+fn vorbis_extra_data(private: &[u8]) -> Option<Vec<u8>> {
+    let count = usize::from(*private.first()?) + 1;
+    if count != 3 {
+        return None;
+    }
+    let mut offset = 1usize;
+    let mut sizes = Vec::new();
+    for _ in 0..count - 1 {
+        let mut size = 0usize;
+        loop {
+            let byte = *private.get(offset)?;
+            offset += 1;
+            size += usize::from(byte);
+            if byte < 255 {
+                break;
+            }
+        }
+        sizes.push(size);
+    }
+    let ident_end = offset.checked_add(sizes[0])?;
+    let comment_end = ident_end.checked_add(sizes[1])?;
+    if comment_end > private.len() {
+        return None;
+    }
+    let mut extra = private[offset..ident_end].to_vec();
+    extra.extend_from_slice(&private[comment_end..]);
+    Some(extra)
 }

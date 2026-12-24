@@ -23,6 +23,8 @@ wide = { version = "=1.7.0", default-features = false }
 # only the decoders are used, demuxing is done by this player.
 symphonia-core = { path = "vendor/symphonia-core" }
 symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
+symphonia-codec-vorbis = { path = "vendor/symphonia-codec-vorbis" }
+symphonia-codec-alac = { path = "vendor/symphonia-codec-alac" }
 
 [profile.release]
 opt-level = 2
