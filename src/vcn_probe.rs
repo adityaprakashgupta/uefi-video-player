@@ -927,6 +927,12 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
         pkt0(0x503), 0x8000_0000 | (0xb << 1), // end
     ];
     sink("vcn-probe heartbeat stage4 smoke-submit start\n");
+    // Kernel amdgpu_ring_commit pads every VCN dec submission to
+    // the 16-dword fetch alignment (align_mask 0xf) with NO_OP
+    // register pairs. The 24-dword smoke job left the next job
+    // starting mid-fetch-block and it never executed.
+    let mut job: Vec<u32> = job.to_vec();
+    while job.len() % 16 != 0 { job.push(0x53f); job.push(0); }
     for (i, v) in job.iter().enumerate() { vram_write32(bar5, S4_RING_OFF + (i as u64) * 4, *v); }
     // Kernel DPG submit (vcn_v2_0_dec_ring_set_wptr): SCRATCH2 shadow
     // wptr|0x80000000, then the doorbell. Writing RBC_RB_WPTR alone
@@ -1064,6 +1070,13 @@ fn submit_ring_job(
         0x504, 0, 0x505, 0, 0x503, 0x8000_0000 | (1 << 1), // trap
         0x503, 0x8000_0000 | (0xb << 1), // end
     ]);
+    // Pad to the 16-dword fetch alignment like amdgpu_ring_commit
+    // (VCN dec align_mask 0xf, NO_OP register 0x53f pairs), or the
+    // next submission starts mid-fetch-block and never executes.
+    while job.len() % 16 != 0 {
+        job.push(0x53f);
+        job.push(0);
+    }
     for (i, v) in job.iter().enumerate() {
         vram_write32(bar5, S4_RING_OFF + (ring_dw as u64 + i as u64) * 4, *v);
     }
