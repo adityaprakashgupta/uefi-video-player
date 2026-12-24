@@ -1167,9 +1167,23 @@ fn stage5_log(
     let mut ib = Vec::new();
     ib_send_cmd(&mut ib, 5, session_mc); // SESSION_CONTEXT_BUFFER
     ib_send_cmd(&mut ib, 0, emb_mc); // MSG_BUFFER
-    // Mesa radv pads the IB to a 16-dword boundary with 0x81ff
-    // nops; firmware is unhappy otherwise. Create IB is 12 dwords.
-    while ib.len() % 16 != 0 { ib.push(0x81ff); }
+    // Pad the IB to a 16-dword boundary with VCN2 nop register
+    // writes (0x53f = 0), as libdrm's Renoir/Cezanne test does.
+    // The previous 0x81ff single-dword padding is the VCN1 nop
+    // register and leaves the IB parser reading a nop value as
+    // the next register, so the create job never reached the
+    // fence. Session/msg/IB MC addresses are 128 KiB / 64 KiB /
+    // 64 KiB aligned by construction; log them as evidence.
+    while ib.len() % 16 != 0 { ib.push(0x53f); ib.push(0); }
+    log_line!(
+        "vcn-probe stage5 addrs session_mc={session_mc:#x} emb_mc={emb_mc:#x} ib_mc={:#x} fence_mc={:#x} ib_dw={} session_align128k={} emb_align4k={} ib_align4k={}\n",
+        fb_base + S5_IB_OFF,
+        fb_base + S5_FENCE_OFF,
+        ib.len(),
+        session_mc % 131_072 == 0,
+        emb_mc % 4096 == 0,
+        (fb_base + S5_IB_OFF) % 4096 == 0,
+    );
     for (i, v) in ib.iter().enumerate() {
         vram_write32(bar5, S5_IB_OFF + (i as u64) * 4, *v);
     }
@@ -1177,7 +1191,25 @@ fn stage5_log(
     let (ok, polls) = submit_ib_job(
         bar5, doorbell_bar, b, fb_base, ring_dw, S5_IB_OFF, ib.len() as u32, 0x5a5b, sink,
     );
-    log_line!("vcn-probe stage5 create fence_ok={ok} polls={polls}\n");
+    let r = |off: u32| mmio_read32(bar5, b + off);
+    log_line!(
+        "vcn-probe stage5 create fence_ok={ok} polls={polls} status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x} rptr={} wptr={} session=[{:#x},{:#x},{:#x},{:#x}] msg=[{:#x},{:#x},{:#x},{:#x}]\n",
+        r(0x026f),
+        (r(0x026f) >> 1) & 1,
+        r(0x001d),
+        r(0x05cb),
+        r(0x027d),
+        r(0x0264),
+        r(0x0265),
+        vram_read32(bar5, S5_SESSION_OFF),
+        vram_read32(bar5, S5_SESSION_OFF + 4),
+        vram_read32(bar5, S5_SESSION_OFF + 8),
+        vram_read32(bar5, S5_SESSION_OFF + 12),
+        vram_read32(bar5, S5_EMB_OFF),
+        vram_read32(bar5, S5_EMB_OFF + 4),
+        vram_read32(bar5, S5_EMB_OFF + 8),
+        vram_read32(bar5, S5_EMB_OFF + 12),
+    );
     if !ok {
         return;
     }
@@ -1250,7 +1282,8 @@ fn stage5_log(
     ib_send_cmd(&mut ib, 2, fb_base + S5_TARGET_OFF); // DECODING_TARGET
     ib.push(0x506); // ENGINE_CNTL
     ib.push(1);
-    while ib.len() % 16 != 0 { ib.push(0x81ff); }
+    // VCN2 nop register pairs, same as the create IB above.
+    while ib.len() % 16 != 0 { ib.push(0x53f); ib.push(0); }
     for (i, v) in ib.iter().enumerate() {
         vram_write32(bar5, S5_IB_OFF + 0x1000 + (i as u64) * 4, *v);
     }
