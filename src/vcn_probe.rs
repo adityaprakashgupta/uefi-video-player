@@ -815,9 +815,11 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     sink("vcn-probe heartbeat stage4 dpg start\n");
     // Cezanne DPG indirect SRAM: enable static PG (all tiles off),
     // PG_MODE|PG_EN, table via PSP LOAD_IP_FW type 49 (VCN0_RAM).
-    // Kernel enable_static_power_gating: POWER_STATUS low field =
-    // TILES_OFF (2) before PGFSM all-off, not 1.
-    w(0x0004, (r(0x0004) & !3) | 2);
+    // POWER_STATUS low field must stay 1 here: with 2 the block
+    // stayed fully gated (status/power_status/cache all 0xffffffff)
+    // and the doorbell submit hung the boot with no picker. With 1
+    // the block wakes (status=0, pgfsm=0x00aaaaa0) as logged.
+    w(0x0004, (r(0x0004) & !3) | 1);
     w(0x0000, 2 | 2<<2 | 2<<4 | 2<<6 | 2<<8 | 2<<10 | 2<<12 | 2<<14 | 2<<16 | 2<<18);
     let mut p = 0; while r(0x0001) & 0xfffff != 0xaaaaa && p < 1000 { p += 1; core::hint::spin_loop(); }
     // Kernel start_dpg_mode only sets PG_MODE|PG_EN and leaves
@@ -941,6 +943,14 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     let aper_before = mmio_read32(bar5, aper);
     mmio_write32(bar5, aper, aper_before | 1);
     mmio_write32(bar5, mmsch, (mmsch_before & !0x001f_0ffc) | (DB_INDEX << 2) | (8 << 16));
+    if status == 0xffff_ffff {
+        // Gated block: VID writes hang the boot. Bail to the picker
+        // with evidence instead of touching doorbell/scratch regs.
+        log_line!("vcn-probe stage4 smoke skipped reason=block-gated status={status:#010x}\n");
+        let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_DOWN_VCN, 0);
+        log_line!("vcn-probe stage4 powerdown resp={resp:#x} polls={polls} next=h264-ib-decode-hash\n");
+        return;
+    }
     sink("vcn-probe heartbeat stage4 doorbell-submit start\n");
     w(0x0014, r(0x0014) & !4);
     w(0x0016, job.len() as u32 | 0x8000_0000); // UVD_SCRATCH2
