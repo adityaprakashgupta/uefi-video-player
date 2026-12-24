@@ -1012,9 +1012,13 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
 // with the CPU decoder output for the same embedded access unit.
 const S5_BASE_OFF: u64 = 488 << 20;
 const S5_SESSION_OFF: u64 = S5_BASE_OFF;
-const S5_EMB_OFF: u64 = S5_SESSION_OFF + 0x4_0000;
+// Session area holds the 128 KiB sw context plus the hw context
+// (Mesa calc_ctx_size_avc with max_num_ref 17: 17 * 12288 =
+// 208896 bytes), so give it 512 KiB before the embedded buffer.
+const S5_EMB_OFF: u64 = S5_SESSION_OFF + 0x8_0000;
 const S5_DPB_OFF: u64 = S5_EMB_OFF + 0x1_0000;
-const S5_TARGET_OFF: u64 = S5_DPB_OFF + 0x2_0000;
+// DPB holds max_num_ref 17 frames of 24576 bytes (417792).
+const S5_TARGET_OFF: u64 = S5_DPB_OFF + 0x8_0000;
 const S5_BITSTREAM_OFF: u64 = S5_TARGET_OFF + 0x1_0000;
 const S5_IB_OFF: u64 = S5_BITSTREAM_OFF + 0x1_0000;
 const S5_FENCE_OFF: u64 = S5_IB_OFF + 0x1_0000;
@@ -1171,7 +1175,21 @@ fn stage5_log(
     for off in (S5_TARGET_OFF..S5_TARGET_OFF + 0x6000).step_by(4) {
         vram_write32(bar5, off, 0xa5a5_a5a5);
     }
-    vram_write_bytes(bar5, S5_BITSTREAM_OFF, TEST_STREAM);
+    // Prefill the first DPB frame too: tier 0 decodes into the DPB
+    // and copies to the target, so a written DPB with an untouched
+    // target would isolate the copy-out fields.
+    for off in (S5_DPB_OFF..S5_DPB_OFF + 0x6000).step_by(4) {
+        vram_write32(bar5, off, 0xa5a5_a5a5);
+    }
+    // Mesa's VA frontend hands the firmware slice NAL units only,
+    // not SPS/PPS (those travel in the AVC message). Send the IDR
+    // slice with its Annex B start code, zero-padded to bsd_size.
+    let slice_start = TEST_STREAM
+        .windows(5)
+        .position(|w| w == [0, 0, 0, 1, 0x65])
+        .unwrap_or(0);
+    let slice = &TEST_STREAM[slice_start..];
+    vram_write_bytes(bar5, S5_BITSTREAM_OFF, slice);
     // Flat IT scaling lists (no custom scaling in this stream).
     for off in (S5_EMB_OFF + S5_IT_OFFSET..S5_EMB_OFF + S5_IT_OFFSET + 224).step_by(4) {
         vram_write32(bar5, off, 0x1010_1010);
@@ -1264,16 +1282,16 @@ fn stage5_log(
     decode[0] = 7; // stream_type H264_PERF
     decode[2] = 128; // width
     decode[3] = 128; // height
-    decode[4] = (TEST_STREAM.len() as u32 + 127) & !127; // bsd_size
-    decode[5] = 122_880; // dpb_size: 5 frames of 24576
+    decode[4] = (slice.len() as u32 + 127) & !127; // bsd_size
+    decode[5] = 417_792; // dpb_size: Mesa max_num_ref 17 * 24576
     decode[6] = 24_576; // dt_size
-    decode[9] = 61_440; // hw_ctxt_size
+    decode[9] = 208_896; // hw_ctxt_size: Mesa 17 * align(8*8*192, 256)
     decode[10] = 131_072; // sw_ctxt_size
     decode[17] = 2591; // decode_buffer_flags
     decode[18] = 128; // db_pitch
     decode[19] = 128; // db_aligned_height
     decode[25] = 128; // dt_pitch
-    decode[26] = 128; // dt_uv_pitch (NV12 interleaved)
+    decode[26] = 64; // dt_uv_pitch: chroma surf_pitch in elements
     decode[36] = 16_384; // dt_chroma_top_offset
     decode[41] = 64; // db_pitch_uv
     for (i, v) in decode.iter().enumerate() {
@@ -1324,14 +1342,26 @@ fn stage5_log(
     );
     let r = |off: u32| mmio_read32(bar5, b + off);
     log_line!(
-        "vcn-probe stage5 decode fence_ok={ok} polls={polls} status={:#010x} vcpu_report={} scratch9={:#010x} feedback=[{:#x},{:#x},{:#x},{:#x}]\n",
+        "vcn-probe stage5 decode fence_ok={ok} polls={polls} status={:#010x} vcpu_report={} scratch9={:#010x} feedback=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}] msg_hdr=[{:#x},{:#x},{:#x},{:#x}] dpb_first=[{:#04x},{:#04x},{:#04x},{:#04x}]\n",
         r(0x026f),
         (r(0x026f) >> 1) & 1,
         r(0x001d),
+        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET),
+        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 4),
         vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 8),
         vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 12),
         vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 16),
         vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 20),
+        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 24),
+        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 28),
+        vram_read32(bar5, S5_EMB_OFF),
+        vram_read32(bar5, S5_EMB_OFF + 4),
+        vram_read32(bar5, S5_EMB_OFF + 8),
+        vram_read32(bar5, S5_EMB_OFF + 12),
+        vram_read_byte(bar5, S5_DPB_OFF),
+        vram_read_byte(bar5, S5_DPB_OFF + 1),
+        vram_read_byte(bar5, S5_DPB_OFF + 2),
+        vram_read_byte(bar5, S5_DPB_OFF + 3),
     );
     if !ok {
         return;
