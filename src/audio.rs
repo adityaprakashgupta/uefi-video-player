@@ -16,10 +16,42 @@ use symphonia_core::codecs::{
 };
 use symphonia_core::formats::Packet as SymphoniaPacket;
 
-use crate::media::{AudioCodec, Media, PacketKind};
+use crate::media::{AudioCodec, Media, Packet, PacketKind};
 
 pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub const OUTPUT_CHANNELS: usize = 2;
+
+/// One audio codec decoder behind a uniform packet interface.
+///
+/// Packets go in one at a time; interleaved signed-16-bit PCM frames
+/// at the stream's native sample rate and channel count are appended
+/// to the caller's buffer. Downmixing to stereo and resampling to
+/// 48 kHz happen once, centrally, in [`convert_to_stereo_48k`] after
+/// [`AudioDecoder::finish`], so individual decoders never deal with
+/// the output format. (The vendored AC-3 decoder is the one
+/// exception: it returns A/52 LoRo stereo directly, so its adapter
+/// reports two channels.)
+trait AudioDecoder {
+    /// Native sample rate of the decoded PCM. Valid after `finish`;
+    /// stream-based decoders only learn it once they have decoded.
+    fn sample_rate(&self) -> u32;
+
+    /// Native channel count of the decoded PCM. Valid after
+    /// `finish`, like [`AudioDecoder::sample_rate`].
+    fn channels(&self) -> usize;
+
+    /// Decode one container packet, appending PCM frames to `output`.
+    /// A packet that fails to decode is not an error here: decoders
+    /// pad it with silence so the audio stays in sync with the video,
+    /// and only report failure from `finish` if nothing decoded.
+    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String>;
+
+    /// Flush any buffered input and report whether decoding produced
+    /// anything at all.
+    fn finish(&mut self, _output: &mut Vec<i16>) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 /// Decode the selected audio track and convert it to the 48 kHz, stereo,
 /// signed-16-bit PCM format used by the audio drivers.
@@ -36,115 +68,18 @@ pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
         return Ok(Vec::new());
     }
 
-    let (samples, configuration) = match codec {
-        AudioCodec::Aac { extra_data } => {
-            decode_symphonia::<AacDecoder>(&packets, extra_data, CODEC_TYPE_AAC, "AAC", 1024)?
-        }
-        AudioCodec::Vorbis { extra_data } => decode_symphonia::<VorbisDecoder>(
-            &packets,
-            extra_data,
-            CODEC_TYPE_VORBIS,
-            "Vorbis",
-            0,
-        )?,
-        AudioCodec::Alac { extra_data } => {
-            // The magic cookie starts with the frame length; a failed
-            // packet becomes that many frames of silence to keep sync.
-            let frame_length = extra_data
-                .get(..4)
-                .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
-                .unwrap_or(4096);
-            decode_symphonia::<AlacDecoder>(
-                &packets,
-                extra_data,
-                CODEC_TYPE_ALAC,
-                "ALAC",
-                frame_length,
-            )?
-        }
-        AudioCodec::Ac3 => decode_ac3(&packets)?,
-        AudioCodec::Mp3 => {
-            let mut input = Vec::new();
-            for packet in &packets {
-                input.extend_from_slice(&packet.data);
-            }
-            let mut decoder = Box::new(Mp3Decoder::<i16>::new());
-            decode_with_nanoaudio(&mut *decoder, &input)?
-        }
-        AudioCodec::Opus {
-            channels,
-            pre_skip,
-            input_sample_rate,
-            output_gain,
-        } => {
-            let input = wrap_opus_packets_in_ogg(
-                &packets,
-                *channels,
-                *pre_skip,
-                *input_sample_rate,
-                *output_gain,
-            );
-            let mut slot = Box::new(MaybeUninit::<OpusDecoder<i16>>::uninit());
-            let decoder = OpusDecoder::init(&mut slot);
-            let result = decode_with_nanoaudio(decoder, &input);
-            // SAFETY: OpusDecoder::init initialized the boxed slot above.
-            unsafe { core::ptr::drop_in_place(slot.as_mut_ptr()) };
-            result?
-        }
-        AudioCodec::Flac { header } => {
-            let mut input = header.clone();
-            if !input.starts_with(b"fLaC") {
-                let mut native = Vec::from(&b"fLaC"[..]);
-                native.extend_from_slice(&input);
-                input = native;
-            }
-            for packet in &packets {
-                input.extend_from_slice(&packet.data);
-            }
-            let mut slot = Box::new(MaybeUninit::<FlacDecoder<i16, 8192, 2>>::uninit());
-            // SAFETY: FlacDecoder::new is const and fully initializes the value.
-            let decoder = unsafe {
-                slot.as_mut_ptr().write(FlacDecoder::new());
-                &mut *slot.as_mut_ptr()
-            };
-            let result = decode_with_nanoaudio(decoder, &input);
-            // SAFETY: the decoder in the boxed slot was initialized above.
-            unsafe { core::ptr::drop_in_place(slot.as_mut_ptr()) };
-            result?
-        }
-        AudioCodec::Pcm {
-            sample_rate,
-            channels,
-            bits_per_sample,
-            big_endian,
-            floating_point,
-        } => {
-            let mut samples = Vec::new();
-            for packet in &packets {
-                decode_pcm_packet(
-                    &packet.data,
-                    *bits_per_sample,
-                    *big_endian,
-                    *floating_point,
-                    &mut samples,
-                );
-            }
-            (
-                samples,
-                Configuration::new(
-                    *sample_rate,
-                    *channels,
-                    Format::I16,
-                ),
-            )
-        }
-        AudioCodec::Unsupported(message) => return Err(message.clone()),
-    };
+    let mut decoder = make_decoder(codec)?;
+    let mut samples = Vec::new();
+    for packet in &packets {
+        decoder.decode_packet(packet, &mut samples)?;
+    }
+    decoder.finish(&mut samples)?;
 
-    let mut output = convert_to_stereo_48k(&samples, configuration);
+    let mut output = convert_to_stereo_48k(&samples, decoder.sample_rate(), decoder.channels());
     let first_pts_us = packets.first().map(|packet| packet.pts_us).unwrap_or(0);
     if first_pts_us > 0 {
-        let silence_frames = (first_pts_us as u64 * u64::from(OUTPUT_SAMPLE_RATE) / 1_000_000) as usize;
+        let silence_frames =
+            (first_pts_us as u64 * u64::from(OUTPUT_SAMPLE_RATE) / 1_000_000) as usize;
         let mut shifted = vec![0i16; silence_frames * OUTPUT_CHANNELS];
         shifted.extend_from_slice(&output);
         output = shifted;
@@ -152,64 +87,152 @@ pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
     Ok(output)
 }
 
-/// Decode packets with a vendored Symphonia decoder. Output is
-/// interleaved stereo i16 at the stream's own sample rate; the caller
-/// resamples to 48 kHz. A packet that fails to decode becomes
-/// `silence_frames` frames of silence so the audio stays in sync with
-/// the video (0 for variable-length codecs such as Vorbis, whose first
-/// packet also legitimately produces no output while the decoder primes
-/// its overlap-add state).
-fn decode_symphonia<D: SymphoniaDecoder>(
-    packets: &[&crate::media::Packet],
-    extra_data: &[u8],
-    codec_type: CodecType,
-    name: &str,
-    silence_frames: usize,
-) -> Result<(Vec<i16>, Configuration), String> {
-    let mut params = CodecParameters::new();
-    params
-        .for_codec(codec_type)
-        .with_extra_data(Vec::from(extra_data).into_boxed_slice());
-    let mut decoder = D::try_new(&params, &DecoderOptions::default())
-        .map_err(|error| format!("{name} decoder setup failed: {error}"))?;
-
-    let mut samples = Vec::new();
-    let mut sample_rate = OUTPUT_SAMPLE_RATE;
-    let mut decoded_packets = 0usize;
-    let mut last_error = String::new();
-
-    for (index, packet) in packets.iter().enumerate() {
-        let symphonia_packet =
-            SymphoniaPacket::new_from_slice(0, index as u64 * 1024, 1024, &packet.data);
-        match decoder.decode(&symphonia_packet) {
-            Ok(buffer) => {
-                decoded_packets += 1;
-                sample_rate = buffer.spec().rate;
-                append_downmixed(&buffer, &mut samples);
-            }
-            Err(error) => {
-                last_error = format!("{error}");
-                samples.resize(samples.len() + silence_frames * OUTPUT_CHANNELS, 0);
-            }
+fn make_decoder(codec: &AudioCodec) -> Result<Box<dyn AudioDecoder>, String> {
+    Ok(match codec {
+        AudioCodec::Aac { extra_data } => Box::new(SymphoniaAdapter::<AacDecoder>::new(
+            extra_data,
+            CODEC_TYPE_AAC,
+            "AAC",
+            1024,
+        )?),
+        AudioCodec::Vorbis { extra_data } => Box::new(SymphoniaAdapter::<VorbisDecoder>::new(
+            extra_data,
+            CODEC_TYPE_VORBIS,
+            "Vorbis",
+            0,
+        )?),
+        AudioCodec::Alac { extra_data } => {
+            // The magic cookie starts with the frame length; a failed
+            // packet becomes that many frames of silence to keep sync.
+            let frame_length = extra_data
+                .get(..4)
+                .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+                .unwrap_or(4096);
+            Box::new(SymphoniaAdapter::<AlacDecoder>::new(
+                extra_data,
+                CODEC_TYPE_ALAC,
+                "ALAC",
+                frame_length,
+            )?)
         }
-    }
-
-    if decoded_packets == 0 {
-        return Err(format!("{name} decode failed: {last_error}"));
-    }
-    Ok((
-        samples,
-        Configuration::new(sample_rate, OUTPUT_CHANNELS as u8, Format::I16),
-    ))
+        AudioCodec::Ac3 => Box::new(Ac3Adapter::new()),
+        AudioCodec::Mp3 => Box::new(NanoaudioAdapter::new(NanoaudioKind::Mp3)),
+        AudioCodec::Opus {
+            channels,
+            pre_skip,
+            input_sample_rate,
+            output_gain,
+        } => Box::new(NanoaudioAdapter::new(NanoaudioKind::Opus {
+            channels: *channels,
+            pre_skip: *pre_skip,
+            input_sample_rate: *input_sample_rate,
+            output_gain: *output_gain,
+        })),
+        AudioCodec::Flac { header } => Box::new(NanoaudioAdapter::new(NanoaudioKind::Flac {
+            header: header.clone(),
+        })),
+        AudioCodec::Pcm {
+            sample_rate,
+            channels,
+            bits_per_sample,
+            big_endian,
+            floating_point,
+        } => Box::new(PcmAdapter {
+            sample_rate: *sample_rate,
+            channels: usize::from((*channels).max(1)),
+            bits_per_sample: *bits_per_sample,
+            big_endian: *big_endian,
+            floating_point: *floating_point,
+        }),
+        AudioCodec::Unsupported(message) => return Err(message.clone()),
+    })
 }
 
-/// Downmix one planar Symphonia buffer to interleaved stereo i16: mono
-/// is duplicated, extra channels are averaged into their side.
-fn append_downmixed(buffer: &AudioBufferRef<'_>, samples: &mut Vec<i16>) {
+/// Adapter for the vendored Symphonia decoders (AAC, Vorbis, ALAC).
+/// Output is interleaved i16 at the stream's own sample rate and
+/// channel count; the caller downmixes and resamples. A packet that
+/// fails to decode becomes `silence_frames` frames of silence so the
+/// audio stays in sync with the video (0 for variable-length codecs
+/// such as Vorbis, whose first packet also legitimately produces no
+/// output while the decoder primes its overlap-add state).
+struct SymphoniaAdapter<D: SymphoniaDecoder> {
+    decoder: D,
+    name: &'static str,
+    silence_frames: usize,
+    sample_rate: u32,
+    channels: usize,
+    decoded_packets: usize,
+    packet_index: u64,
+    last_error: String,
+}
+
+impl<D: SymphoniaDecoder> SymphoniaAdapter<D> {
+    fn new(
+        extra_data: &[u8],
+        codec_type: CodecType,
+        name: &'static str,
+        silence_frames: usize,
+    ) -> Result<Self, String> {
+        let mut params = CodecParameters::new();
+        params
+            .for_codec(codec_type)
+            .with_extra_data(Vec::from(extra_data).into_boxed_slice());
+        let decoder = D::try_new(&params, &DecoderOptions::default())
+            .map_err(|error| format!("{name} decoder setup failed: {error}"))?;
+        Ok(Self {
+            decoder,
+            name,
+            silence_frames,
+            sample_rate: OUTPUT_SAMPLE_RATE,
+            channels: OUTPUT_CHANNELS,
+            decoded_packets: 0,
+            packet_index: 0,
+            last_error: String::new(),
+        })
+    }
+}
+
+impl<D: SymphoniaDecoder> AudioDecoder for SymphoniaAdapter<D> {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
+        let symphonia_packet =
+            SymphoniaPacket::new_from_slice(0, self.packet_index * 1024, 1024, &packet.data);
+        self.packet_index += 1;
+        match self.decoder.decode(&symphonia_packet) {
+            Ok(buffer) => {
+                self.decoded_packets += 1;
+                self.sample_rate = buffer.spec().rate;
+                self.channels = buffer.spec().channels.count().max(1);
+                append_interleaved(&buffer, output);
+            }
+            Err(error) => {
+                self.last_error = format!("{error}");
+                output.resize(output.len() + self.silence_frames * self.channels, 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _output: &mut Vec<i16>) -> Result<(), String> {
+        if self.decoded_packets == 0 {
+            return Err(format!("{} decode failed: {}", self.name, self.last_error));
+        }
+        Ok(())
+    }
+}
+
+/// Interleave one planar Symphonia buffer into i16 samples at its
+/// native channel count. Downmixing is left to the caller.
+fn append_interleaved(buffer: &AudioBufferRef<'_>, samples: &mut Vec<i16>) {
     let channels = buffer.spec().channels.count().max(1);
     for frame in 0..buffer.frames() {
-        let (mut left, mut left_count) = (0.0f32, 0usize);
-        let (mut right, mut right_count) = (0.0f32, 0usize);
         for channel in 0..channels {
             let value = match buffer {
                 AudioBufferRef::F32(buf) => buf.chan(channel)[frame],
@@ -229,65 +252,219 @@ fn append_downmixed(buffer: &AudioBufferRef<'_>, samples: &mut Vec<i16>) {
                 }
                 AudioBufferRef::F64(buf) => buf.chan(channel)[frame] as f32,
             };
-            if channels == 1 || channel % 2 == 0 {
-                left += value;
-                left_count += 1;
-            }
-            if channels == 1 || channel % 2 == 1 {
-                right += value;
-                right_count += 1;
-            }
+            samples.push(float_to_i16(value));
         }
-        samples.push(float_to_i16(left / left_count.max(1) as f32));
-        samples.push(float_to_i16(right / right_count.max(1) as f32));
     }
 }
 
-/// Decode AC-3 syncframes to interleaved stereo i16 at the stream's
-/// sample rate; the caller resamples to 48 kHz. The vendored decoder
-/// downmixes multichannel sources with the A/52 §7.8 LoRo equations.
-/// A packet that fails to decode becomes 1536 frames of silence (one
+/// Adapter for the vendored AC-3 decoder. It downmixes multichannel
+/// sources with the A/52 §7.8 LoRo equations and returns stereo, so
+/// this adapter reports two channels; the caller only resamples. A
+/// packet that fails to decode becomes 1536 frames of silence (one
 /// syncframe) so the audio stays in sync with the video.
-fn decode_ac3(
-    packets: &[&crate::media::Packet],
-) -> Result<(Vec<i16>, Configuration), String> {
-    let mut decoder = oxideav_ac3::Ac3Decoder::new();
-    let mut samples = Vec::new();
-    let mut sample_rate = OUTPUT_SAMPLE_RATE;
-    let mut decoded_packets = 0usize;
-    let mut last_error = String::new();
+struct Ac3Adapter {
+    decoder: oxideav_ac3::Ac3Decoder,
+    sample_rate: u32,
+    decoded_packets: usize,
+    last_error: String,
+}
 
-    for packet in packets {
-        match decoder.decode_packet(&packet.data) {
+impl Ac3Adapter {
+    fn new() -> Self {
+        Self {
+            decoder: oxideav_ac3::Ac3Decoder::new(),
+            sample_rate: OUTPUT_SAMPLE_RATE,
+            decoded_packets: 0,
+            last_error: String::new(),
+        }
+    }
+}
+
+impl AudioDecoder for Ac3Adapter {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> usize {
+        OUTPUT_CHANNELS
+    }
+
+    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
+        match self.decoder.decode_packet(&packet.data) {
             Ok((decoded, rate)) => {
-                decoded_packets += 1;
-                sample_rate = rate;
-                samples.extend_from_slice(&decoded);
+                self.decoded_packets += 1;
+                self.sample_rate = rate;
+                output.extend_from_slice(&decoded);
             }
             Err(error) => {
-                last_error = error;
-                samples.resize(
-                    samples.len() + oxideav_ac3::SAMPLES_PER_FRAME * OUTPUT_CHANNELS,
+                self.last_error = error;
+                output.resize(
+                    output.len() + oxideav_ac3::SAMPLES_PER_FRAME * OUTPUT_CHANNELS,
                     0,
                 );
             }
         }
+        Ok(())
     }
 
-    if decoded_packets == 0 {
-        return Err(format!("AC-3 decode failed: {last_error}"));
+    fn finish(&mut self, _output: &mut Vec<i16>) -> Result<(), String> {
+        if self.decoded_packets == 0 {
+            return Err(format!("AC-3 decode failed: {}", self.last_error));
+        }
+        Ok(())
     }
-    Ok((
-        samples,
-        Configuration::new(sample_rate, OUTPUT_CHANNELS as u8, Format::I16),
-    ))
+}
+
+enum NanoaudioKind {
+    Mp3,
+    Opus {
+        channels: u8,
+        pre_skip: u16,
+        input_sample_rate: u32,
+        output_gain: i16,
+    },
+    Flac {
+        header: Vec<u8>,
+    },
+}
+
+/// Adapter for the nanoaudio decoders (MP3, Opus, FLAC). These are
+/// stream decoders rather than packet decoders, so packets are
+/// buffered and decoded in one pass from `finish`: MP3 and FLAC
+/// packets concatenate into the elementary stream (FLAC behind its
+/// native header), and Opus packets are wrapped in an Ogg stream
+/// first. Sample rate and channel count are known after `finish`.
+struct NanoaudioAdapter {
+    kind: NanoaudioKind,
+    packets: Vec<Packet>,
+    sample_rate: u32,
+    channels: usize,
+}
+
+impl NanoaudioAdapter {
+    fn new(kind: NanoaudioKind) -> Self {
+        Self {
+            kind,
+            packets: Vec::new(),
+            sample_rate: OUTPUT_SAMPLE_RATE,
+            channels: OUTPUT_CHANNELS,
+        }
+    }
+}
+
+impl AudioDecoder for NanoaudioAdapter {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn decode_packet(&mut self, packet: &Packet, _output: &mut Vec<i16>) -> Result<(), String> {
+        self.packets.push(packet.clone());
+        Ok(())
+    }
+
+    fn finish(&mut self, output: &mut Vec<i16>) -> Result<(), String> {
+        let (samples, configuration) = match &self.kind {
+            NanoaudioKind::Mp3 => {
+                let mut input = Vec::new();
+                for packet in &self.packets {
+                    input.extend_from_slice(&packet.data);
+                }
+                let mut decoder = Box::new(Mp3Decoder::<i16>::new());
+                decode_with_nanoaudio(&mut *decoder, &input)?
+            }
+            NanoaudioKind::Opus {
+                channels,
+                pre_skip,
+                input_sample_rate,
+                output_gain,
+            } => {
+                let packets: Vec<&Packet> = self.packets.iter().collect();
+                let input = wrap_opus_packets_in_ogg(
+                    &packets,
+                    *channels,
+                    *pre_skip,
+                    *input_sample_rate,
+                    *output_gain,
+                );
+                let mut slot = Box::new(MaybeUninit::<OpusDecoder<i16>>::uninit());
+                let decoder = OpusDecoder::init(&mut slot);
+                let result = decode_with_nanoaudio(decoder, &input);
+                // SAFETY: OpusDecoder::init initialized the boxed slot above.
+                unsafe { core::ptr::drop_in_place(slot.as_mut_ptr()) };
+                result?
+            }
+            NanoaudioKind::Flac { header } => {
+                let mut input = header.clone();
+                if !input.starts_with(b"fLaC") {
+                    let mut native = Vec::from(&b"fLaC"[..]);
+                    native.extend_from_slice(&input);
+                    input = native;
+                }
+                for packet in &self.packets {
+                    input.extend_from_slice(&packet.data);
+                }
+                let mut slot = Box::new(MaybeUninit::<FlacDecoder<i16, 8192, 2>>::uninit());
+                // SAFETY: FlacDecoder::new is const and fully initializes the value.
+                let decoder = unsafe {
+                    slot.as_mut_ptr().write(FlacDecoder::new());
+                    &mut *slot.as_mut_ptr()
+                };
+                let result = decode_with_nanoaudio(decoder, &input);
+                // SAFETY: the decoder in the boxed slot was initialized above.
+                unsafe { core::ptr::drop_in_place(slot.as_mut_ptr()) };
+                result?
+            }
+        };
+        self.sample_rate = configuration.sample_rate;
+        self.channels = usize::from(configuration.channels.max(1));
+        output.extend_from_slice(&samples);
+        Ok(())
+    }
+}
+
+/// Adapter for uncompressed PCM packets, converted to i16 at the
+/// stream's native sample rate and channel count.
+struct PcmAdapter {
+    sample_rate: u32,
+    channels: usize,
+    bits_per_sample: u8,
+    big_endian: bool,
+    floating_point: bool,
+}
+
+impl AudioDecoder for PcmAdapter {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
+        decode_pcm_packet(
+            &packet.data,
+            self.bits_per_sample,
+            self.big_endian,
+            self.floating_point,
+            output,
+        );
+        Ok(())
+    }
 }
 
 fn float_to_i16(value: f32) -> i16 {
     (value.clamp(-1.0, 1.0) * 32_767.0) as i16
 }
 
-fn decode_with_nanoaudio<D>(decoder: &mut D, input: &[u8]) -> Result<(Vec<i16>, Configuration), String>
+fn decode_with_nanoaudio<D>(
+    decoder: &mut D,
+    input: &[u8],
+) -> Result<(Vec<i16>, Configuration), String>
 where
     D: Decoder<Sample = i16>,
 {
@@ -318,15 +495,19 @@ where
     Ok((output, configuration))
 }
 
-fn convert_to_stereo_48k(samples: &[i16], configuration: Configuration) -> Vec<i16> {
-    let channels = usize::from(configuration.channels.max(1));
+/// The one place output format conversion happens: downmix
+/// interleaved i16 at any channel count to stereo (mono duplicated,
+/// extra channels averaged into their side) and linearly resample
+/// to 48 kHz.
+fn convert_to_stereo_48k(samples: &[i16], sample_rate: u32, channels: usize) -> Vec<i16> {
+    let channels = channels.max(1);
     let input_frames = samples.len() / channels;
     if input_frames == 0 {
         return Vec::new();
     }
-    let input_rate = configuration.sample_rate.max(1);
-    let output_frames = ((input_frames as u64 * u64::from(OUTPUT_SAMPLE_RATE))
-        / u64::from(input_rate)) as usize;
+    let input_rate = sample_rate.max(1);
+    let output_frames =
+        ((input_frames as u64 * u64::from(OUTPUT_SAMPLE_RATE)) / u64::from(input_rate)) as usize;
     let mut output = Vec::with_capacity(output_frames * OUTPUT_CHANNELS);
 
     for output_frame in 0..output_frames {
@@ -336,13 +517,26 @@ fn convert_to_stereo_48k(samples: &[i16], configuration: Configuration) -> Vec<i
         let fraction = (source_position % u64::from(OUTPUT_SAMPLE_RATE)) as i64;
         let denominator = i64::from(OUTPUT_SAMPLE_RATE);
 
-        for output_channel in 0..OUTPUT_CHANNELS {
-            let input_channel = output_channel.min(channels - 1);
-            let first = i64::from(samples[source_frame * channels + input_channel]);
-            let second = i64::from(samples[next_frame * channels + input_channel]);
+        // Interpolate every input channel, then average the even
+        // channels into the left output and the odd ones into the
+        // right; mono feeds both sides.
+        let (mut left, mut left_count) = (0i64, 0i64);
+        let (mut right, mut right_count) = (0i64, 0i64);
+        for channel in 0..channels {
+            let first = i64::from(samples[source_frame * channels + channel]);
+            let second = i64::from(samples[next_frame * channels + channel]);
             let interpolated = first + (second - first) * fraction / denominator;
-            output.push(interpolated.clamp(-32_768, 32_767) as i16);
+            if channels == 1 || channel % 2 == 0 {
+                left += interpolated;
+                left_count += 1;
+            }
+            if channels == 1 || channel % 2 == 1 {
+                right += interpolated;
+                right_count += 1;
+            }
         }
+        output.push((left / left_count.max(1)).clamp(-32_768, 32_767) as i16);
+        output.push((right / right_count.max(1)).clamp(-32_768, 32_767) as i16);
     }
     output
 }
