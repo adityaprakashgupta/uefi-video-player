@@ -26,6 +26,9 @@ symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
 symphonia-codec-vorbis = { path = "vendor/symphonia-codec-vorbis" }
 symphonia-codec-alac = { path = "vendor/symphonia-codec-alac" }
 
+# Vendored oxideav-ac3 0.0.15 (MIT) decoder-only, patched for no_std UEFI.
+oxideav-ac3 = { path = "vendor/oxideav-ac3" }
+
 [profile.release]
 opt-level = 2
 lto = false

@@ -31,6 +31,9 @@ pub enum AudioCodec {
         /// ALAC magic cookie (24 or 48 bytes).
         extra_data: Vec<u8>,
     },
+    /// Dolby Digital (base AC-3). Packets are whole syncframes and
+    /// carry all stream parameters, so no extra data is needed.
+    Ac3,
     Opus {
         channels: u8,
         pre_skip: u16,
