@@ -1030,42 +1030,51 @@ fn vram_read_byte(bar5: u64, offset: u64) -> u8 {
     (vram_read32(bar5, offset & !3) >> ((offset & 3) * 8)) as u8
 }
 
-/// One kernel-style ring job: start, nops, IB, fence, trap, end.
-/// Returns (fence_seen, polls). Ring offset and IB are in dwords /
-/// VRAM offsets; the doorbell submit mirrors the stage-4 smoke job.
+/// One kernel-style ring job: start, nops, payload, fence, trap,
+/// end. The payload (Mesa GPCOM register writes) goes inline in
+/// the ring instead of through an IB: the IB form never executed
+/// (create fence timed out, session stayed zero) even though the
+/// IB_VMID/BAR/SIZE registers and order match the kernel emit_ib,
+/// which points at the IB fetch through VMID 0 translation that
+/// this probe never programs (no MMHUB/GMC setup). Ring packets
+/// are fetched through the RBC ring base that the smoke job
+/// already proved, and the VCPU sees the same register writes.
+/// Returns (fence_seen, polls, next_ring_dw).
 #[allow(clippy::too_many_arguments)]
-fn submit_ib_job(
+fn submit_ring_job(
     bar5: u64,
     doorbell_bar: u64,
     b: u32,
     fb_base: u64,
     ring_dw: u32,
-    ib_off: u64,
-    ib_dw: u32,
+    payload: &[u32],
     fence_val: u32,
     sink: &mut dyn FnMut(&str),
-) -> (bool, u32) {
-    let pkt0 = |reg: u32| reg & 0xffff;
-    let ib_mc = fb_base + ib_off;
+) -> (bool, u32, u32) {
     let fence_mc = fb_base + S5_FENCE_OFF;
-    let job: [u32; 32] = [
-        pkt0(0x504), 0, pkt0(0x503), 0x8000_0000 | (0xa << 1), // start
-        pkt0(0x53f), 0, pkt0(0x53f), 0, // nops
-        pkt0(0x1e1), 0, // ib_vmid
-        pkt0(0x5a7), ib_mc as u32, // ib_bar_low
-        pkt0(0x5a6), (ib_mc >> 32) as u32, // ib_bar_high
-        pkt0(0x1e2), ib_dw, // ib_size
-        pkt0(0x1fd), fence_val, pkt0(0x504), fence_mc as u32,
-        pkt0(0x505), (fence_mc >> 32) as u32 & 0xff, pkt0(0x503), 0x8000_0000, // fence
-        pkt0(0x504), 0, pkt0(0x505), 0, pkt0(0x503), 0x8000_0000 | (1 << 1), // trap
-        pkt0(0x503), 0x8000_0000 | (0xb << 1), // end
-    ];
+    let mut job: Vec<u32> = Vec::new();
+    job.extend_from_slice(&[
+        0x504, 0, 0x503, 0x8000_0000 | (0xa << 1), // start
+        0x53f, 0, 0x53f, 0, // nops
+    ]);
+    job.extend_from_slice(payload);
+    job.extend_from_slice(&[
+        0x1fd, fence_val, 0x504, fence_mc as u32,
+        0x505, (fence_mc >> 32) as u32 & 0xff, 0x503, 0x8000_0000, // fence
+        0x504, 0, 0x505, 0, 0x503, 0x8000_0000 | (1 << 1), // trap
+        0x503, 0x8000_0000 | (0xb << 1), // end
+    ]);
     for (i, v) in job.iter().enumerate() {
         vram_write32(bar5, S4_RING_OFF + (ring_dw as u64 + i as u64) * 4, *v);
     }
     let wptr = ring_dw + job.len() as u32;
     let w = |off: u32, v: u32| mmio_write32(bar5, b + off, v);
     let r = |off: u32| mmio_read32(bar5, b + off);
+    sink(&format!(
+        "vcn-probe stage5 submit ring_dw={ring_dw} job_dw={} wptr={wptr} fence_val={fence_val:#x} pre_rptr={} pre_wptr={} pre_scratch2={:#010x} ib_vmid={:#x} ib_bar={:#010x}_{:08x} ib_size={}\n",
+        job.len(), r(0x0264), r(0x0265), r(0x0016),
+        r(0x01e1), r(0x05a6), r(0x05a7), r(0x01e2)
+    ));
     w(0x0014, r(0x0014) & !4); // DPG unpause on decode submission
     w(0x0016, wptr | 0x8000_0000); // SCRATCH2 shadow
     w(0x0265, wptr);
@@ -1079,18 +1088,18 @@ fn submit_ib_job(
     let mut p = 0u32;
     while p < 2_000_000 {
         if vram_read32(bar5, S5_FENCE_OFF) == fence_val {
-            return (true, p);
+            return (true, p, wptr);
         }
         p += 1;
         if p % 500_000 == 0 {
             sink(&format!(
-                "vcn-probe stage5 wait fence_val={fence_val:#x} polls={p} rptr={} status={:#010x} vcpu_report={} scratch9={:#010x}\n",
-                r(0x0264), r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d)
+                "vcn-probe stage5 wait fence_val={fence_val:#x} polls={p} rptr={} wptr={} scratch2={:#010x} status={:#010x} vcpu_report={} scratch9={:#010x}\n",
+                r(0x0264), r(0x0265), r(0x0016), r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d)
             ));
         }
         core::hint::spin_loop();
     }
-    (false, p)
+    (false, p, wptr)
 }
 
 /// Mesa send_cmd for VCN_DEC: data0=addr_lo, data1=addr_hi, cmd<<1.
@@ -1115,6 +1124,7 @@ fn stage5_log(
         ($($arg:tt)*) => { sink(&format!($($arg)*)) };
     }
     sink("vcn-probe heartbeat stage5 start\n");
+    let mut ring_dw = ring_dw;
     // CPU reference hash for the same access unit (planar Y, U, V).
     let mut cpu_hash = 0xcbf2_9ce4_8422_2325u64;
     let mut cpu_frame = None;
@@ -1167,14 +1177,10 @@ fn stage5_log(
     let mut ib = Vec::new();
     ib_send_cmd(&mut ib, 5, session_mc); // SESSION_CONTEXT_BUFFER
     ib_send_cmd(&mut ib, 0, emb_mc); // MSG_BUFFER
-    // Pad the IB to a 16-dword boundary with VCN2 nop register
-    // writes (0x53f = 0), as libdrm's Renoir/Cezanne test does.
-    // The previous 0x81ff single-dword padding is the VCN1 nop
-    // register and leaves the IB parser reading a nop value as
-    // the next register, so the create job never reached the
-    // fence. Session/msg/IB MC addresses are 128 KiB / 64 KiB /
-    // 64 KiB aligned by construction; log them as evidence.
-    while ib.len() % 16 != 0 { ib.push(0x53f); ib.push(0); }
+    // Payload goes inline in the ring (see submit_ring_job); the
+    // IB buffer copy below is only kept as evidence of the exact
+    // dwords. Session/msg MC addresses are 128 KiB / 64 KiB
+    // aligned by construction; log them as evidence.
     log_line!(
         "vcn-probe stage5 addrs session_mc={session_mc:#x} emb_mc={emb_mc:#x} ib_mc={:#x} fence_mc={:#x} ib_dw={} session_align128k={} emb_align4k={} ib_align4k={}\n",
         fb_base + S5_IB_OFF,
@@ -1187,10 +1193,24 @@ fn stage5_log(
     for (i, v) in ib.iter().enumerate() {
         vram_write32(bar5, S5_IB_OFF + (i as u64) * 4, *v);
     }
-    sink("vcn-probe heartbeat stage5 create-submit start\n");
-    let (ok, polls) = submit_ib_job(
-        bar5, doorbell_bar, b, fb_base, ring_dw, S5_IB_OFF, ib.len() as u32, 0x5a5b, sink,
+    // Discriminator first: a fence-only second ring job. If this
+    // lands, ring wptr advance/doorbell re-submit works and the
+    // earlier create failure was the IB fetch; if it times out,
+    // the second submission itself is broken.
+    sink("vcn-probe heartbeat stage5 probe2-submit start\n");
+    let (probe_ok, probe_polls, next_dw) = submit_ring_job(
+        bar5, doorbell_bar, b, fb_base, ring_dw, &[], 0x5a5d, sink,
     );
+    ring_dw = next_dw;
+    log_line!("vcn-probe stage5 probe2 fence_ok={probe_ok} polls={probe_polls} next_ring_dw={ring_dw}\n");
+    if !probe_ok {
+        return;
+    }
+    sink("vcn-probe heartbeat stage5 create-submit start\n");
+    let (ok, polls, next_dw) = submit_ring_job(
+        bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a5b, sink,
+    );
+    ring_dw = next_dw;
     let r = |off: u32| mmio_read32(bar5, b + off);
     log_line!(
         "vcn-probe stage5 create fence_ok={ok} polls={polls} status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x} rptr={} wptr={} session=[{:#x},{:#x},{:#x},{:#x}] msg=[{:#x},{:#x},{:#x},{:#x}]\n",
@@ -1282,22 +1302,12 @@ fn stage5_log(
     ib_send_cmd(&mut ib, 2, fb_base + S5_TARGET_OFF); // DECODING_TARGET
     ib.push(0x506); // ENGINE_CNTL
     ib.push(1);
-    // VCN2 nop register pairs, same as the create IB above.
-    while ib.len() % 16 != 0 { ib.push(0x53f); ib.push(0); }
     for (i, v) in ib.iter().enumerate() {
         vram_write32(bar5, S5_IB_OFF + 0x1000 + (i as u64) * 4, *v);
     }
     sink("vcn-probe heartbeat stage5 decode-submit start\n");
-    let (ok, polls) = submit_ib_job(
-        bar5,
-        doorbell_bar,
-        b,
-        fb_base,
-        ring_dw + 32,
-        S5_IB_OFF + 0x1000,
-        ib.len() as u32,
-        0x5a5c,
-        sink,
+    let (ok, polls, _next_dw) = submit_ring_job(
+        bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a5c, sink,
     );
     let r = |off: u32| mmio_read32(bar5, b + off);
     log_line!(
