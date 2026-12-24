@@ -23,6 +23,12 @@ fn main() {
     println!("pcm_samples={} seconds={:.2} peak={}", pcm.len(), pcm.len() as f64 / 96000.0, peak);
     let mut decoder = video::make_decoder(&media.video_codec, 1).unwrap();
     let mut frames = 0;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |hash: &mut u64, frame: &video::VideoFrame| {
+        for plane in [&frame.y, &frame.u, &frame.v] {
+            for &b in plane.iter() { *hash ^= u64::from(b); *hash = hash.wrapping_mul(0x100000001b3); }
+        }
+    };
     let mut dims = (0, 0);
     let mut first: Option<video::VideoFrame> = None;
     for packet in media.packets.iter().filter(|p| p.kind == media::PacketKind::Video) {
@@ -30,6 +36,7 @@ fn main() {
         while let Some(frame) = decoder.receive_frame() {
             frames += 1;
             dims = (frame.width, frame.height);
+            mix(&mut hash, &frame);
             if first.is_none() {
                 first = Some(frame);
             }
@@ -39,11 +46,12 @@ fn main() {
     while let Some(frame) = decoder.receive_frame() {
         frames += 1;
         dims = (frame.width, frame.height);
+        mix(&mut hash, &frame);
         if first.is_none() {
             first = Some(frame);
         }
     }
-    println!("frames={} dims={}x{}", frames, dims.0, dims.1);
+    println!("frames={} dims={}x{} hash={:016x}", frames, dims.0, dims.1, hash);
     if let Some(frame) = first {
         // Convert the centre pixel through the renderer's converter.
         let bps = frame.bytes_per_sample();

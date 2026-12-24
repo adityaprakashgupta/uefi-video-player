@@ -47,3 +47,9 @@ lto = false
 codegen-units = 16
 panic = "abort"
 
+
+# AV1 scalar kernels are the hottest code in the player; opt-level 3
+# for rav1d only, the rest stays at the profile default above.
+[profile.release.package.rav1d]
+opt-level = 3
+codegen-units = 1
