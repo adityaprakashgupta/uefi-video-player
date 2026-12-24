@@ -886,27 +886,25 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     sink("vcn-probe heartbeat stage4 ring-rptr start\n");
     w(0x0264, 0); w(0x0018, 0);
     let rptr = r(0x0264);
+    sink("vcn-probe heartbeat stage4 ring-scratch2 start\n");
+    w(0x0016, 0); // SCRATCH2 shadow cleared before WPTR reset
     sink("vcn-probe heartbeat stage4 ring-wptr start\n");
     w(0x0265, rptr);
     vram_write32(bar5, S4_FW_SHARED_OFF + 56, 0);
     sink("vcn-probe heartbeat stage4 ring-unstall start\n");
     w(0x0004, r(0x0004) & !0x8000_0000);
-    sink("vcn-probe heartbeat stage4 dpg-pause-wake start\n");
-    // Kernel pause_dpg wake: tiles stay off after SRAM load until
-    // NJ_PAUSE req (DPG_PAUSE 0x0014 bit2) is acked (bit3) and
-    // POWER_STATUS low field goes 1 -> 2.
-    let mut p = 0u32;
-    while r(0x0004) & 3 != 1 && p < 20_000 { p += 1; core::hint::spin_loop(); }
-    w(0x0014, (r(0x0014) & !8) | 4);
-    let mut ack_p = 0u32;
-    while r(0x0014) & 8 == 0 && ack_p < 20_000 { ack_p += 1; core::hint::spin_loop(); }
-    w(0x0004, r(0x0004) | 0x8000_0000);
-    w(0x0004, r(0x0004) & !0x8000_0000);
-    let mut wake_p = 0u32;
-    while r(0x0004) & 3 != 2 && wake_p < 200_000 { wake_p += 1; core::hint::spin_loop(); }
-    log_line!("vcn-probe stage4 dpg_wake low_polls={p} ack_polls={ack_p} wake_polls={wake_p} power_status={:#010x} pgfsm_status={:#010x} status={:#010x} scratch9={:#010x}\n", r(0x0004), r(0x0001), r(0x026f), r(0x001d));
-    let p = wake_p;
-    log_line!("vcn-probe stage4 ring_mc={ring_mc:#x} rptr={rptr} status={:#010x} power_status={:#010x} wake_polls={p}\n", r(0x026f), r(0x0004));
+    // Kernel vcn_v2_0_start_dpg_mode ends here: unstall, then one
+    // UVD_STATUS readback to post the writes. It does NOT run the
+    // pause_dpg NJ_PAUSE sequence -- that is only for pausing DPG
+    // around encode ring resets. The invented wake sequence hung
+    // the boot (no picker, log stopped at dpg-pause-wake) once
+    // POWER_STATUS low field became TILES_OFF (2), because the
+    // NJ_PAUSE ack it waited for never comes in start state.
+    // Firmware wakes on the decode doorbell submission below.
+    sink("vcn-probe heartbeat stage4 status-readback start\n");
+    let status = r(0x026f);
+    log_line!("vcn-probe stage4 ring_mc={ring_mc:#x} rptr={rptr} status={status:#010x} power_status={:#010x} pgfsm_status={:#010x} scratch9={:#010x}\n", r(0x0004), r(0x0001), r(0x001d));
+    sink("vcn-probe heartbeat stage4 cache-readback start\n");
     // Cache window readback: indirect SRAM leaves fw/stack BARs zero
     // for PSP to patch from TMR; context/shared are explicit. This
     // proves whether PSP patched them and what firmware sees.
@@ -943,6 +941,7 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     let aper_before = mmio_read32(bar5, aper);
     mmio_write32(bar5, aper, aper_before | 1);
     mmio_write32(bar5, mmsch, (mmsch_before & !0x001f_0ffc) | (DB_INDEX << 2) | (8 << 16));
+    sink("vcn-probe heartbeat stage4 doorbell-submit start\n");
     w(0x0014, r(0x0014) & !4);
     w(0x0016, job.len() as u32 | 0x8000_0000); // UVD_SCRATCH2
     w(0x0265, job.len() as u32);
@@ -960,12 +959,15 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     // indicators (status, scratch9, gp_scratch9, context) en route.
     log_line!("vcn-probe stage4 vcpu pre-submit status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x} soft_reset={:#010x} vcpu_cntl={:#010x} rb_cntl={:#010x} ring_base_lo={:#010x} ring_base_hi={:#010x}\n",
         r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d), r(0x05cb), r(0x027d), r(0x0260), r(0x0258), r(0x0269), r(0x0629), r(0x0628));
+    // Bounded fence wait: 1M VRAM polls with a heartbeat log every
+    // 100k, so a dead firmware returns to the picker instead of
+    // looking like a hang, and the log shows boot progress.
     let mut p = 0u32; let mut fence = 0;
-    while p < 2_000_000 {
+    while p < 1_000_000 {
         fence = vram_read32(bar5, S4_FENCE_OFF);
         if fence == 0x5a5a { break; }
         p += 1;
-        if p % 200_000 == 0 {
+        if p % 100_000 == 0 {
             log_line!("vcn-probe stage4 smoke-wait polls={p} fence={fence:#x} rptr={} status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x} power_status={:#010x} pgfsm_status={:#010x}\n",
                 r(0x0264), r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d), r(0x05cb), r(0x027d), r(0x0004), r(0x0001));
         }
