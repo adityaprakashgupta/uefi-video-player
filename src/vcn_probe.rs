@@ -782,10 +782,15 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> (String, Opti
 // fence value polled in VRAM. H.264 IB decode is the next stage once
 // the fence proves firmware executes ring packets.
 const S4_BASE_OFF: u64 = 486 << 20;
-const S4_FW_SHARED_OFF: u64 = S4_BASE_OFF;
-const S4_STACK_OFF: u64 = S4_BASE_OFF + 0x1_0000;
+// Kernel BO layout (amdgpu_vcn_sw_init, PSP load): stack at gpu_addr,
+// context at +AMDGPU_VCN_STACK_SIZE (128 KiB), fw_shared right after
+// context (+512 KiB). Firmware may derive context/shared from the
+// stack base PSP patches into cache window 1, so keep them contiguous
+// and in kernel order instead of shared-first.
+const S4_STACK_OFF: u64 = S4_BASE_OFF;
 const S4_CONTEXT_OFF: u64 = S4_STACK_OFF + 0x2_0000;
-const S4_RING_OFF: u64 = S4_CONTEXT_OFF + 0x8_0000;
+const S4_FW_SHARED_OFF: u64 = S4_CONTEXT_OFF + 0x8_0000;
+const S4_RING_OFF: u64 = S4_FW_SHARED_OFF + 0x1_0000;
 const S4_RING_SIZE: u32 = 0x1_0000;
 const S4_FENCE_OFF: u64 = S4_RING_OFF + 0x1_0000;
 
@@ -810,7 +815,9 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     sink("vcn-probe heartbeat stage4 dpg start\n");
     // Cezanne DPG indirect SRAM: enable static PG (all tiles off),
     // PG_MODE|PG_EN, table via PSP LOAD_IP_FW type 49 (VCN0_RAM).
-    w(0x0004, (r(0x0004) & !3) | 1);
+    // Kernel enable_static_power_gating: POWER_STATUS low field =
+    // TILES_OFF (2) before PGFSM all-off, not 1.
+    w(0x0004, (r(0x0004) & !3) | 2);
     w(0x0000, 2 | 2<<2 | 2<<4 | 2<<6 | 2<<8 | 2<<10 | 2<<12 | 2<<14 | 2<<16 | 2<<18);
     let mut p = 0; while r(0x0001) & 0xfffff != 0xaaaaa && p < 1000 { p += 1; core::hint::spin_loop(); }
     // Kernel start_dpg_mode only sets PG_MODE|PG_EN and leaves
@@ -900,6 +907,14 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     log_line!("vcn-probe stage4 dpg_wake low_polls={p} ack_polls={ack_p} wake_polls={wake_p} power_status={:#010x} pgfsm_status={:#010x} status={:#010x} scratch9={:#010x}\n", r(0x0004), r(0x0001), r(0x026f), r(0x001d));
     let p = wake_p;
     log_line!("vcn-probe stage4 ring_mc={ring_mc:#x} rptr={rptr} status={:#010x} power_status={:#010x} wake_polls={p}\n", r(0x026f), r(0x0004));
+    // Cache window readback: indirect SRAM leaves fw/stack BARs zero
+    // for PSP to patch from TMR; context/shared are explicit. This
+    // proves whether PSP patched them and what firmware sees.
+    log_line!("vcn-probe stage4 cache fw_bar={:#010x}_{:08x} fw_off={:#x} fw_size={:#x} stack_bar={:#010x}_{:08x} stack_off={:#x} stack_size={:#x} ctx_bar={:#010x}_{:08x} ctx_off={:#x} ctx_size={:#x} nc_bar={:#010x}_{:08x} nc_off={:#x} nc_size={:#x}\n",
+        r(0x061e), r(0x061f), r(0x0242), r(0x0243),
+        r(0x05ad), r(0x05ac), r(0x0244), r(0x0245),
+        r(0x05b1), r(0x05b0), r(0x0246), r(0x0247),
+        r(0x0622), r(0x0623), r(0x0254), r(0x0255));
     // smoke job packets (internal regs): data0=0x504 data1=0x505 cmd=0x503 ctx=0x1fd nop=0x53f
     let pkt0 = |reg: u32| reg & 0xffff;
     let fence_mc = fb_base + S4_FENCE_OFF;
