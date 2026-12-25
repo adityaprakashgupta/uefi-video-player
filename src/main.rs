@@ -34,6 +34,11 @@ const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
 
 #[entry]
 fn main() -> Status {
+    // Record the BSP and prewarm the arena reserve before anything
+    // allocates: the picker runs before playback, and with an empty
+    // reserve its first small allocation returned null and panicked
+    // at boot ("memory allocation of 64 bytes failed").
+    let _arena = arena::init_bsp();
     let _simd_mode = enable_sse_avx();
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
@@ -148,6 +153,20 @@ struct VideoFile {
 
 fn run() -> Result<(), String> {
     let files = scan_video_files();
+    if let Some(first) = files.first() {
+        let arena = arena::snapshot();
+        let _ = append_audio_log(
+            first.source,
+            &format!(
+                "arena reserve_chunks={} reserve_bytes={} bump_remaining={} bootstrap_used={} alloc_failures={}\n",
+                arena.reserve_chunks,
+                arena.reserve_bytes,
+                arena.bump_remaining,
+                arena.bootstrap_used,
+                arena.alloc_failures
+            ),
+        );
+    }
     if files.is_empty() {
         return Err(String::from(
             "no MP4/MKV/WEBM/AVI file found in filesystem root or TEST folder",
