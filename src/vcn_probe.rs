@@ -793,6 +793,102 @@ const S4_FW_SHARED_OFF: u64 = S4_CONTEXT_OFF + 0x8_0000;
 const S4_RING_OFF: u64 = S4_FW_SHARED_OFF + 0x1_0000;
 const S4_RING_SIZE: u32 = 0x1_0000;
 const S4_FENCE_OFF: u64 = S4_RING_OFF + 0x1_0000;
+// Scratch/dummy page for MMHub default-address registers, clear of
+// every stage 3/4/5 buffer and of the discovery TMR at VRAM top.
+const MMHUB_SCRATCH_OFF: u64 = 504 << 20;
+
+/// GMC/MMHub audit and minimal kernel-subset fix (mmhub_v1_0.c,
+/// mmhub_1_0_offset.h, base index 0). Six decode variants left the
+/// frame, DPB and feedback untouched while create and both fences
+/// worked, so the VCPU path is proven and the suspect is the decode
+/// engine's buffer translation: VCN goes through MMHub, and UEFI
+/// firmware only has to program the display path, not the full
+/// amdgpu VM setup. Log every relevant register before and after,
+/// then program only what is verifiable without the sh_mask header:
+/// whole-register system aperture (expanded to cover FB plus any
+/// AGP range firmware already set, never shrinking it), default
+/// addresses when firmware left them zero, invalidation ranges, and
+/// the documented enable bits (VM_CONTEXT0_CNTL ENABLE_CONTEXT
+/// bit0 with PAGE_TABLE_DEPTH bits1-2 cleared, VM_L2_CNTL
+/// ENABLE_L2_CACHE/FRAGMENT bits0-1, MC_VM_MX_L1_TLB_CNTL
+/// ENABLE_L1_TLB bit0, VM_L2_CNTL2 invalidate bits0-1), preserving
+/// every other firmware bit. Identity aperture and VMID1-15 config
+/// are logged but not written: firmware may rely on them for
+/// scanout, and kernel-exact values there need the mask header.
+/// Returns the MMHub base for fault-register logging in stage 5.
+fn mmhub_audit_fix(bar5: u64, blocks: &[IpBlock], fb_base: u64, sink: &mut dyn FnMut(&str)) -> u32 {
+    let Some(mmhub) = find_block(blocks, HW_ID_MMHUB) else {
+        sink("vcn-probe mmhub skipped reason=block-missing\n");
+        return 0;
+    };
+    let m = mmhub.bases[0];
+    let r = |off: u32| mmio_read32(bar5, m + off);
+    let w = |off: u32, v: u32| mmio_write32(bar5, m + off, v);
+    sink("vcn-probe heartbeat mmhub-audit start\n");
+    let fb_top = ((r(0x82d) & 0x00ff_ffff) as u64) << 24;
+    let fb_end = fb_top | 0xff_ffff;
+    sink(&format!(
+        "vcn-probe mmhub before base={m:#x} fb_base={fb_base:#x} fb_end={fb_end:#x} agp_base={:#010x} agp_bot={:#010x} agp_top={:#010x} sys_low={:#010x} sys_high={:#010x} sys_default={:#010x}_{:08x} l1_tlb_cntl={:#010x} l2_cntl={:#010x} l2_cntl2={:#010x} l2_cntl3={:#010x} l2_cntl4={:#010x} l2_status={:#010x}\n",
+        r(0x830), r(0x82f), r(0x82e), r(0x831), r(0x832), r(0x819), r(0x818),
+        r(0x833), r(0x680), r(0x681), r(0x682), r(0x697), r(0x683)
+    ));
+    sink(&format!(
+        "vcn-probe mmhub before ctx0_cntl={:#010x} ctx1_cntl={:#010x} ctx0_pt_base={:#010x}_{:08x} ctx0_pt_start={:#010x}_{:08x} ctx0_pt_end={:#010x}_{:08x} identity_low={:#010x}_{:08x} identity_high={:#010x}_{:08x} identity_offset={:#010x}_{:08x} fault_default={:#010x}_{:08x} fault_status={:#010x} fault_addr={:#010x}_{:08x} inval_eng0_range={:#010x}_{:08x}\n",
+        r(0x6c0), r(0x6c1), r(0x72c), r(0x72b), r(0x74c), r(0x74b), r(0x76c), r(0x76b),
+        r(0x692), r(0x691), r(0x694), r(0x693), r(0x696), r(0x695),
+        r(0x68f), r(0x68e), r(0x68b), r(0x68d), r(0x68c), r(0x708), r(0x707)
+    ));
+    if fb_base == 0 || fb_top <= fb_base {
+        sink("vcn-probe mmhub fix skipped reason=fb-range-invalid\n");
+        return m;
+    }
+    sink("vcn-probe heartbeat mmhub-fix start\n");
+    // Zero the scratch/dummy page first so a fault redirected there
+    // cannot scribble over live data.
+    for off in (MMHUB_SCRATCH_OFF..MMHUB_SCRATCH_OFF + 0x1000).step_by(4) {
+        vram_write32(bar5, off, 0);
+    }
+    // System aperture: kernel programs min(fb,agp)>>18 ..
+    // max(fb_end,agp_end)>>18. Keep any AGP range firmware set.
+    let agp_bot = ((r(0x82f) & 0x00ff_ffff) as u64) << 24;
+    let agp_top = ((r(0x82e) & 0x00ff_ffff) as u64) << 24;
+    let (mut low, mut high) = (fb_base, fb_end);
+    if agp_top >= agp_bot && agp_top != 0 {
+        low = low.min(agp_bot);
+        high = high.max(agp_top | 0xff_ffff);
+    }
+    w(0x831, (low >> 18) as u32);
+    w(0x832, (high >> 18) as u32);
+    // Default addresses only when firmware left them zero.
+    let scratch_mc = fb_base + MMHUB_SCRATCH_OFF;
+    if r(0x818) == 0 && r(0x819) == 0 {
+        w(0x818, (scratch_mc >> 12) as u32);
+        w(0x819, (scratch_mc >> 44) as u32);
+    }
+    if r(0x68e) == 0 && r(0x68f) == 0 {
+        w(0x68e, (scratch_mc >> 12) as u32);
+        w(0x68f, (scratch_mc >> 44) as u32);
+    }
+    // Enable bits, preserving all other firmware state.
+    w(0x833, r(0x833) | 1); // ENABLE_L1_TLB
+    w(0x680, r(0x680) | 0b11); // ENABLE_L2_CACHE | FRAGMENT
+    w(0x6c0, (r(0x6c0) | 1) & !0b110); // ENABLE_CONTEXT, depth 0
+    // Kernel program_invalidation: full range on all 18 engines.
+    for i in 0..18u32 {
+        w(0x707 + 2 * i, 0xffff_ffff);
+        w(0x708 + 2 * i, 0x1f);
+    }
+    // Invalidate stale L1/L2 translations last.
+    w(0x681, r(0x681) | 0b11);
+    sink(&format!(
+        "vcn-probe mmhub after sys_low={:#010x} sys_high={:#010x} sys_default={:#010x}_{:08x} l1_tlb_cntl={:#010x} l2_cntl={:#010x} l2_cntl2={:#010x} l2_status={:#010x} ctx0_cntl={:#010x} fault_default={:#010x}_{:08x} fault_status={:#010x} fault_addr={:#010x}_{:08x} inval_eng0_range={:#010x}_{:08x} scratch_mc={scratch_mc:#x}\n",
+        r(0x831), r(0x832), r(0x819), r(0x818), r(0x833), r(0x680), r(0x681),
+        r(0x683), r(0x6c0), r(0x68f), r(0x68e), r(0x68b), r(0x68d), r(0x68c),
+        r(0x708), r(0x707)
+    ));
+    sink("vcn-probe heartbeat mmhub-fix done\n");
+    m
+}
 
 fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u64, sink: &mut dyn FnMut(&str)) {
     macro_rules! log_line {
@@ -808,6 +904,9 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     for off in (S4_BASE_OFF..S4_FENCE_OFF + 0x1000).step_by(4) { vram_write32(bar5, off, 0); }
     // fw_shared: present_flag_0 at 0, multi_queue.decode_queue_mode at 57.
     vram_write32(bar5, S4_FW_SHARED_OFF, 1 << 8);
+    // GMC/MMHub translation setup before VCN start, like the kernel
+    // gart_enable ordering ahead of IP block init.
+    let mmhub_base = mmhub_audit_fix(bar5, blocks, fb_base, sink);
     sink("vcn-probe heartbeat stage4 zero-buffers done powerup start\n");
     let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_UP_VCN, 0);
     log_line!("vcn-probe stage4 powerup resp={resp:#x} polls={polls} status={:#010x}\n", r(0x026f));
@@ -993,7 +1092,7 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     log_line!("vcn-probe stage4 smoke fence={fence:#x} ok={} polls={p} rptr={} wptr={} status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x}\n",
         fence == 0x5a5a, r(0x0264), r(0x0265), r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d), r(0x05cb), r(0x027d));
     if fence == 0x5a5a {
-        stage5_log(bar5, doorbell_bar, b, fb_base, job.len() as u32, sink);
+        stage5_log(bar5, doorbell_bar, b, fb_base, mmhub_base, job.len() as u32, sink);
     }
     // Kernel stop_dpg: unpause, clear PG_MODE, then SMU power off.
     w(0x0014, r(0x0014) & !4);
@@ -1134,6 +1233,7 @@ fn stage5_log(
     doorbell_bar: u64,
     b: u32,
     fb_base: u64,
+    mmhub_base: u32,
     ring_dw: u32,
     sink: &mut dyn FnMut(&str),
 ) {
@@ -1363,6 +1463,15 @@ fn stage5_log(
             vram_read_byte(bar5, S5_DPB_OFF + 2),
             vram_read_byte(bar5, S5_DPB_OFF + 3),
         );
+        if mmhub_base != 0 {
+            // Translation evidence: a protection fault here names the
+            // exact address the decode engine could not reach.
+            let mr = |off: u32| mmio_read32(bar5, mmhub_base + off);
+            log_line!(
+                "vcn-probe stage5 variant={variant} mmhub fault_status={:#010x} fault_addr={:#010x}_{:08x} l2_status={:#010x} ctx0_cntl={:#010x} sys_low={:#010x} sys_high={:#010x}\n",
+                mr(0x68b), mr(0x68d), mr(0x68c), mr(0x683), mr(0x6c0), mr(0x831), mr(0x832)
+            );
+        }
         if !ok {
             return;
         }
