@@ -582,6 +582,19 @@ impl Renderer {
         })
     }
 
+    /// Clear the whole display. Diagnostic printlns after the initial
+    /// clear left console text under the video; call this once playback
+    /// is ready so the first frame starts from a clean screen.
+    fn clear(&mut self) {
+        let black = vec![BltPixel::new(0, 0, 0); self.screen_width * self.screen_height];
+        let _ = self.gop.blt(BltOp::BufferToVideo {
+            buffer: &black,
+            src: BltRegion::Full,
+            dest: (0, 0),
+            dims: (self.screen_width, self.screen_height),
+        });
+    }
+
     fn render(&mut self, frame: &VideoFrame, overlay: Option<&str>) -> Result<(), String> {
         if !matches!(frame.bit_depth, 8 | 10 | 12) {
             return Err(format!(
@@ -609,7 +622,12 @@ impl Renderer {
             self.columns = (0..self.target_width)
                 .map(|x| x * source_width / self.target_width)
                 .collect();
-            self.pixels = vec![BltPixel::new(0, 0, 0); self.target_width * self.target_height];
+            // Full-screen buffer with the aspect-fitted frame letterboxed
+            // inside it. Blitting only the fitted rectangle at an offset
+            // left console text visible in the bars and depended on the
+            // firmware honouring the Blt destination offset; a full-screen
+            // Blt at (0,0) always covers the display with correct aspect.
+            self.pixels = vec![BltPixel::new(0, 0, 0); self.screen_width * self.screen_height];
         }
         let chroma_width = frame.chroma_width() as usize;
         let chroma_height = frame.chroma_height() as usize;
@@ -629,7 +647,18 @@ impl Renderer {
                 self.fb_stride,
                 bgr,
             ),
-            None => (self.pixels.as_mut_ptr().cast::<u32>(), self.target_width, true),
+            None => (
+                // SAFETY: offset + target dims are within the screen by
+                // construction of the aspect fit above.
+                unsafe {
+                    self.pixels
+                        .as_mut_ptr()
+                        .add(self.offset_y * self.screen_width + self.offset_x)
+                        .cast::<u32>()
+                },
+                self.screen_width,
+                true,
+            ),
         };
         let job = mp::Job {
             y: frame.y.as_ptr(),
@@ -669,15 +698,20 @@ impl Renderer {
             return Ok(());
         }
         if let Some(text) = overlay {
-            draw_overlay(&mut self.pixels, self.target_width, self.target_height, text);
+            draw_overlay(
+                &mut self.pixels,
+                self.screen_width,
+                self.offset_y + self.target_height,
+                text,
+            );
         }
         let result = self
             .gop
             .blt(BltOp::BufferToVideo {
                 buffer: &self.pixels,
                 src: BltRegion::Full,
-                dest: (self.offset_x, self.offset_y),
-                dims: (self.target_width, self.target_height),
+                dest: (0, 0),
+                dims: (self.screen_width, self.screen_height),
             })
             .map_err(|error| format!("GOP blit failed: {error:?}"));
         let t2 = rdtsc();
@@ -742,12 +776,17 @@ impl Renderer {
         if self.target_width == 0 || self.pixels.is_empty() {
             return;
         }
-        draw_overlay(&mut self.pixels, self.target_width, self.target_height, text);
+        draw_overlay(
+            &mut self.pixels,
+            self.screen_width,
+            self.offset_y + self.target_height,
+            text,
+        );
         let _ = self.gop.blt(BltOp::BufferToVideo {
             buffer: &self.pixels,
             src: BltRegion::Full,
-            dest: (self.offset_x, self.offset_y),
-            dims: (self.target_width, self.target_height),
+            dest: (0, 0),
+            dims: (self.screen_width, self.screen_height),
         });
     }
 }
@@ -899,6 +938,7 @@ fn play_video(
             let _ = append_audio_log(source, &format!("audio start verify {}\n", device.status_line()));
         }
     }
+    renderer.clear();
     clock.start_now();
     let mut rendered = 0u64;
     let mut skipped = 0u64;
