@@ -32,7 +32,10 @@ static AUDIO_CLAIMED: AtomicBool = AtomicBool::new(false);
 pub fn set_audio_pump(ctx: usize, func: usize) {
     AUDIO_CTX.store(ctx, Ordering::Release);
     AUDIO_FN.store(func, Ordering::Release);
-    AUDIO_CLAIMED.store(false, Ordering::Release);
+    // Do not reset AUDIO_CLAIMED: the previous play's audio AP may
+    // still hold the role, and resetting let a second AP claim it too,
+    // so two pumps raced the HDA ring. The role holder clears the
+    // claim itself when the pump goes inactive.
     AUDIO_ACTIVE.store(true, Ordering::Release);
 }
 pub fn clear_audio_pump() {
@@ -314,7 +317,6 @@ pub fn shutdown() {
     }
     quiesce_jobs();
     clear_audio_pump();
-    AUDIO_CLAIMED.store(false, Ordering::Release);
     STOP.store(true, Ordering::Release);
     GENERATION.fetch_add(1, Ordering::AcqRel);
     for _ in 0..200 {
@@ -462,7 +464,6 @@ impl Workers {
         JOB_Y.store(0, Ordering::Release);
         JOB_PIXELS.store(0, Ordering::Release);
         clear_audio_pump();
-        AUDIO_CLAIMED.store(false, Ordering::Release);
         // Give the audio-role AP a moment to drop the role before the
         // next file registers its pump, so two pumps never race the ring.
         boot::stall(core::time::Duration::from_millis(20));

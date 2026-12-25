@@ -507,21 +507,13 @@ fn set_native_gop_mode_on(gop: &mut uefi::boot::ScopedProtocol<GraphicsOutput>) 
             let _ = gop.set_mode(&mode);
         }
     }
-    // Console text must follow the new mode, else picker text stays
-    // in the low-resolution grid.
+    // Do NOT set a console text mode here. On this firmware
+    // stdout.set_mode() switches the GOP back to the low-resolution
+    // mode associated with the text grid (1024x768): picker and video
+    // both went low-resolution with black bars, a regression from
+    // the build that only set the GOP mode. The console follows the
+    // GOP mode on its own; just clear it.
     uefi::system::with_stdout(|stdout| {
-        let mut best_text = None;
-        let mut best_cells = 0usize;
-        for mode in stdout.modes() {
-            let cells = mode.columns() * mode.rows();
-            if cells > best_cells {
-                best_cells = cells;
-                best_text = Some(mode);
-            }
-        }
-        if let Some(mode) = best_text {
-            let _ = stdout.set_mode(mode);
-        }
         let _ = stdout.clear();
     });
 }
@@ -545,6 +537,7 @@ struct Renderer {
     ticks_per_second: u64,
     convert_us: u64,
     blit_us: u64,
+    gop_modes: String,
 }
 
 impl Renderer {
@@ -568,6 +561,11 @@ impl Renderer {
         .map_err(|error| format!("could not open Graphics Output Protocol: {error:?}"))?;
         // Native mode was set before the picker; this is a no-op then.
         set_native_gop_mode_on(&mut gop);
+        let mut gop_modes = String::new();
+        for mode in gop.modes() {
+            let (w, h) = mode.info().resolution();
+            gop_modes.push_str(&format!("{w}x{h} "));
+        }
         let mode_info = gop.current_mode_info();
         let (screen_width, screen_height) = mode_info.resolution();
         // A/B switch: direct framebuffer measured ~31ms/frame in v29
@@ -588,7 +586,7 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        arena::prewarm(4);
+        arena::prewarm(8);
         let workers = mp::Workers::start();
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
@@ -613,6 +611,7 @@ impl Renderer {
             ticks_per_second,
             convert_us: 0,
             blit_us: 0,
+            gop_modes,
         })
     }
 
@@ -933,7 +932,7 @@ fn play_video(
     let mut clock = Clock::calibrate();
     let mut renderer = Renderer::new(clock.ticks_per_second)?;
     if let Some(source) = log {
-        let _ = append_audio_log(source, &format!("MP cores={} workers={} status={} screen={}x{}\n", renderer.workers.total_cores, renderer.workers.count, renderer.workers.status, renderer.screen_width, renderer.screen_height));
+        let _ = append_audio_log(source, &format!("MP cores={} workers={} status={} screen={}x{} gop_modes=[{}]\n", renderer.workers.total_cores, renderer.workers.count, renderer.workers.status, renderer.screen_width, renderer.screen_height, renderer.gop_modes));
     }
     let decode_threads = if renderer.workers.count > 0 {
         renderer.workers.total_cores.min(8)
