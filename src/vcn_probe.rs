@@ -1168,66 +1168,15 @@ fn stage5_log(
         sink("vcn-probe stage5 cpu decode failed\n");
         return;
     }
-    // Zero stage-5 buffers; prefill the target so unwritten bytes show.
-    for off in (S5_BASE_OFF..S5_FENCE_OFF + 0x1000).step_by(4) {
-        vram_write32(bar5, off, 0);
-    }
-    for off in (S5_TARGET_OFF..S5_TARGET_OFF + 0x6000).step_by(4) {
-        vram_write32(bar5, off, 0xa5a5_a5a5);
-    }
-    // Prefill the first DPB frame too: tier 0 decodes into the DPB
-    // and copies to the target, so a written DPB with an untouched
-    // target would isolate the copy-out fields.
-    for off in (S5_DPB_OFF..S5_DPB_OFF + 0x6000).step_by(4) {
-        vram_write32(bar5, off, 0xa5a5_a5a5);
-    }
-    // Mesa's VA frontend hands the firmware slice NAL units only,
-    // not SPS/PPS (those travel in the AVC message). Send the IDR
-    // slice with its Annex B start code, zero-padded to bsd_size.
+    let session_mc = fb_base + S5_SESSION_OFF;
+    let emb_mc = fb_base + S5_EMB_OFF;
     let slice_start = TEST_STREAM
         .windows(5)
         .position(|w| w == [0, 0, 0, 1, 0x65])
         .unwrap_or(0);
     let slice = &TEST_STREAM[slice_start..];
-    vram_write_bytes(bar5, S5_BITSTREAM_OFF, slice);
-    // Flat IT scaling lists (no custom scaling in this stream).
-    for off in (S5_EMB_OFF + S5_IT_OFFSET..S5_EMB_OFF + S5_IT_OFFSET + 224).step_by(4) {
-        vram_write32(bar5, off, 0x1010_1010);
-    }
-    let session_mc = fb_base + S5_SESSION_OFF;
-    let emb_mc = fb_base + S5_EMB_OFF;
-    // Create message: header 40, one index, create body at 40.
-    let create: [u32; 14] = [
-        40, 56, 1, 0, S5_STREAM_HANDLE, 0, // header
-        1, 40, 16, 0, // index: MESSAGE_CREATE
-        7, 0, 128, 128, // stream_type H264_PERF, flags, max w/h
-    ];
-    for (i, v) in create.iter().enumerate() {
-        vram_write32(bar5, S5_EMB_OFF + (i as u64) * 4, *v);
-    }
-    let mut ib = Vec::new();
-    ib_send_cmd(&mut ib, 5, session_mc); // SESSION_CONTEXT_BUFFER
-    ib_send_cmd(&mut ib, 0, emb_mc); // MSG_BUFFER
-    // Payload goes inline in the ring (see submit_ring_job); the
-    // IB buffer copy below is only kept as evidence of the exact
-    // dwords. Session/msg MC addresses are 128 KiB / 64 KiB
-    // aligned by construction; log them as evidence.
-    log_line!(
-        "vcn-probe stage5 addrs session_mc={session_mc:#x} emb_mc={emb_mc:#x} ib_mc={:#x} fence_mc={:#x} ib_dw={} session_align128k={} emb_align4k={} ib_align4k={}\n",
-        fb_base + S5_IB_OFF,
-        fb_base + S5_FENCE_OFF,
-        ib.len(),
-        session_mc % 131_072 == 0,
-        emb_mc % 4096 == 0,
-        (fb_base + S5_IB_OFF) % 4096 == 0,
-    );
-    for (i, v) in ib.iter().enumerate() {
-        vram_write32(bar5, S5_IB_OFF + (i as u64) * 4, *v);
-    }
-    // Discriminator first: a fence-only second ring job. If this
-    // lands, ring wptr advance/doorbell re-submit works and the
-    // earlier create failure was the IB fetch; if it times out,
-    // the second submission itself is broken.
+    // Discriminator first: a fence-only second ring job proves ring
+    // wptr advance/doorbell re-submit before any decode variant.
     sink("vcn-probe heartbeat stage5 probe2-submit start\n");
     let (probe_ok, probe_polls, next_dw) = submit_ring_job(
         bar5, doorbell_bar, b, fb_base, ring_dw, &[], 0x5a5d, sink,
@@ -1237,167 +1186,214 @@ fn stage5_log(
     if !probe_ok {
         return;
     }
-    sink("vcn-probe heartbeat stage5 create-submit start\n");
-    let (ok, polls, next_dw) = submit_ring_job(
-        bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a5b, sink,
-    );
-    ring_dw = next_dw;
-    let r = |off: u32| mmio_read32(bar5, b + off);
-    log_line!(
-        "vcn-probe stage5 create fence_ok={ok} polls={polls} status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x} rptr={} wptr={} session=[{:#x},{:#x},{:#x},{:#x}] msg=[{:#x},{:#x},{:#x},{:#x}]\n",
-        r(0x026f),
-        (r(0x026f) >> 1) & 1,
-        r(0x001d),
-        r(0x05cb),
-        r(0x027d),
-        r(0x0264),
-        r(0x0265),
-        vram_read32(bar5, S5_SESSION_OFF),
-        vram_read32(bar5, S5_SESSION_OFF + 4),
-        vram_read32(bar5, S5_SESSION_OFF + 8),
-        vram_read32(bar5, S5_SESSION_OFF + 12),
-        vram_read32(bar5, S5_EMB_OFF),
-        vram_read32(bar5, S5_EMB_OFF + 4),
-        vram_read32(bar5, S5_EMB_OFF + 8),
-        vram_read32(bar5, S5_EMB_OFF + 12),
-    );
-    if !ok {
-        return;
-    }
-    // Decode message: header 40 + codec index 16, decode body at 56
-    // (188 bytes), AVC body at 244 (1124 bytes), total 1368.
-    for off in (S5_EMB_OFF..S5_EMB_OFF + 1408).step_by(4) {
-        vram_write32(bar5, off, 0);
-    }
-    let header: [u32; 14] = [
-        40, 1368, 2, 1, S5_STREAM_HANDLE, 0, // header, MSG_DECODE
-        2, 56, 188, 0, // index: MESSAGE_DECODE
-        6, 244, 1124, 0, // index: MESSAGE_AVC
-    ];
-    for (i, v) in header.iter().enumerate() {
-        vram_write32(bar5, S5_EMB_OFF + (i as u64) * 4, *v);
-    }
-    // rvcn_dec_message_decode_t, tier 0, linear NV12 target.
-    let mut decode = [0u32; 47];
-    decode[0] = 7; // stream_type H264_PERF
-    decode[2] = 128; // width
-    decode[3] = 128; // height
-    decode[4] = (slice.len() as u32 + 127) & !127; // bsd_size
-    decode[5] = 417_792; // dpb_size: Mesa max_num_ref 17 * 24576
-    decode[6] = 24_576; // dt_size
-    decode[9] = 208_896; // hw_ctxt_size: Mesa 17 * align(8*8*192, 256)
-    decode[10] = 131_072; // sw_ctxt_size
-    decode[17] = 2591; // decode_buffer_flags
-    decode[18] = 128; // db_pitch
-    decode[19] = 128; // db_aligned_height
-    decode[25] = 128; // dt_pitch
-    decode[26] = 64; // dt_uv_pitch: chroma surf_pitch in elements
-    decode[36] = 16_384; // dt_chroma_top_offset
-    decode[41] = 64; // db_pitch_uv
-    for (i, v) in decode.iter().enumerate() {
-        vram_write32(bar5, S5_EMB_OFF + 56 + (i as u64) * 4, *v);
-    }
-    // rvcn_dec_message_avc_t for the embedded stream's SPS/PPS:
-    // High profile level 3.0, POC type 0, max 4 refs, CABAC, 8x8 DCT.
-    let avc_off = S5_EMB_OFF + 244;
-    let avc_head: [u32; 9] = [
-        2, // profile High
-        30, // level
-        133, // sps flags: direct_8x8 | frame_mbs_only | extension
-        297, // pps flags: 8x8 | deblock | weighted_bipred=2 | CABAC
-        1, // chroma_format=1, bit depths 0, log2_max_frame_num-4=0
-        4 << 16 | 2 << 8, // poc_type=0, log2_max_poc_lsb-4=2, num_ref=4
-        (-8i32) as u32 & 0xff, // pic_init_qp-26=-8, qs/chroma offsets 0
-        3 << 16, // num_ref_idx_l0-1=3, l1-1=0, slice groups 0
-        0, // slice_group_change_rate-1
-    ];
-    for (i, v) in avc_head.iter().enumerate() {
-        vram_write32(bar5, avc_off + (i as u64) * 4, *v);
-    }
-    // decoded_pic_idx at 464, ref_frame_list at 472 (all unused).
-    vram_write32(bar5, avc_off + 464, 0);
-    for i in 0..4 {
-        vram_write32(bar5, avc_off + 472 + i * 4, 0xffff_ffff);
-    }
-    // Feedback header.
-    vram_write32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET, 44);
-    vram_write32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 4, 44);
-    let mut ib = Vec::new();
-    ib_send_cmd(&mut ib, 5, session_mc); // SESSION_CONTEXT_BUFFER
-    ib_send_cmd(&mut ib, 0, emb_mc); // MSG_BUFFER
-    ib_send_cmd(&mut ib, 1, fb_base + S5_DPB_OFF); // DPB_BUFFER
-    ib_send_cmd(&mut ib, 0x206, session_mc + 131_072); // CONTEXT_BUFFER
-    ib_send_cmd(&mut ib, 0x204, emb_mc + S5_IT_OFFSET); // IT_SCALING_TABLE
-    ib_send_cmd(&mut ib, 3, emb_mc + S5_FEEDBACK_OFFSET); // FEEDBACK_BUFFER
-    ib_send_cmd(&mut ib, 0x100, fb_base + S5_BITSTREAM_OFF); // BITSTREAM_BUFFER
-    ib_send_cmd(&mut ib, 2, fb_base + S5_TARGET_OFF); // DECODING_TARGET
-    ib.push(0x506); // ENGINE_CNTL
-    ib.push(1);
-    for (i, v) in ib.iter().enumerate() {
-        vram_write32(bar5, S5_IB_OFF + 0x1000 + (i as u64) * 4, *v);
-    }
-    sink("vcn-probe heartbeat stage5 decode-submit start\n");
-    let (ok, polls, _next_dw) = submit_ring_job(
-        bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a5c, sink,
-    );
-    let r = |off: u32| mmio_read32(bar5, b + off);
-    log_line!(
-        "vcn-probe stage5 decode fence_ok={ok} polls={polls} status={:#010x} vcpu_report={} scratch9={:#010x} feedback=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}] msg_hdr=[{:#x},{:#x},{:#x},{:#x}] dpb_first=[{:#04x},{:#04x},{:#04x},{:#04x}]\n",
-        r(0x026f),
-        (r(0x026f) >> 1) & 1,
-        r(0x001d),
-        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET),
-        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 4),
-        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 8),
-        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 12),
-        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 16),
-        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 20),
-        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 24),
-        vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 28),
-        vram_read32(bar5, S5_EMB_OFF),
-        vram_read32(bar5, S5_EMB_OFF + 4),
-        vram_read32(bar5, S5_EMB_OFF + 8),
-        vram_read32(bar5, S5_EMB_OFF + 12),
-        vram_read_byte(bar5, S5_DPB_OFF),
-        vram_read_byte(bar5, S5_DPB_OFF + 1),
-        vram_read_byte(bar5, S5_DPB_OFF + 2),
-        vram_read_byte(bar5, S5_DPB_OFF + 3),
-    );
-    if !ok {
-        return;
-    }
-    // Hash the NV12 target as planar Y, U, V and compare with CPU.
-    let frame = cpu_frame.as_ref().unwrap();
-    let mut gpu_hash = 0xcbf2_9ce4_8422_2325u64;
-    let (mut y_match, mut uv_match, mut untouched) = (0u32, 0u32, 0u32);
-    for i in 0..16_384u64 {
-        let byte = vram_read_byte(bar5, S5_TARGET_OFF + i);
-        gpu_hash = fnv1a(&[byte], gpu_hash);
-        if byte == frame.y[i as usize] {
-            y_match += 1;
+    // Feedback stayed at the dummy header (44,44,0,...) and the
+    // frame was untouched: 0x2c is header_size/total_size we wrote,
+    // not a firmware error code, and feedback status/errorBits
+    // (dwords 4/6) stayed zero, so firmware never reported the
+    // decode. Audit against Mesa ac_vcn_dec.c and the libdrm VCN
+    // test found decode_buffer_flags must be zero on the VCN_DEC
+    // path: Mesa send_cmd returns early without setting the flags
+    // for AMD_IP_VCN_DEC, and the libdrm decode message has zero
+    // there; we sent 0xa1f. Try that first, then cumulative
+    // libdrm-style differences, one fresh session per variant, all
+    // in one boot so each restart tests every remaining suspect.
+    for variant in 0..6u32 {
+        for off in (S5_BASE_OFF..S5_FENCE_OFF + 0x1000).step_by(4) {
+            vram_write32(bar5, off, 0);
         }
-        if byte == 0xa5 {
-            untouched += 1;
+        for off in (S5_TARGET_OFF..S5_TARGET_OFF + 0x6000).step_by(4) {
+            vram_write32(bar5, off, 0xa5a5_a5a5);
         }
-    }
-    for plane in 0..2u64 {
-        for i in 0..4096u64 {
-            let byte = vram_read_byte(bar5, S5_TARGET_OFF + 16_384 + i * 2 + plane);
-            gpu_hash = fnv1a(&[byte], gpu_hash);
-            let cpu = if plane == 0 { frame.u[i as usize] } else { frame.v[i as usize] };
-            if byte == cpu {
-                uv_match += 1;
+        for off in (S5_DPB_OFF..S5_DPB_OFF + 0x6000).step_by(4) {
+            vram_write32(bar5, off, 0xa5a5_a5a5);
+        }
+        let bitstream: &[u8] = match variant {
+            2 => &slice[1..], // 3-byte start code, like libdrm
+            3 => &slice[4..], // raw NAL, no start code
+            4 => TEST_STREAM, // full access unit
+            _ => slice,
+        };
+        vram_write_bytes(bar5, S5_BITSTREAM_OFF, bitstream);
+        for off in (S5_EMB_OFF + S5_IT_OFFSET..S5_EMB_OFF + S5_IT_OFFSET + 224).step_by(4) {
+            vram_write32(bar5, off, 0x1010_1010);
+        }
+        let handle = S5_STREAM_HANDLE ^ variant;
+        let create: [u32; 14] = [
+            40, 56, 1, 0, handle, 0,
+            1, 40, 16, 0,
+            7, 0, 128, 128,
+        ];
+        for (i, v) in create.iter().enumerate() {
+            vram_write32(bar5, S5_EMB_OFF + (i as u64) * 4, *v);
+        }
+        let mut ib = Vec::new();
+        ib_send_cmd(&mut ib, 5, session_mc);
+        ib_send_cmd(&mut ib, 0, emb_mc);
+        let (ok, polls, next_dw) = submit_ring_job(
+            bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a60 + variant, sink,
+        );
+        ring_dw = next_dw;
+        log_line!(
+            "vcn-probe stage5 variant={variant} create fence_ok={ok} polls={polls} session=[{:#x},{:#x}]\n",
+            vram_read32(bar5, S5_SESSION_OFF),
+            vram_read32(bar5, S5_SESSION_OFF + 4),
+        );
+        if !ok {
+            return;
+        }
+        for off in (S5_EMB_OFF..S5_EMB_OFF + 1408).step_by(4) {
+            vram_write32(bar5, off, 0);
+        }
+        let status_report = if variant >= 1 { 1 } else { 0 };
+        let header: [u32; 14] = [
+            40, 1368, 2, 1, handle, status_report,
+            2, 56, 188, 0,
+            6, 244, 1124, 0,
+        ];
+        for (i, v) in header.iter().enumerate() {
+            vram_write32(bar5, S5_EMB_OFF + (i as u64) * 4, *v);
+        }
+        let mut decode = [0u32; 47];
+        decode[0] = 7;
+        decode[2] = 128;
+        decode[3] = 128;
+        decode[4] = (bitstream.len() as u32 + 127) & !127;
+        decode[5] = 417_792;
+        decode[6] = 24_576;
+        decode[9] = 208_896;
+        decode[10] = 131_072;
+        // decode[17] decode_buffer_flags stays zero (see above).
+        decode[18] = 128;
+        decode[19] = 128;
+        decode[25] = 128;
+        decode[26] = 64;
+        decode[36] = 16_384;
+        decode[41] = 64;
+        if variant >= 1 {
+            // libdrm-style field modes and plane bottom offsets.
+            decode[23] = 1; // db_field_mode
+            decode[30] = 1; // dt_field_mode
+            decode[35] = 8_192; // dt_luma_bottom_offset
+            decode[37] = 24_576; // dt_chroma_bottom_offset
+            decode[38] = 16_384; // dt_chromaV_top_offset
+            decode[39] = 24_576; // dt_chromaV_bottom_offset
+        }
+        if variant >= 5 {
+            // libdrm leaves the DPB geometry fields zero and uses
+            // the full-width chroma pitch.
+            decode[18] = 0;
+            decode[19] = 0;
+            decode[41] = 0;
+            decode[26] = 128;
+        }
+        for (i, v) in decode.iter().enumerate() {
+            vram_write32(bar5, S5_EMB_OFF + 56 + (i as u64) * 4, *v);
+        }
+        let avc_off = S5_EMB_OFF + 244;
+        let avc_head: [u32; 9] = [
+            2,
+            30,
+            133,
+            297,
+            1,
+            4 << 16 | 2 << 8,
+            (-8i32) as u32 & 0xff,
+            3 << 16,
+            0,
+        ];
+        for (i, v) in avc_head.iter().enumerate() {
+            vram_write32(bar5, avc_off + (i as u64) * 4, *v);
+        }
+        if variant >= 1 {
+            // Flat scaling lists inside the AVC message as well as
+            // the IT table, like the libdrm message.
+            for off in (avc_off + 36..avc_off + 260).step_by(4) {
+                vram_write32(bar5, off, 0x1010_1010);
+            }
+            // used_for_reference_flags is the last dword of the
+            // 1124-byte AVC message.
+            vram_write32(bar5, avc_off + 1120, 1);
+        }
+        vram_write32(bar5, avc_off + 464, 0);
+        for i in 0..4 {
+            vram_write32(bar5, avc_off + 472 + i * 4, 0xffff_ffff);
+        }
+        vram_write32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET, 44);
+        vram_write32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 4, 44);
+        vram_write32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 12, status_report);
+        let mut ib = Vec::new();
+        ib_send_cmd(&mut ib, 5, session_mc);
+        ib_send_cmd(&mut ib, 0, emb_mc);
+        ib_send_cmd(&mut ib, 1, fb_base + S5_DPB_OFF);
+        ib_send_cmd(&mut ib, 0x206, session_mc + 131_072);
+        ib_send_cmd(&mut ib, 0x204, emb_mc + S5_IT_OFFSET);
+        ib_send_cmd(&mut ib, 3, emb_mc + S5_FEEDBACK_OFFSET);
+        ib_send_cmd(&mut ib, 0x100, fb_base + S5_BITSTREAM_OFF);
+        ib_send_cmd(&mut ib, 2, fb_base + S5_TARGET_OFF);
+        ib.push(0x506);
+        ib.push(1);
+        let (ok, polls, next_dw) = submit_ring_job(
+            bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a70 + variant, sink,
+        );
+        ring_dw = next_dw;
+        let mut untouched = 0u32;
+        for i in 0..16_384u64 {
+            if vram_read_byte(bar5, S5_TARGET_OFF + i) == 0xa5 {
+                untouched += 1;
             }
         }
+        let r = |off: u32| mmio_read32(bar5, b + off);
+        log_line!(
+            "vcn-probe stage5 variant={variant} decode fence_ok={ok} polls={polls} status={:#010x} feedback=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}] untouched_y={untouched} first_y=[{:#04x},{:#04x},{:#04x},{:#04x}] dpb_first=[{:#04x},{:#04x},{:#04x},{:#04x}]\n",
+            r(0x026f),
+            vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET),
+            vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 4),
+            vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 8),
+            vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 12),
+            vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 16),
+            vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 20),
+            vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 24),
+            vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 28),
+            vram_read_byte(bar5, S5_TARGET_OFF),
+            vram_read_byte(bar5, S5_TARGET_OFF + 1),
+            vram_read_byte(bar5, S5_TARGET_OFF + 2),
+            vram_read_byte(bar5, S5_TARGET_OFF + 3),
+            vram_read_byte(bar5, S5_DPB_OFF),
+            vram_read_byte(bar5, S5_DPB_OFF + 1),
+            vram_read_byte(bar5, S5_DPB_OFF + 2),
+            vram_read_byte(bar5, S5_DPB_OFF + 3),
+        );
+        if !ok {
+            return;
+        }
+        if untouched < 16_384 {
+            let frame = cpu_frame.as_ref().unwrap();
+            let mut gpu_hash = 0xcbf2_9ce4_8422_2325u64;
+            let (mut y_match, mut uv_match) = (0u32, 0u32);
+            for i in 0..16_384u64 {
+                let byte = vram_read_byte(bar5, S5_TARGET_OFF + i);
+                gpu_hash = fnv1a(&[byte], gpu_hash);
+                if byte == frame.y[i as usize] {
+                    y_match += 1;
+                }
+            }
+            for plane in 0..2u64 {
+                for i in 0..4096u64 {
+                    let byte = vram_read_byte(bar5, S5_TARGET_OFF + 16_384 + i * 2 + plane);
+                    gpu_hash = fnv1a(&[byte], gpu_hash);
+                    let cpu = if plane == 0 { frame.u[i as usize] } else { frame.v[i as usize] };
+                    if byte == cpu {
+                        uv_match += 1;
+                    }
+                }
+            }
+            log_line!(
+                "vcn-probe stage5 result variant={variant} gpu_hash={gpu_hash:#018x} cpu_hash={cpu_hash:#018x} hash_match={} y_match={y_match}/16384 uv_match={uv_match}/8192 untouched_y={untouched}\n",
+                gpu_hash == cpu_hash,
+            );
+            return;
+        }
     }
-    log_line!(
-        "vcn-probe stage5 result gpu_hash={gpu_hash:#018x} cpu_hash={cpu_hash:#018x} hash_match={} y_match={y_match}/16384 uv_match={uv_match}/8192 untouched_y={untouched} first_y=[{:#04x},{:#04x},{:#04x},{:#04x}]\n",
-        gpu_hash == cpu_hash,
-        vram_read_byte(bar5, S5_TARGET_OFF),
-        vram_read_byte(bar5, S5_TARGET_OFF + 1),
-        vram_read_byte(bar5, S5_TARGET_OFF + 2),
-        vram_read_byte(bar5, S5_TARGET_OFF + 3),
-    );
 }
 
 // 128x128 High-profile IDR access unit (SPS/PPS/IDR, Annex B),
