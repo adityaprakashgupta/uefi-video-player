@@ -303,40 +303,8 @@ pub struct Workers {
     pub status: String,
 }
 
-// The pool is started once and kept alive across picker plays.
-// Stopping and restarting APs per file raced stale generation/audio
-// state and panicked on the second playback; between files we only
-// quiesce jobs and clear the audio pump. shutdown() runs on exit.
-static POOL_STARTED: AtomicBool = AtomicBool::new(false);
-static POOL_COUNT: AtomicUsize = AtomicUsize::new(0);
-static POOL_CORES: AtomicUsize = AtomicUsize::new(1);
-
-pub fn shutdown() {
-    if !POOL_STARTED.load(Ordering::Acquire) {
-        return;
-    }
-    quiesce_jobs();
-    clear_audio_pump();
-    STOP.store(true, Ordering::Release);
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-    for _ in 0..200 {
-        if EXITED.load(Ordering::Acquire) >= POOL_COUNT.load(Ordering::Acquire) {
-            break;
-        }
-        boot::stall(core::time::Duration::from_millis(10));
-    }
-    POOL_STARTED.store(false, Ordering::Release);
-}
-
 impl Workers {
     pub fn start() -> Self {
-        if POOL_STARTED.load(Ordering::Acquire) {
-            return Self {
-                count: POOL_COUNT.load(Ordering::Acquire),
-                total_cores: POOL_CORES.load(Ordering::Acquire),
-                status: format!("persistent pool, {} workers", POOL_COUNT.load(Ordering::Acquire)),
-            };
-        }
         let fallback = |status: String| Self { count: 0, total_cores: 1, status };
         let handle = match boot::get_handle_for_protocol::<MpServices>() {
             Ok(handle) => handle,
@@ -390,9 +358,6 @@ impl Workers {
                     boot::stall(core::time::Duration::from_millis(10));
                 }
                 let started = STARTED.load(Ordering::Acquire);
-                POOL_COUNT.store(started, Ordering::Release);
-                POOL_CORES.store(count.enabled, Ordering::Release);
-                POOL_STARTED.store(true, Ordering::Release);
                 Self {
                     count: started,
                     total_cores: count.enabled,
@@ -454,18 +419,24 @@ impl Workers {
     }
 
     pub fn stop(&self) {
-        // Between picker plays: cancel queued decode jobs, clear the
-        // conversion job and audio pump, but keep APs alive. Restarting
-        // the pool per file raced stale state and panicked; shutdown()
-        // on picker exit is the only place workers actually stop.
+        // Pre-picker behaviour: workers stop at end of every play and
+        // restart fresh for the next file. The persistent-pool change
+        // is reverted; replay safety comes from workers starting at
+        // the current GENERATION (see worker_loop) and from waiting
+        // here until every AP has actually exited before returning,
+        // so a restart can never race the previous play's workers.
+        if self.count == 0 {
+            return;
+        }
         quiesce_jobs();
-        JOB_TARGET_W.store(0, Ordering::Release);
-        JOB_TARGET_H.store(0, Ordering::Release);
-        JOB_Y.store(0, Ordering::Release);
-        JOB_PIXELS.store(0, Ordering::Release);
         clear_audio_pump();
-        // Give the audio-role AP a moment to drop the role before the
-        // next file registers its pump, so two pumps never race the ring.
-        boot::stall(core::time::Duration::from_millis(20));
+        STOP.store(true, Ordering::Release);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+        for _ in 0..200 {
+            if EXITED.load(Ordering::Acquire) >= self.count {
+                break;
+            }
+            boot::stall(core::time::Duration::from_millis(10));
+        }
     }
 }

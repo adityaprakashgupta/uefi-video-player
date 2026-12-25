@@ -91,7 +91,11 @@ fn on_bsp() -> bool {
 /// in main, before the picker or any other allocation-heavy work.
 pub fn init_bsp() -> Stats {
     BSP_APIC_ID.store(current_apic_id(), Ordering::Release);
-    prewarm(8)
+    // Two chunks only. Reserving 512 MiB at boot, before the video
+    // file itself is loaded, pressured/fragmented firmware memory;
+    // Renderer tops the reserve up to four chunks per play, after
+    // the file and PCM are already in RAM (pre-picker sizing).
+    prewarm(2)
 }
 
 fn lock() {
