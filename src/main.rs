@@ -17,10 +17,10 @@ use alloc::{collections::VecDeque, format, string::{String, ToString}, vec, vec:
 use core::arch::asm;
 use core::time::Duration;
 
-use uefi::boot::{self, SearchType};
+use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, SearchType};
 use uefi::prelude::*;
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, PixelFormat};
-use uefi::proto::console::text::{Input, Key, ScanCode};
+use uefi::proto::console::text::{Key, ScanCode};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, FileType};
 use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::{cstr16, CStr16, CString16};
@@ -179,10 +179,17 @@ fn run() -> Result<(), String> {
 
 /// Arrow-key file picker. Returns the chosen index, or None on Esc.
 /// `selected` keeps the cursor position between plays.
+fn read_key() -> Option<Key> {
+    // Shared stdin access only. Opening Input BY_EXCLUSIVE disconnects the
+    // firmware console driver; after a couple of open/close cycles the
+    // picker could no longer get the keyboard and exited to firmware.
+    uefi::system::with_stdin(|stdin| stdin.read_key().ok().flatten())
+}
+
 fn pick_file(files: &[VideoFile], selected: &mut usize) -> Option<usize> {
-    let mut keyboard = boot::get_handle_for_protocol::<Input>()
-        .ok()
-        .and_then(|handle| boot::open_protocol_exclusive::<Input>(handle).ok())?;
+    // Drain keys queued during playback (including the Esc that stopped
+    // it) so they cannot immediately exit the picker.
+    while read_key().is_some() {}
     const PAGE: usize = 18;
     let draw = |selected: usize| {
         uefi::system::with_stdout(|stdout| {
@@ -205,17 +212,17 @@ fn pick_file(files: &[VideoFile], selected: &mut usize) -> Option<usize> {
     };
     draw(*selected);
     loop {
-        match keyboard.read_key() {
-            Ok(Some(Key::Special(ScanCode::ESCAPE))) => return None,
-            Ok(Some(Key::Special(ScanCode::UP))) => {
+        match read_key() {
+            Some(Key::Special(ScanCode::ESCAPE)) => return None,
+            Some(Key::Special(ScanCode::UP)) => {
                 *selected = selected.checked_sub(1).unwrap_or(files.len() - 1);
                 draw(*selected);
             }
-            Ok(Some(Key::Special(ScanCode::DOWN))) => {
+            Some(Key::Special(ScanCode::DOWN)) => {
                 *selected = (*selected + 1) % files.len();
                 draw(*selected);
             }
-            Ok(Some(Key::Printable(ch))) => match char::from(ch) {
+            Some(Key::Printable(ch)) => match char::from(ch) {
                 '\r' | '\n' => return Some(*selected),
                 _ => {}
             },
@@ -508,8 +515,21 @@ impl Renderer {
     fn new(ticks_per_second: u64) -> Result<Self, String> {
         let handle = boot::get_handle_for_protocol::<GraphicsOutput>()
             .map_err(|error| format!("Graphics Output Protocol not found: {error:?}"))?;
-        let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle)
-            .map_err(|error| format!("could not open Graphics Output Protocol: {error:?}"))?;
+        // GetProtocol, not BY_EXCLUSIVE: exclusive opens disconnect the
+        // firmware console drivers, which breaks returning to the picker
+        // after playback (keyboard/stdout gone, app exits to firmware).
+        // SAFETY: handle came from get_handle_for_protocol for this protocol.
+        let mut gop = unsafe {
+            boot::open_protocol::<GraphicsOutput>(
+                OpenProtocolParams {
+                    handle,
+                    agent: boot::image_handle(),
+                    controller: None,
+                },
+                OpenProtocolAttributes::GetProtocol,
+            )
+        }
+        .map_err(|error| format!("could not open Graphics Output Protocol: {error:?}"))?;
         let mode_info = gop.current_mode_info();
         let (screen_width, screen_height) = mode_info.resolution();
         // A/B switch: direct framebuffer measured ~31ms/frame in v29
@@ -795,15 +815,14 @@ enum Control {
     Stop,
 }
 
-fn poll_control(keyboard: Option<&mut Input>) -> Option<Control> {
-    let input = keyboard?;
-    match input.read_key() {
-        Ok(Some(Key::Special(ScanCode::ESCAPE))) => Some(Control::Stop),
-        Ok(Some(Key::Special(ScanCode::RIGHT))) => Some(Control::Seek(10_000_000)),
-        Ok(Some(Key::Special(ScanCode::LEFT))) => Some(Control::Seek(-10_000_000)),
-        Ok(Some(Key::Special(ScanCode::UP))) => Some(Control::Volume(10)),
-        Ok(Some(Key::Special(ScanCode::DOWN))) => Some(Control::Volume(-10)),
-        Ok(Some(Key::Printable(ch))) => match char::from(ch) {
+fn poll_control() -> Option<Control> {
+    match read_key() {
+        Some(Key::Special(ScanCode::ESCAPE)) => Some(Control::Stop),
+        Some(Key::Special(ScanCode::RIGHT)) => Some(Control::Seek(10_000_000)),
+        Some(Key::Special(ScanCode::LEFT)) => Some(Control::Seek(-10_000_000)),
+        Some(Key::Special(ScanCode::UP)) => Some(Control::Volume(10)),
+        Some(Key::Special(ScanCode::DOWN)) => Some(Control::Volume(-10)),
+        Some(Key::Printable(ch)) => match char::from(ch) {
             ' ' | 'p' | 'P' => Some(Control::TogglePause),
             'm' | 'M' => Some(Control::Mute),
             _ => None,
@@ -843,9 +862,6 @@ fn play_video(
     }
     let mut decoder = video::make_decoder(&media.video_codec, decode_threads)?;
     let mut decode_us: u64 = 0;
-    let mut keyboard = boot::get_handle_for_protocol::<Input>()
-        .ok()
-        .and_then(|handle| boot::open_protocol_exclusive::<Input>(handle).ok());
     let mut packet_index = 0usize;
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
@@ -916,7 +932,7 @@ fn play_video(
             7 => Some(Control::Stop),
             _ => None,
         };
-        if let Some(control) = pending_control.or_else(|| poll_control(keyboard.as_deref_mut())) {
+        if let Some(control) = pending_control.or_else(|| poll_control()) {
             match control {
                 Control::Stop => {
                     cancelled = true;
@@ -974,7 +990,7 @@ fn play_video(
                     // recreated once, not once per keypress.
                     let mut delta = first_delta;
                     loop {
-                        match poll_control(keyboard.as_deref_mut()) {
+                        match poll_control() {
                             Some(Control::Seek(more)) => delta += more,
                             Some(other) => {
                                 let code = match other {
@@ -1136,7 +1152,7 @@ fn play_video(
                 device.pump();
             }
             // Esc must work even while decode-filling the queue.
-            if poll_control_peek(keyboard.as_deref_mut()) {
+            if poll_control_peek() {
                 break;
             }
         }
@@ -1168,7 +1184,7 @@ fn play_video(
             if let Some(device) = audio_device.as_deref_mut() {
                 device.pump();
             }
-            if poll_control_peek(keyboard.as_deref_mut()) {
+            if poll_control_peek() {
                 frame_queue.push_front(frame);
                 continue 'playback;
             }
@@ -1238,7 +1254,7 @@ fn play_video(
         );
     }
     renderer.workers.stop();
-    uefi::println!("Playback finished: {rendered} frames rendered, {skipped} skipped.");
+    uefi::println!("Playback finished: {rendered} frames rendered, {skipped} skipped. Returning to file picker...");
     boot::stall(Duration::from_secs(1));
     Ok(())
 }
@@ -1247,8 +1263,8 @@ fn play_video(
 /// one-slot buffer so the main loop handles it next iteration.
 static PENDING_CONTROL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-fn poll_control_peek(keyboard: Option<&mut Input>) -> bool {
-    if let Some(control) = poll_control(keyboard) {
+fn poll_control_peek() -> bool {
+    if let Some(control) = poll_control() {
         let code = match control {
             Control::TogglePause => 1,
             Control::Seek(d) if d > 0 => 2,
