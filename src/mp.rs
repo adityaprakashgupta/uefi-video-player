@@ -22,6 +22,7 @@ static DONE: AtomicU32 = AtomicU32::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static NEXT_ROW: AtomicUsize = AtomicUsize::new(0);
 static STARTED: AtomicUsize = AtomicUsize::new(0);
+static EXITED: AtomicUsize = AtomicUsize::new(0);
 // Dedicated audio pump: one AP claims this role and only refills the HDA
 // DMA ring, so a saturated BSP can never starve audio into looping.
 static AUDIO_CTX: AtomicUsize = AtomicUsize::new(0);
@@ -232,6 +233,11 @@ fn process_rows() {
 }
 
 extern "efiapi" fn worker(_arg: *mut c_void) {
+    worker_loop();
+    EXITED.fetch_add(1, Ordering::AcqRel);
+}
+
+fn worker_loop() {
     crate::enable_sse_avx();
     STARTED.fetch_add(1, Ordering::AcqRel);
     let mut seen = 0u32;
@@ -333,6 +339,7 @@ impl Workers {
         };
         STOP.store(false, Ordering::Release);
         STARTED.store(0, Ordering::Release);
+        EXITED.store(0, Ordering::Release);
         match mp.startup_all_aps(false, worker, core::ptr::null_mut(), Some(event), None) {
             Ok(()) => {
                 core::mem::forget(mp);
@@ -410,5 +417,13 @@ impl Workers {
         }
         STOP.store(true, Ordering::Release);
         GENERATION.fetch_add(1, Ordering::AcqRel);
+        // Wait for APs to actually return so the pool can be restarted
+        // for the next file in the picker without racing old workers.
+        for _ in 0..200 {
+            if EXITED.load(Ordering::Acquire) >= self.count {
+                break;
+            }
+            boot::stall(core::time::Duration::from_millis(10));
+        }
     }
 }
