@@ -837,11 +837,18 @@ fn append_audio_log(source: Handle, message: &str) -> Option<()> {
     let FileType::Regular(mut log) = handle.into_type().ok()? else {
         return None;
     };
+    // A fresh-boot stub written before a test restart is also an
+    // opt-in: it is a single short line starting with "fresh boot".
+    // Without this, a stub that omits the magic header silently
+    // discards every log line for the whole boot, which looks
+    // exactly like the probe never ran.
+    const FRESH_STUB: &[u8] = b"fresh boot";
+    let file_size = log.get_boxed_info::<FileInfo>().ok()?.file_size();
     let mut header = [0; HEADER.len()];
-    if log.read(&mut header).ok()? != HEADER.len()
-        || header != HEADER
-        || log.get_boxed_info::<FileInfo>().ok()?.file_size() + message.len() as u64 > 128 * 1024
-    {
+    let read = log.read(&mut header).ok()?;
+    let opted_in = (read == HEADER.len() && header == HEADER)
+        || (file_size <= 64 && read >= FRESH_STUB.len() && &header[..FRESH_STUB.len()] == FRESH_STUB);
+    if !opted_in || file_size + message.len() as u64 > 1024 * 1024 {
         return None;
     }
     log.set_position(u64::MAX).ok()?;
