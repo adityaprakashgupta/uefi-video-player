@@ -34,6 +34,26 @@ pub enum AudioCodec {
     /// Dolby Digital (base AC-3). Packets are whole syncframes and
     /// carry all stream parameters, so no extra data is needed.
     Ac3,
+    /// DTS Core. Packets are whole frames and carry all stream
+    /// parameters, so no extra data is needed. DTS-HD extensions
+    /// are not decoded.
+    Dts,
+    /// AMR-NB speech, 8 kHz mono. Packets carry RFC 4867 storage
+    /// frames (header octet plus frame data).
+    AmrNb,
+    /// AMR-WB speech, 16 kHz mono, same packet form as AMR-NB.
+    AmrWb,
+    /// Windows Media Audio v1/v2. Configuration comes from the
+    /// WAVEFORMATEX fields and extradata in the container.
+    /// Dolby TrueHD (MLP) channel presentations.
+    TrueHd,
+    Wma {
+        version: u8,
+        sample_rate: u32,
+        channels: u8,
+        bit_rate: u32,
+        extra_data: Vec<u8>,
+    },
     Opus {
         channels: u8,
         pre_skip: u16,

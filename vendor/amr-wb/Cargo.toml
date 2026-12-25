@@ -1,0 +1,6 @@
+[package]
+name = "amr-wb"
+version = "0.4.4"
+edition = "2024"
+license = "Apache-2.0"
+description = "Pure-Rust AMR-WB decoder, vendored and patched for no_std UEFI"

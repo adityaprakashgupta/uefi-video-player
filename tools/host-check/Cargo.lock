@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "amr-nb"
+version = "0.2.4"
+
+[[package]]
+name = "amr-wb"
+version = "0.4.4"
+
+[[package]]
+name = "anyhow"
+version = "1.0.105"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -91,6 +105,8 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "host-check"
 version = "0.1.0"
 dependencies = [
+ "amr-nb",
+ "amr-wb",
  "broadcast-core",
  "broadcast-matroska",
  "nanoaudio-core",
@@ -98,8 +114,10 @@ dependencies = [
  "nanoaudio-mp3",
  "nanoaudio-opus",
  "oxideav-ac3",
+ "oxideav-dts",
  "oxideav-mpeg12video",
  "oxideav-mpeg4video",
+ "oxideav-wma",
  "oximedia-vp8",
  "rav1d",
  "rust_h264",
@@ -108,6 +126,7 @@ dependencies = [
  "symphonia-codec-alac",
  "symphonia-codec-vorbis",
  "symphonia-core",
+ "truehd",
  "vp9-mt",
  "wide",
 ]
@@ -213,6 +232,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-dts"
+version = "0.0.5"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "oxideav-mpeg12video"
 version = "0.0.16"
 dependencies = [
@@ -222,6 +248,13 @@ dependencies = [
 [[package]]
 name = "oxideav-mpeg4video"
 version = "0.1.13"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "oxideav-wma"
+version = "0.0.7"
 dependencies = [
  "libm",
 ]
@@ -428,6 +461,16 @@ name = "to_method"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7c4ceeeca15c8384bbc3e011dbd8fccb7f068a440b752b7d9b32ceb0ca0e2e8"
+
+[[package]]
+name = "truehd"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "libm",
+ "log",
+ "thiserror",
+]
 
 [[package]]
 name = "unicode-ident"
