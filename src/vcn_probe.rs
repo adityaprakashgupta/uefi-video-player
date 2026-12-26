@@ -1092,7 +1092,24 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     log_line!("vcn-probe stage4 smoke fence={fence:#x} ok={} polls={p} rptr={} wptr={} status={:#010x} vcpu_report={} scratch9={:#010x} gp_scratch9={:#010x} context_id={:#010x}\n",
         fence == 0x5a5a, r(0x0264), r(0x0265), r(0x026f), (r(0x026f) >> 1) & 1, r(0x001d), r(0x05cb), r(0x027d));
     if fence == 0x5a5a {
-        stage5_log(bar5, doorbell_bar, b, fb_base, mmhub_base, job.len() as u32, sink);
+        if let Some(ring_dw) = stage5_log(bar5, doorbell_bar, b, fb_base, mmhub_base, job.len() as u32, sink) {
+            // Player integration: keep VCN powered and the ring
+            // alive so H.264 playback can submit IDR decodes.
+            // SAFETY: single-threaded boot path; playback decode
+            // submissions also run on the BSP.
+            unsafe {
+                *core::ptr::addr_of_mut!(HW_STATE) = Some(HwState {
+                    bar5,
+                    doorbell_bar,
+                    b,
+                    fb_base,
+                    ring_dw,
+                    fence_seq: 0x5b00,
+                });
+            }
+            sink("hw_h264 ready=true stage=player-integration\n");
+            return;
+        }
     }
     // Kernel stop_dpg: unpause, clear PG_MODE, then SMU power off.
     w(0x0014, r(0x0014) & !4);
@@ -1278,7 +1295,7 @@ fn stage5_log(
     mmhub_base: u32,
     ring_dw: u32,
     sink: &mut dyn FnMut(&str),
-) {
+) -> Option<u32> {
     macro_rules! log_line {
         ($($arg:tt)*) => { sink(&format!($($arg)*)) };
     }
@@ -1308,7 +1325,7 @@ fn stage5_log(
         );
     } else {
         sink("vcn-probe stage5 cpu decode failed\n");
-        return;
+        return None;
     }
     let session_mc = fb_base + S5_SESSION_OFF;
     let emb_mc = fb_base + S5_EMB_OFF;
@@ -1326,7 +1343,7 @@ fn stage5_log(
     ring_dw = next_dw;
     log_line!("vcn-probe stage5 probe2 fence_ok={probe_ok} polls={probe_polls} next_ring_dw={ring_dw}\n");
     if !probe_ok {
-        return;
+        return None;
     }
     // Embedded-buffer audit against Mesa ac_vcn_dec.c/h exact:
     // header 40 + codec index 16, decode at 56 (188 bytes), AVC at
@@ -1356,7 +1373,7 @@ fn stage5_log(
     // linear pitch256, 1 array-mode 0 control, 2 pitch128 GFX9,
     // 3 pitch256 uv128, 4 swizzle 256B_S, 5 pitch256 GFX9 with
     // db_pitch_uv=256.
-    for variant in 0..6u32 {
+    for variant in 0..1u32 {
         for off in (S5_BASE_OFF..S5_FENCE_OFF + 0x1000).step_by(4) {
             vram_write32(bar5, off, 0);
         }
@@ -1622,6 +1639,9 @@ fn stage5_log(
                 "vcn-probe stage5 result variant={variant} gpu_hash={gpu_hash:#018x} cpu_hash={cpu_hash:#018x} hash_match={} y_match={y_match}/16384 uv_match={uv_match}/8192 untouched_y={untouched}\n",
                 gpu_hash == cpu_hash,
             );
+            if gpu_hash == cpu_hash {
+                return Some(ring_dw);
+            }
             let mut dpb_y_match = 0u32;
             for i in 0..16_384u64 {
                 if vram_read_byte(bar5, S5_DPB_OFF + i) == frame.y[i as usize] {
@@ -1737,11 +1757,9 @@ fn stage5_log(
             log_line!(
                 "vcn-probe stage5 variant={variant} scan blocks_untouched={blocks:?} y_bad16={y_bad:?} first_bad={first_bad} best_uv match={best_match}/8192 off={best_off} pitch={best_pitch} mode={best_mode}\n"
             );
-            if gpu_hash == cpu_hash {
-                return;
-            }
         }
     }
+    None
 }
 
 // 128x128 High-profile IDR access unit (SPS/PPS/IDR, Annex B),
@@ -1909,3 +1927,415 @@ const TEST_STREAM: &[u8] = &[
     0xd5,0xd2,0x0c,0xcf,0x0c,0x02,0xe9,0x92,0x55,0xf9,0x3f,0xfd,0x5e,0xa5,0x2d,0x29,0xdd,0x91,0x17,0x88,0x74,0xfa,0xd3,0x01,
     0xdc,0x5f,0xe5,0xfc,0x59,
 ];
+
+// ---- Player integration: hardware H.264 IDR decode ----
+// The stage-5 self-test proved one embedded IDR frame bit-exact
+// against the CPU decoder (hash_match=true, y 16384/16384,
+// uv 8192/8192). Playback reuses the same Mesa tier-0 message
+// geometry generalised to the real stream, and the caller only
+// displays the hardware frame when it matches the CPU frame
+// exactly, so every failure mode degrades to CPU decode.
+struct HwState {
+    bar5: u64,
+    doorbell_bar: u64,
+    b: u32,
+    fb_base: u64,
+    ring_dw: u32,
+    fence_seq: u32,
+}
+
+static mut HW_STATE: Option<HwState> = None;
+static mut HW_LOG: String = String::new();
+
+fn hw_log(message: String) {
+    // SAFETY: BSP-only playback path, same as HW_STATE.
+    unsafe { (*core::ptr::addr_of_mut!(HW_LOG)).push_str(&message) }
+}
+
+/// Drain queued hardware-decode log lines for the play log.
+pub fn take_hw_log() -> String {
+    // SAFETY: BSP-only, see hw_log.
+    unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(HW_LOG)) }
+}
+
+pub fn hw_ready() -> bool {
+    // SAFETY: BSP-only, see hw_log.
+    unsafe { (*core::ptr::addr_of!(HW_STATE)).is_some() }
+}
+
+// Buffer layout inside the 488..496 MiB VRAM window above the
+// stage-4/5 areas. Sized for one 1920x1088 NV12 frame at pitch
+// 2048 (dt_size 3.34 MiB) in both DPB and target.
+const S6_SESSION_OFF: u64 = 488 << 20;
+const S6_EMB_OFF: u64 = S6_SESSION_OFF + 0x8_0000;
+const S6_DPB_OFF: u64 = S6_EMB_OFF + 0x1_0000;
+const S6_TARGET_OFF: u64 = S6_DPB_OFF + 0x36_0000;
+const S6_BITSTREAM_OFF: u64 = S6_TARGET_OFF + 0x36_0000;
+const S6_MAX_BITSTREAM: usize = 0x4_0000;
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl BitReader<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = *self.data.get(self.pos / 8)?;
+        let value = (byte >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        Some(value as u32)
+    }
+    fn bits(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            value = (value << 1) | self.bit()?;
+        }
+        Some(value)
+    }
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0u32;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.bits(zeros)?)
+    }
+    fn se(&mut self) -> Option<i32> {
+        let code = self.ue()? as i32;
+        Some(if code % 2 == 0 { -(code / 2) } else { (code + 1) / 2 })
+    }
+}
+
+struct SpsFields {
+    profile_idc: u32,
+    level_idc: u32,
+    chroma_format: u32,
+    bit_depth: u32,
+    log2_max_poc_lsb_minus4: u32,
+    max_ref: u32,
+    coded_width: u32,
+    coded_height: u32,
+    width: u32,
+    height: u32,
+    frame_mbs_only: bool,
+    direct_8x8: bool,
+}
+
+fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
+    let mut r = BitReader { data: rbsp, pos: 0 };
+    let profile_idc = r.bits(8)?;
+    r.bits(8)?;
+    let level_idc = r.bits(8)?;
+    r.ue()?;
+    let (mut chroma_format, mut bit_depth) = (1u32, 8u32);
+    if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        chroma_format = r.ue()?;
+        if chroma_format == 3 {
+            r.bit()?;
+        }
+        bit_depth = r.ue()? + 8;
+        r.ue()?;
+        r.bit()?;
+        if r.bit()? != 0 {
+            return None; // scaling matrices: CPU fallback
+        }
+    }
+    r.ue()?; // log2_max_frame_num_minus4
+    let poc_type = r.ue()?;
+    let mut log2_max_poc_lsb_minus4 = 0;
+    if poc_type == 0 {
+        log2_max_poc_lsb_minus4 = r.ue()?;
+    } else if poc_type == 1 {
+        r.bit()?;
+        r.se()?;
+        r.se()?;
+        for _ in 0..r.ue()? {
+            r.se()?;
+        }
+    }
+    let max_ref = r.ue()?;
+    r.bit()?;
+    let width_mbs = r.ue()? + 1;
+    let height_map = r.ue()? + 1;
+    let frame_mbs_only = r.bit()? != 0;
+    if !frame_mbs_only {
+        r.bit()?;
+    }
+    let direct_8x8 = r.bit()? != 0;
+    let coded_width = width_mbs * 16;
+    let coded_height = height_map * 16 * if frame_mbs_only { 1 } else { 2 };
+    let (mut width, mut height) = (coded_width, coded_height);
+    if r.bit()? != 0 {
+        let (left, right, top, bottom) = (r.ue()?, r.ue()?, r.ue()?, r.ue()?);
+        let (unit_x, unit_y) = if chroma_format == 1 { (2, 2 * if frame_mbs_only { 1 } else { 2 }) } else { (1, if frame_mbs_only { 1 } else { 2 }) };
+        width = width.checked_sub((left + right) * unit_x)?;
+        height = height.checked_sub((top + bottom) * unit_y)?;
+    }
+    Some(SpsFields {
+        profile_idc,
+        level_idc,
+        chroma_format,
+        bit_depth,
+        log2_max_poc_lsb_minus4,
+        max_ref,
+        coded_width,
+        coded_height,
+        width,
+        height,
+        frame_mbs_only,
+        direct_8x8,
+    })
+}
+
+struct PpsFields {
+    cabac: bool,
+    num_ref_l0_minus1: u32,
+    weighted_bipred: u32,
+    pic_init_qp_minus26: i32,
+    chroma_qp_offset: i32,
+    deblock_present: bool,
+    transform_8x8: bool,
+}
+
+fn parse_pps_fields(rbsp: &[u8]) -> Option<PpsFields> {
+    let mut r = BitReader { data: rbsp, pos: 0 };
+    r.ue()?;
+    r.ue()?;
+    let cabac = r.bit()? != 0;
+    r.bit()?;
+    if r.ue()? != 0 {
+        return None; // slice groups: CPU fallback
+    }
+    let num_ref_l0_minus1 = r.ue()?;
+    r.ue()?;
+    r.bit()?; // weighted_pred
+    let weighted_bipred = r.bits(2)?;
+    let pic_init_qp_minus26 = r.se()?;
+    r.se()?;
+    let chroma_qp_offset = r.se()?;
+    let deblock_present = r.bit()? != 0;
+    r.bit()?;
+    r.bit()?;
+    let mut transform_8x8 = false;
+    // Extended fields follow when more RBSP data remains; the
+    // trailing stop bit alone means defaults.
+    if r.pos + 1 < rbsp.len() * 8 {
+        transform_8x8 = r.bit()? != 0;
+        if r.bit()? != 0 {
+            return None; // scaling matrices: CPU fallback
+        }
+    }
+    Some(PpsFields {
+        cabac,
+        num_ref_l0_minus1,
+        weighted_bipred,
+        pic_init_qp_minus26,
+        chroma_qp_offset,
+        deblock_present,
+        transform_8x8,
+    })
+}
+
+/// Hardware-decode one IDR access unit from an AVCC packet.
+/// Returns (width, height, y, u, v) tightly packed, or None for
+/// CPU fallback. Every step is bounded; failures only log.
+pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, Vec<u8>, Vec<u8>)> {
+    // SAFETY: BSP-only playback path.
+    let state = unsafe { (*core::ptr::addr_of_mut!(HW_STATE)).as_mut()? };
+    let config = rust_h264::nal::parse_avcc_config(avcc).ok()?;
+    let sps_nal = config.sps_nals.first()?;
+    let pps_nal = config.pps_nals.first()?;
+    let sps = parse_sps_fields(&sps_nal.rbsp)?;
+    let pps = parse_pps_fields(&pps_nal.rbsp)?;
+    let profile = match sps.profile_idc {
+        66 => 0,
+        77 => 1,
+        100 => 2,
+        _ => return None,
+    };
+    if sps.chroma_format != 1 || sps.bit_depth != 8 || !sps.frame_mbs_only
+        || sps.coded_width > 1920 || sps.coded_height > 1088 || sps.width == 0 || sps.height == 0
+    {
+        hw_log(format!(
+            "hw_h264 used=false reason=unsupported-stream profile={} chroma={} depth={} coded={}x{}\n",
+            sps.profile_idc, sps.chroma_format, sps.bit_depth, sps.coded_width, sps.coded_height
+        ));
+        return None;
+    }
+    // Slice NALs as Annex B, like Mesa's VA frontend submits.
+    let mut bitstream: Vec<u8> = Vec::new();
+    for nal in rust_h264::nal::parse_avcc(packet, config.length_size) {
+        if nal.nal_unit_type == rust_h264::nal::NalUnitType::SliceIdr {
+            bitstream.extend_from_slice(&[0, 0, 0, 1]);
+            // Rebuild the NAL header byte; RBSP is emulation-free,
+            // which the firmware parser accepts like the embedded
+            // test stream's raw slice.
+            bitstream.push((nal.nal_ref_idc << 5) | 5);
+            bitstream.extend_from_slice(&nal.rbsp);
+        }
+    }
+    if bitstream.is_empty() || bitstream.len() > S6_MAX_BITSTREAM {
+        hw_log(format!("hw_h264 used=false reason=bitstream-size bytes={}\n", bitstream.len()));
+        return None;
+    }
+    let pitch = (sps.coded_width + 255) & !255;
+    let chroma_off = pitch * sps.coded_height;
+    let dt_size = chroma_off + pitch * sps.coded_height / 2;
+    if dt_size as u64 > 0x36_0000 {
+        return None;
+    }
+    let (bar5, doorbell_bar, b, fb_base) = (state.bar5, state.doorbell_bar, state.b, state.fb_base);
+    // Zero session/embedded, prefill target so unwritten bytes show.
+    for off in (S6_SESSION_OFF..S6_DPB_OFF).step_by(4) {
+        vram_write32(bar5, off, 0);
+    }
+    for off in (S6_TARGET_OFF..S6_TARGET_OFF + dt_size as u64).step_by(4) {
+        vram_write32(bar5, off, 0xa5a5_a5a5);
+    }
+    vram_write_bytes(bar5, S6_BITSTREAM_OFF, &bitstream);
+    for off in (S6_EMB_OFF + S5_IT_OFFSET..S6_EMB_OFF + S5_IT_OFFSET + 224).step_by(4) {
+        vram_write32(bar5, off, 0x1010_1010);
+    }
+    let handle = S5_STREAM_HANDLE ^ 0x100;
+    let create: [u32; 14] = [
+        40, 56, 1, 0, handle, 0,
+        1, 40, 16, 0,
+        7, 0, sps.coded_width, sps.coded_height,
+    ];
+    for (i, v) in create.iter().enumerate() {
+        vram_write32(bar5, S6_EMB_OFF + (i as u64) * 4, *v);
+    }
+    let session_mc = fb_base + S6_SESSION_OFF;
+    let emb_mc = fb_base + S6_EMB_OFF;
+    let mut sink = |_: &str| {};
+    let mut ib = Vec::new();
+    ib_send_cmd(&mut ib, 5, session_mc);
+    ib_send_cmd(&mut ib, 0, emb_mc);
+    state.fence_seq += 1;
+    let (ok, create_polls, next_dw) = submit_ib_job(
+        bar5, doorbell_bar, b, fb_base, state.ring_dw, &ib, state.fence_seq, &mut sink,
+    );
+    state.ring_dw = next_dw;
+    if !ok {
+        hw_log("hw_h264 used=false reason=create-fence-timeout\n".into());
+        return None;
+    }
+    for off in (S6_EMB_OFF..S6_EMB_OFF + 1408).step_by(4) {
+        vram_write32(bar5, off, 0);
+    }
+    let header: [u32; 14] = [
+        40, 1368, 2, 1, handle, 0,
+        2, 56, 188, 0,
+        6, 244, 1124, 0,
+    ];
+    for (i, v) in header.iter().enumerate() {
+        vram_write32(bar5, S6_EMB_OFF + (i as u64) * 4, *v);
+    }
+    let mut decode = [0u32; 47];
+    decode[0] = 7;
+    decode[2] = sps.coded_width;
+    decode[3] = sps.coded_height;
+    decode[4] = (bitstream.len() as u32 + 127) & !127;
+    decode[5] = dt_size * 2; // DPB: current + reference frame
+    decode[6] = dt_size;
+    decode[9] = 208_896;
+    decode[10] = 131_072;
+    decode[17] = 0xa1f;
+    decode[18] = sps.coded_width;
+    decode[19] = sps.coded_height;
+    decode[25] = pitch;
+    decode[26] = pitch / 2;
+    decode[36] = chroma_off;
+    decode[41] = ((sps.coded_width / 2) + 31) & !31;
+    for (i, v) in decode.iter().enumerate() {
+        vram_write32(bar5, S6_EMB_OFF + 56 + (i as u64) * 4, *v);
+    }
+    let sps_flags = (sps.direct_8x8 as u32)
+        | ((sps.frame_mbs_only as u32) << 2)
+        | if sps.profile_idc >= 100 { 1 << 7 } else { 0 };
+    let pps_flags = (pps.cabac as u32)
+        | ((pps.deblock_present as u32) << 3)
+        | (pps.weighted_bipred << 4)
+        | ((pps.transform_8x8 as u32) << 8);
+    let avc_head: [u32; 9] = [
+        profile,
+        sps.level_idc,
+        sps_flags,
+        pps_flags,
+        sps.chroma_format,
+        (sps.max_ref << 16) | (sps.log2_max_poc_lsb_minus4 << 8),
+        (pps.pic_init_qp_minus26 as u32 & 0xff)
+            | ((pps.chroma_qp_offset as u32 & 0xff) << 8),
+        pps.num_ref_l0_minus1 << 16,
+        0,
+    ];
+    let avc_off = S6_EMB_OFF + 244;
+    for (i, v) in avc_head.iter().enumerate() {
+        vram_write32(bar5, avc_off + (i as u64) * 4, *v);
+    }
+    vram_write32(bar5, avc_off + 1120, 1);
+    for i in 0..4 {
+        vram_write32(bar5, avc_off + 472 + i * 4, 0xffff_ffff);
+    }
+    vram_write32(bar5, S6_EMB_OFF + S5_FEEDBACK_OFFSET, 44);
+    vram_write32(bar5, S6_EMB_OFF + S5_FEEDBACK_OFFSET + 4, 44);
+    let mut ib = Vec::new();
+    ib_send_cmd(&mut ib, 5, session_mc);
+    ib_send_cmd(&mut ib, 0, emb_mc);
+    ib_send_cmd(&mut ib, 1, fb_base + S6_DPB_OFF);
+    ib_send_cmd(&mut ib, 0x206, session_mc + 131_072);
+    ib_send_cmd(&mut ib, 0x204, emb_mc + S5_IT_OFFSET);
+    ib_send_cmd(&mut ib, 3, emb_mc + S5_FEEDBACK_OFFSET);
+    ib_send_cmd(&mut ib, 0x100, fb_base + S6_BITSTREAM_OFF);
+    ib_send_cmd(&mut ib, 2, fb_base + S6_TARGET_OFF);
+    ib.push(0x506);
+    ib.push(1);
+    state.fence_seq += 1;
+    let (ok, decode_polls, next_dw) = submit_ib_job(
+        bar5, doorbell_bar, b, fb_base, state.ring_dw, &ib, state.fence_seq, &mut sink,
+    );
+    state.ring_dw = next_dw;
+    if !ok {
+        hw_log("hw_h264 used=false reason=decode-fence-timeout\n".into());
+        return None;
+    }
+    // Read the NV12 target back dword-wise and unpack planes.
+    let mut snap = Vec::with_capacity(dt_size as usize);
+    for off in (0..dt_size as u64).step_by(4) {
+        snap.extend_from_slice(&vram_read32(bar5, S6_TARGET_OFF + off).to_le_bytes());
+    }
+    let untouched = snap.iter().filter(|&&byte| byte == 0xa5).count();
+    let (width, height) = (sps.width as usize, sps.height as usize);
+    let mut y = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let start = row * pitch as usize;
+        y.extend_from_slice(&snap[start..start + width]);
+    }
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let (mut u, mut v) = (Vec::with_capacity(cw * ch), Vec::with_capacity(cw * ch));
+    for row in 0..ch {
+        for col in 0..cw {
+            let idx = chroma_off as usize + row * pitch as usize + col * 2;
+            u.push(snap[idx]);
+            v.push(snap[idx + 1]);
+        }
+    }
+    hw_log(format!(
+        "hw_h264 decoded=true width={} height={} pitch={pitch} create_polls={create_polls} decode_polls={decode_polls} untouched={untouched} feedback_status={:#x}\n",
+        sps.width,
+        sps.height,
+        vram_read32(bar5, S6_EMB_OFF + S5_FEEDBACK_OFFSET + 12),
+    ));
+    Some((sps.width, sps.height, y, u, v))
+}
+
+/// Record whether the hardware frame matched the CPU frame and
+/// was therefore displayed, or CPU fallback was used.
+pub fn note_hw_result(exact: bool, width: u32, height: u32) {
+    hw_log(format!(
+        "hw_h264 used={exact} exact_match={exact} width={width} height={height} fallback={}\n",
+        if exact { "none" } else { "cpu" }
+    ));
+}

@@ -134,6 +134,10 @@ struct H264Decoder {
     threads: usize,
     inner: ThreadedDecoder,
     ready: VecDeque<VideoFrame>,
+    // Hardware IDR frame awaiting its CPU twin: displayed only
+    // when both match exactly, otherwise CPU decode wins.
+    pending_hw: Option<VideoFrame>,
+    hw_tried: bool,
     color_matrix: ColorMatrix,
     full_range: bool,
 }
@@ -168,6 +172,8 @@ impl H264Decoder {
             threads,
             inner,
             ready: VecDeque::new(),
+            pending_hw: None,
+            hw_tried: false,
             color_matrix,
             full_range,
         })
@@ -188,6 +194,18 @@ impl H264Decoder {
 
     fn queue(&mut self, frames: Vec<(rust_h264::decoder::Frame, i64)>) {
         for (frame, pts_us) in frames {
+            if let Some(hw) = self.pending_hw.take_if(|hw| hw.pts_us == pts_us) {
+                let exact = hw.width == frame.width
+                    && hw.height == frame.height
+                    && hw.y == frame.y
+                    && hw.u == frame.u
+                    && hw.v == frame.v;
+                crate::vcn_probe::note_hw_result(exact, hw.width, hw.height);
+                if exact {
+                    self.ready.push_back(hw);
+                    continue;
+                }
+            }
             self.ready.push_back(VideoFrame {
                 width: frame.width,
                 height: frame.height,
@@ -209,6 +227,30 @@ impl H264Decoder {
 
 impl VideoDecoder for H264Decoder {
     fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
+        // First IDR of a play/seek: try the VCN hardware decoder.
+        // The CPU decoder below always runs for reference state
+        // and as the fallback frame.
+        if !self.hw_tried && self.is_keyframe(data) {
+            self.hw_tried = true;
+            if crate::vcn_probe::hw_ready() {
+                if let Some((width, height, y, u, v)) =
+                    crate::vcn_probe::hw_decode_idr(&self.avcc, data)
+                {
+                    self.pending_hw = Some(VideoFrame {
+                        width,
+                        height,
+                        y,
+                        u,
+                        v,
+                        pts_us,
+                        bit_depth: 8,
+                        chroma_format: ChromaFormat::Yuv420,
+                        color_matrix: self.color_matrix,
+                        full_range: self.full_range,
+                    });
+                }
+            }
+        }
         for nal in parse_avcc(data, self.length_size) {
             let frames = self
                 .inner
@@ -237,6 +279,8 @@ impl VideoDecoder for H264Decoder {
         let inner = Self::start(&config, self.threads)?;
         self.inner = inner;
         self.ready.clear();
+        self.pending_hw = None;
+        self.hw_tried = false;
         Ok(())
     }
 

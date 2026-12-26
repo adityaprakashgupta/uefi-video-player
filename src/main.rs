@@ -348,6 +348,10 @@ fn run() -> Result<(), String> {
                     &format!("\n=== PLAY {} ({} bytes) ===\n", file.display, file.size),
                 );
                 let result = play_file(file);
+                let hw_log = vcn_probe::take_hw_log();
+                if !hw_log.is_empty() {
+                    let _ = append_audio_log(file.source, &hw_log);
+                }
                 // Workers, decoder and audio are stopped inside
                 // play_file. Wait for any AV1 slot or job to drain,
                 // then reset the playback epoch: fragmentation from
