@@ -936,6 +936,132 @@ fn mmhub_audit_fix(bar5: u64, blocks: &[IpBlock], fb_base: u64, sink: &mut dyn F
     m
 }
 
+// ---- GTT system-memory decode target ----
+// VRAM readback through MM_INDEX costs two MMIO accesses per
+// dword; at 1080p that was ~3.25 s per frame and froze playback
+// on the first frame. Kernel model (mmhub_v1_0.c, amdgpu_gmc.c):
+// under VMID 0 a logical address inside the GART aperture
+// (VM_CONTEXT0_PAGE_TABLE_START/END) is translated through the
+// GART page table to paged system memory, while FB addresses
+// stay identity MC addresses. gart_location places the aperture
+// at 0 when the space below FB fits it, which it does here
+// (fb_base 0xf400000000). The page table lives in VRAM, its base
+// register takes the MC address with the valid bit
+// (init_gart_pt_regs), and PTEs are physical page | VALID |
+// SYSTEM | SNOOPED | READABLE | WRITEABLE (amdgpu_vm.h).
+// The decode target then lands in page-aligned system RAM and
+// the CPU reads it with memcpy. Stage 5 proves the path with a
+// hash match before playback trusts it; on any mismatch the
+// VRAM target and CPU fallback stay in charge.
+const GTT_SIZE: u64 = 16 << 20;
+const GTT_TARGET_VA: u64 = 1 << 20;
+const GTT_BUF_SIZE: usize = 4 << 20;
+const GTT_PT_OFF: u64 = 502 << 20;
+
+struct Gtt {
+    // Kept alive for the whole boot: the GPU writes through the
+    // page table into this allocation.
+    _buf: Vec<u8>,
+    phys: u64,
+    proven: bool,
+}
+
+static mut GTT: Option<Gtt> = None;
+
+fn gtt_present() -> bool {
+    // SAFETY: BSP-only boot/playback path.
+    unsafe { (*core::ptr::addr_of!(GTT)).is_some() }
+}
+
+fn gtt_proven() -> bool {
+    // SAFETY: BSP-only boot/playback path.
+    unsafe { (*core::ptr::addr_of!(GTT)).as_ref().is_some_and(|g| g.proven) }
+}
+
+fn gtt_target_slice(len: usize) -> Option<&'static [u8]> {
+    // SAFETY: BSP-only; allocation lives in the GTT static.
+    let gtt = unsafe { (*core::ptr::addr_of!(GTT)).as_ref()? };
+    if len > GTT_BUF_SIZE {
+        return None;
+    }
+    // The fence poll proves the firmware finished writing; the
+    // snooped PTE keeps the pages CPU-coherent on this APU.
+    unsafe {
+        asm!("mfence", options(nostack));
+        Some(core::slice::from_raw_parts(gtt.phys as *const u8, len))
+    }
+}
+
+fn gtt_fill_target(len: usize, value: u8) {
+    // SAFETY: BSP-only; see gtt_target_slice.
+    if let Some(gtt) = unsafe { (*core::ptr::addr_of!(GTT)).as_ref() } {
+        let len = len.min(GTT_BUF_SIZE);
+        unsafe {
+            core::ptr::write_bytes(gtt.phys as *mut u8, value, len);
+            asm!("mfence", options(nostack));
+        }
+    }
+}
+
+fn gtt_mark_proven() {
+    // SAFETY: BSP-only boot path.
+    if let Some(gtt) = unsafe { (*core::ptr::addr_of_mut!(GTT)).as_mut() } {
+        gtt.proven = true;
+    }
+}
+
+fn setup_gtt(bar5: u64, mmhub_base: u32, fb_base: u64, sink: &mut dyn FnMut(&str)) {
+    if mmhub_base == 0 || fb_base == 0 {
+        sink("vcn-probe gtt skipped reason=mmhub-or-fb-missing\n");
+        return;
+    }
+    let buf = alloc::vec![0xa5u8; GTT_BUF_SIZE + 4096];
+    // UEFI identity-maps conventional RAM, so the allocation
+    // address is its physical address for the PTEs.
+    let phys = (buf.as_ptr() as u64 + 4095) & !4095;
+    // Zero the page table, then map the target buffer pages.
+    vram_zero_block(bar5, GTT_PT_OFF, (GTT_SIZE / 4096) * 8);
+    let first_page = (GTT_TARGET_VA / 4096) as usize;
+    for i in 0..GTT_BUF_SIZE / 4096 {
+        let pte = (phys + (i as u64) * 4096) | 0x67;
+        let off = GTT_PT_OFF + ((first_page + i) as u64) * 8;
+        vram_write32(bar5, off, pte as u32);
+        vram_write32(bar5, off + 4, (pte >> 32) as u32);
+    }
+    let m = mmhub_base;
+    let r = |off: u32| mmio_read32(bar5, m + off);
+    let w = |off: u32, v: u32| mmio_write32(bar5, m + off, v);
+    // VM_CONTEXT0 page table base/start/end (mmhub_1_0_offset.h,
+    // base index 0): base lo 0x72b hi 0x72c, start lo 0x74b hi
+    // 0x74c, end lo 0x76b hi 0x76c. Start/end are page numbers.
+    let pt_mc = fb_base + GTT_PT_OFF;
+    w(0x72b, (pt_mc | 1) as u32);
+    w(0x72c, (pt_mc >> 32) as u32);
+    w(0x74b, 0);
+    w(0x74c, 0);
+    w(0x76b, ((GTT_SIZE - 1) >> 12) as u32);
+    w(0x76c, 0);
+    // Context 0 enabled, single-level table (depth 0), the same
+    // state mmhub_audit_fix leaves and kernel gart_enable uses
+    // for VMID 0.
+    w(0x6c0, (r(0x6c0) | 1) & !0b110);
+    // Invalidate stale translations: full range on all engines,
+    // then the L2 invalidate bits.
+    for i in 0..18u32 {
+        w(0x707 + 2 * i, 0xffff_ffff);
+        w(0x708 + 2 * i, 0x1f);
+    }
+    w(0x681, r(0x681) | 0b11);
+    sink(&format!(
+        "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} pt_base={:#010x}_{:08x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x}\n",
+        r(0x72c), r(0x72b), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b)
+    ));
+    // SAFETY: BSP-only boot path.
+    unsafe {
+        *core::ptr::addr_of_mut!(GTT) = Some(Gtt { _buf: buf, phys, proven: false });
+    }
+}
+
 fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u64, sink: &mut dyn FnMut(&str)) {
     macro_rules! log_line {
         ($($arg:tt)*) => { sink(&format!($($arg)*)) };
@@ -953,6 +1079,7 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     // GMC/MMHub translation setup before VCN start, like the kernel
     // gart_enable ordering ahead of IP block init.
     let mmhub_base = mmhub_audit_fix(bar5, blocks, fb_base, sink);
+    setup_gtt(bar5, mmhub_base, fb_base, sink);
     sink("vcn-probe heartbeat stage4 zero-buffers done powerup start\n");
     let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_UP_VCN, 0);
     log_line!("vcn-probe stage4 powerup resp={resp:#x} polls={polls} status={:#010x}\n", r(0x026f));
@@ -1421,12 +1548,30 @@ fn stage5_log(
     // linear pitch256, 1 array-mode 0 control, 2 pitch128 GFX9,
     // 3 pitch256 uv128, 4 swizzle 256B_S, 5 pitch256 GFX9 with
     // db_pitch_uv=256.
-    for variant in 0..1u32 {
+    // Variant 0 decodes into the GTT system-memory target and
+    // hashes it from RAM; variant 1 is the proven VRAM target,
+    // run only if the GTT hash mismatches, so one boot both
+    // proves GTT and keeps the old proof as control.
+    for variant in 0..2u32 {
+        let use_gtt = variant == 0 && gtt_present();
+        if variant == 1 && !gtt_present() {
+            break;
+        }
+        let tread = |off: u64| -> u8 {
+            if use_gtt {
+                gtt_target_slice(GTT_BUF_SIZE).map_or(0xa5, |ram| ram[off as usize])
+            } else {
+                vram_read_byte(bar5, S5_TARGET_OFF + off)
+            }
+        };
         for off in (S5_BASE_OFF..S5_FENCE_OFF + 0x1000).step_by(4) {
             vram_write32(bar5, off, 0);
         }
         for off in (S5_TARGET_OFF..S5_TARGET_OFF + 0xc000).step_by(4) {
             vram_write32(bar5, off, 0xa5a5_a5a5);
+        }
+        if use_gtt {
+            gtt_fill_target(0xc000, 0xa5);
         }
         for off in (S5_DPB_OFF..S5_DPB_OFF + 0x6000).step_by(4) {
             vram_write32(bar5, off, 0xa5a5_a5a5);
@@ -1595,7 +1740,7 @@ fn stage5_log(
         ib_send_cmd(&mut ib, 0x204, emb_mc + S5_IT_OFFSET);
         ib_send_cmd(&mut ib, 3, emb_mc + S5_FEEDBACK_OFFSET);
         ib_send_cmd(&mut ib, 0x100, fb_base + S5_BITSTREAM_OFF);
-        ib_send_cmd(&mut ib, 2, fb_base + S5_TARGET_OFF);
+        ib_send_cmd(&mut ib, 2, if use_gtt { GTT_TARGET_VA } else { fb_base + S5_TARGET_OFF });
         ib.push(0x506);
         ib.push(1);
         let (ok, polls, next_dw) = if use_ib {
@@ -1606,7 +1751,7 @@ fn stage5_log(
         ring_dw = next_dw;
         let mut untouched = 0u32;
         for i in 0..decode[6] as u64 {
-            if vram_read_byte(bar5, S5_TARGET_OFF + i) == 0xa5 {
+            if tread(i) == 0xa5 {
                 untouched += 1;
             }
         }
@@ -1622,10 +1767,10 @@ fn stage5_log(
             vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 20),
             vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 24),
             vram_read32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 28),
-            vram_read_byte(bar5, S5_TARGET_OFF),
-            vram_read_byte(bar5, S5_TARGET_OFF + 1),
-            vram_read_byte(bar5, S5_TARGET_OFF + 2),
-            vram_read_byte(bar5, S5_TARGET_OFF + 3),
+            tread(0),
+            tread(1),
+            tread(2),
+            tread(3),
             vram_read_byte(bar5, S5_DPB_OFF),
             vram_read_byte(bar5, S5_DPB_OFF + 1),
             vram_read_byte(bar5, S5_DPB_OFF + 2),
@@ -1650,7 +1795,7 @@ fn stage5_log(
             let mut rows = [0u32; 24];
             for (r, row) in rows.iter_mut().enumerate() {
                 for i in 0..128u64 {
-                    if vram_read_byte(bar5, S5_TARGET_OFF + (r as u64) * dt_pitch as u64 + i) == 0xa5 {
+                    if tread((r as u64) * dt_pitch as u64 + i) == 0xa5 {
                         *row += 1;
                     }
                 }
@@ -1661,7 +1806,7 @@ fn stage5_log(
             let (mut y_match, mut uv_match) = (0u32, 0u32);
             for row in 0..128u64 {
                 for col in 0..128u64 {
-                    let byte = vram_read_byte(bar5, S5_TARGET_OFF + row * dt_pitch as u64 + col);
+                    let byte = tread(row * dt_pitch as u64 + col);
                     gpu_hash = fnv1a(&[byte], gpu_hash);
                     if byte == frame.y[(row * 128 + col) as usize] {
                         y_match += 1;
@@ -1672,9 +1817,8 @@ fn stage5_log(
                 for i in 0..4096u64 {
                     let crow = i / 64;
                     let ccol = i % 64;
-                    let byte = vram_read_byte(
-                        bar5,
-                        S5_TARGET_OFF + decode[36] as u64 + crow * (dt_uv_pitch as u64 * 2) + ccol * 2 + plane,
+                    let byte = tread(
+                        decode[36] as u64 + crow * (dt_uv_pitch as u64 * 2) + ccol * 2 + plane,
                     );
                     gpu_hash = fnv1a(&[byte], gpu_hash);
                     let cpu = if plane == 0 { frame.u[i as usize] } else { frame.v[i as usize] };
@@ -1684,10 +1828,14 @@ fn stage5_log(
                 }
             }
             log_line!(
-                "vcn-probe stage5 result variant={variant} gpu_hash={gpu_hash:#018x} cpu_hash={cpu_hash:#018x} hash_match={} y_match={y_match}/16384 uv_match={uv_match}/8192 untouched_y={untouched}\n",
+                "vcn-probe stage5 result variant={variant} gtt={use_gtt} gpu_hash={gpu_hash:#018x} cpu_hash={cpu_hash:#018x} hash_match={} y_match={y_match}/16384 uv_match={uv_match}/8192 untouched_y={untouched}\n",
                 gpu_hash == cpu_hash,
             );
             if gpu_hash == cpu_hash {
+                if use_gtt {
+                    gtt_mark_proven();
+                    log_line!("vcn-probe gtt proven=true target=system-memory\n");
+                }
                 return Some(ring_dw);
             }
             let mut dpb_y_match = 0u32;
@@ -1704,9 +1852,9 @@ fn stage5_log(
                 let (mut um, mut vm) = (0u32, 0u32);
                 for i in 0..4096u64 {
                     let (crow, ccol) = (i / 64, i % 64);
-                    let base = S5_TARGET_OFF + decode[36] as u64 + crow * rp + ccol * 2;
-                    if vram_read_byte(bar5, base) == frame.u[i as usize] { um += 1; }
-                    if vram_read_byte(bar5, base + 1) == frame.v[i as usize] { vm += 1; }
+                    let base = decode[36] as u64 + crow * rp + ccol * 2;
+                    if tread(base) == frame.u[i as usize] { um += 1; }
+                    if tread(base + 1) == frame.v[i as usize] { vm += 1; }
                 }
                 log_line!("vcn-probe stage5 variant={variant} uv_planes pitch={rp} u_match={um}/4096 v_match={vm}/4096\n");
             }
@@ -1749,7 +1897,7 @@ fn stage5_log(
             // best UV match over candidate offsets/pitches/modes.
             let mut snap = Vec::with_capacity(0xc000);
             for off in (0..0xc000u64).step_by(4) {
-                snap.extend_from_slice(&vram_read32(bar5, S5_TARGET_OFF + off).to_le_bytes());
+                snap.extend_from_slice(&[tread(off), tread(off + 1), tread(off + 2), tread(off + 3)]);
             }
             let mut blocks = [0u32; 12];
             for (i, byte) in snap.iter().enumerate() {
@@ -2582,8 +2730,8 @@ pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
         let pitch = base_pitch;
         let chroma_off = pitch * sps.coded_height;
         hw_log(format!(
-            "hw_h264 session-create handle={handle:#x} coded={}x{} max_ref={} slots={slots} dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} create_polls={create_polls}\n",
-            sps.coded_width, sps.coded_height, sps.max_ref
+            "hw_h264 session-create handle={handle:#x} coded={}x{} max_ref={} slots={slots} dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} gtt_target={} create_polls={create_polls}\n",
+            sps.coded_width, sps.coded_height, sps.max_ref, gtt_proven()
         ));
         state.session = Some(HwSession {
             handle,
@@ -2762,7 +2910,11 @@ pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
     ib_send_cmd(&mut ib, 0x204, emb_mc + S5_IT_OFFSET);
     ib_send_cmd(&mut ib, 3, emb_mc + S5_FEEDBACK_OFFSET);
     ib_send_cmd(&mut ib, 0x100, fb_base + bitstream_off);
-    ib_send_cmd(&mut ib, 2, fb_base + target_off);
+    // Proven GTT target: firmware writes the frame into system
+    // RAM through the GART aperture and readback is memcpy.
+    // Unproven boots keep the VRAM target exactly as before.
+    let use_gtt = gtt_proven() && (dt_size as usize) <= GTT_BUF_SIZE;
+    ib_send_cmd(&mut ib, 2, if use_gtt { GTT_TARGET_VA } else { fb_base + target_off });
     ib.push(0x506);
     ib.push(1);
     state.fence_seq += 1;
@@ -2786,24 +2938,35 @@ pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
     // accesses and unpacked byte by byte; at 1080p that readback
     // alone cost more than the decode.
     let (width, height) = (sps.width as usize, sps.height as usize);
+    let ram = if use_gtt { gtt_target_slice(dt_size as usize) } else { None };
     let mut y = alloc::vec![0u8; width * height];
     for row in 0..height {
         let start = row * width;
-        vram_read_row(
-            bar5,
-            target_off + (row * pitch as usize) as u64,
-            &mut y[start..start + width],
-        );
+        if let Some(ram) = ram {
+            let src = row * pitch as usize;
+            y[start..start + width].copy_from_slice(&ram[src..src + width]);
+        } else {
+            vram_read_row(
+                bar5,
+                target_off + (row * pitch as usize) as u64,
+                &mut y[start..start + width],
+            );
+        }
     }
     let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
     let (mut u, mut v) = (alloc::vec![0u8; cw * ch], alloc::vec![0u8; cw * ch]);
     let mut uv_row = alloc::vec![0u8; cw * 2];
     for row in 0..ch {
-        vram_read_row(
-            bar5,
-            target_off + chroma_off as u64 + (row * pitch as usize) as u64,
-            &mut uv_row,
-        );
+        if let Some(ram) = ram {
+            let src = chroma_off as usize + row * pitch as usize;
+            uv_row.copy_from_slice(&ram[src..src + cw * 2]);
+        } else {
+            vram_read_row(
+                bar5,
+                target_off + chroma_off as u64 + (row * pitch as usize) as u64,
+                &mut uv_row,
+            );
+        }
         for col in 0..cw {
             u[row * cw + col] = uv_row[col * 2];
             v[row * cw + col] = uv_row[col * 2 + 1];
