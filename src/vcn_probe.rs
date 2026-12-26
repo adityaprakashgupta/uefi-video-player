@@ -1440,28 +1440,45 @@ fn stage5_log(
         // uv_match=1436/8192 with only ~4096 chroma bytes written,
         // so variants move the chroma offset and the snapshot scan
         // below pinpoints where firmware actually writes chroma.
-        decode[41] = 0; // db_pitch_uv, AV1 only in Mesa
-        // Log evidence 2026-12-29: variant5 (dt_uv_pitch=64) gave
-        // y_match=16384/16384 full, uv_match=83/8192, chroma blocks
-        // almost untouched; variant0 (uv128) gave y 16352 (first
-        // 32 bytes ca/de) and best_uv 4106/8192 at pitch256.
-        // Order control first: repeat uv64 first, uv128 second.
-        // Then chromaV offsets, dt_out_format, db_pitch_uv, and a
-        // moved chroma offset, all on the uv64 base.
-        let dt_pitch: u32 = 256;
-        let dt_uv_pitch: u32 = if variant == 1 { 128 } else { 64 };
-        let chroma_off: u32 = if variant == 5 { 40_960 } else { dt_pitch * 128 };
+        // SPS/PPS audit 2026-12-29 against Mesa build_avc_msg
+        // (ac_vcn_dec.c): the AVC head is exact for the embedded
+        // stream (profile High=2, level 30, sps flags 133 =
+        // direct_8x8|frame_mbs_only|extension, pps flags 297 =
+        // transform_8x8|deblock|weighted_bipred 2<<4|cabac,
+        // chroma_format 1, log2_max_poc_lsb-4 2, num_ref 4,
+        // pic_init_qp-26 -8, chroma_qp offsets 0, ref idx 3/0),
+        // and scaling lists live only in the IT table (flat 16).
+        // The remaining deviations from Mesa tier-0 decode are in
+        // the surface fields: Mesa sets db_pitch_uv =
+        // align(width/2, dpb_alignment=32) = 64 for tier 0 (not
+        // AV1-only), leaves dt_chroma_bottom_offset zero (only
+        // dt_chroma_top_offset is written), and dt_size is the
+        // sum of both plane total sizes. Log evidence: dt_uv128
+        // with db_pitch_uv=0, bottom=top, dt_size=40960 gave
+        // y 16352/16384, uv half-match at byte pitch 256, and a
+        // feedback error bit; dt_uv64 gave Y full, UV untouched.
+        // Variant 0 is Mesa tier-0 exact; 1-3 isolate bottom
+        // offset, dt_size, and db_pitch_uv; 4 is the unpadded
+        // 128-wide surface; 5 also fills the AVC-message scaling
+        // lists flat in case firmware reads them there.
+        let (dt_pitch, dt_uv_pitch): (u32, u32) =
+            if variant == 4 { (128, 64) } else { (256, 128) };
+        let chroma_off: u32 = dt_pitch * 128;
+        decode[41] = if variant == 3 { 0 } else { 64 }; // db_pitch_uv tier-0
         decode[25] = dt_pitch;
         decode[26] = dt_uv_pitch;
         decode[28] = 0; // dt_swizzle_mode linear
-        decode[29] = 0; // dt_array_mode linear
-        if variant == 2 { decode[38] = chroma_off + 4096; decode[39] = chroma_off + 4096; } // dt_chromaV top/bottom
-        if variant == 3 { decode[31] = 1; } // dt_out_format
-        if variant == 4 { decode[41] = 64; } // db_pitch_uv
+        decode[29] = 0; // dt_array_mode ADDRLIB_SEL_GFX10 for VCN 2.2
         decode[22] = decode[29]; // db_array_mode
         decode[36] = chroma_off; // dt_chroma_top_offset
-        decode[37] = chroma_off; // dt_chroma_bottom_offset = top, progressive
-        decode[6] = chroma_off + dt_uv_pitch * 64; // dt_size
+        decode[37] = if variant == 1 { chroma_off } else { 0 }; // bottom: Mesa leaves 0
+        // dt_size = plane0 total + plane1 total; chroma row is
+        // dt_uv_pitch elements of 2 bytes, 64 rows.
+        decode[6] = if variant == 2 {
+            chroma_off + dt_uv_pitch * 64
+        } else {
+            chroma_off + dt_uv_pitch * 2 * 64
+        };
         for (i, v) in decode.iter().enumerate() {
             vram_write32(bar5, S5_EMB_OFF + 56 + (i as u64) * 4, *v);
         }
@@ -1484,6 +1501,11 @@ fn stage5_log(
         // live in the IT scaling table only. The IDR is used for
         // reference, so used_for_reference_flags (last dword of
         // the 1124-byte AVC message) carries bit 0.
+        if variant == 5 {
+            for off in (avc_off + 36..avc_off + 36 + 224).step_by(4) {
+                vram_write32(bar5, off, 0x1010_1010);
+            }
+        }
         vram_write32(bar5, avc_off + 1120, 1);
         vram_write32(bar5, avc_off + 464, 0);
         for i in 0..4 {
@@ -1494,8 +1516,8 @@ fn stage5_log(
         // Slice-data evidence: first bitstream dwords and the exact
         // decode params firmware will read, read back from VRAM.
         log_line!(
-            "vcn-probe stage5 variant={variant} params bsd_size={} flags={:#x} dt_pitch={} dt_uv_pitch={} dt_array={} dt_swizzle={} dt_size={} chroma_off={} bs_first=[{:#010x},{:#010x}] avc_head=[{},{},{},{}]\n",
-            decode[4], decode[17], decode[25], decode[26], decode[29], decode[28], decode[6], chroma_off,
+            "vcn-probe stage5 variant={variant} params bsd_size={} flags={:#x} dt_pitch={} dt_uv_pitch={} db_pitch_uv={} chroma_bottom={} dt_size={} chroma_off={} bs_first=[{:#010x},{:#010x}] avc_head=[{},{},{},{}]\n",
+            decode[4], decode[17], decode[25], decode[26], decode[41], decode[37], decode[6], chroma_off,
             vram_read32(bar5, S5_BITSTREAM_OFF),
             vram_read32(bar5, S5_BITSTREAM_OFF + 4),
             avc_head[0], avc_head[1], avc_head[2], avc_head[3],
@@ -1587,7 +1609,7 @@ fn stage5_log(
                     let ccol = i % 64;
                     let byte = vram_read_byte(
                         bar5,
-                        S5_TARGET_OFF + decode[36] as u64 + crow * dt_uv_pitch as u64 + ccol * 2 + plane,
+                        S5_TARGET_OFF + decode[36] as u64 + crow * (dt_uv_pitch as u64 * 2) + ccol * 2 + plane,
                     );
                     gpu_hash = fnv1a(&[byte], gpu_hash);
                     let cpu = if plane == 0 { frame.u[i as usize] } else { frame.v[i as usize] };
