@@ -2212,9 +2212,7 @@ pub fn hw_decode_idr(
         return Vec::new();
     }
     let base_pitch = (sps.coded_width + 255) & !255;
-    // Variant 2 uses a 64-row-aligned luma surface height, the
-    // largest target geometry tried below.
-    let dt_size_max = base_pitch * ((sps.height + 63) & !63)
+    let dt_size_max = base_pitch * sps.coded_height
         + base_pitch * sps.coded_height / 2;
     // Mesa tier-0 sizing (ac_vcn_dec.c): a session created for a
     // one-reference stream uses max_num_ref = 2 slots; dpb_size
@@ -2245,38 +2243,28 @@ pub fn hw_decode_idr(
         return Vec::new();
     }
     let (bar5, doorbell_bar, b, fb_base) = (state.bar5, state.doorbell_bar, state.b, state.fb_base);
-    // The 1080p frame is written but does not match the CPU frame
-    // yet (untouched counts show both planes written, feedback
-    // clean), so one boot tries each Mesa-plausible surface
-    // geometry and the caller exact-matches every candidate:
-    // 0 current pitch/chroma, 1 unpadded pitch, 2 64-aligned
-    // luma surface height for the chroma offset, 3 display-height
-    // chroma offset, 4 DPB pitch equals target pitch, 5 coded
-    // dimensions in create/decode.
+    // Boot-log proven geometry (variant 5): coded dimensions in
+    // create/decode exact-matched the CPU frame at 1920x1080
+    // (y/u/v all full match, used=true). Trying the other five
+    // geometries first cost seconds of black screen, so only the
+    // proven variant runs now.
     let mut candidates = Vec::new();
-    for variant in 0..6u32 {
-        let pitch = if variant == 1 { sps.coded_width } else { base_pitch };
-        let chroma_off = match variant {
-            2 => pitch * ((sps.height + 63) & !63),
-            3 => pitch * sps.height,
-            _ => pitch * sps.coded_height,
-        };
+    for variant in [5u32] {
+        let pitch = base_pitch;
+        let chroma_off = pitch * sps.coded_height;
         let dt_size = chroma_off + pitch * sps.coded_height / 2;
-        let (msg_width, msg_height) = if variant == 5 {
-            (sps.coded_width, sps.coded_height)
-        } else {
-            (sps.width, sps.height)
-        };
-    // Zero session/embedded, prefill DPB and target so unwritten
-    // bytes show in the surface scan below.
-    for off in (session_off..emb_off + 0x1_0000).step_by(4) {
+        let (msg_width, msg_height) = (sps.coded_width, sps.coded_height);
+    // Zero only the session header and embedded buffer. VRAM
+    // access here is indirect (three MMIO writes per dword), so
+    // zeroing the multi-megabyte hardware context and prefilling
+    // DPB/target with a sentinel cost seconds of black screen;
+    // firmware initialises the context and writes the whole
+    // display area, and the caller exact-matches against CPU.
+    for off in (session_off..session_off + 131_072).step_by(4) {
         vram_write32(bar5, off, 0);
     }
-    for off in (dpb_off..dpb_off + dpb_size as u64).step_by(4) {
-        vram_write32(bar5, off, 0xa5a5_a5a5);
-    }
-    for off in (target_off..target_off + dt_size as u64).step_by(4) {
-        vram_write32(bar5, off, 0xa5a5_a5a5);
+    for off in (emb_off..emb_off + 0x1_0000).step_by(4) {
+        vram_write32(bar5, off, 0);
     }
     vram_write_bytes(bar5, bitstream_off, &bitstream);
     for off in (emb_off + S5_IT_OFFSET..emb_off + S5_IT_OFFSET + 224).step_by(4) {
@@ -2330,12 +2318,12 @@ pub fn hw_decode_idr(
     decode[9] = hw_ctx_size;
     decode[10] = 131_072;
     decode[17] = 0xa1f;
-    decode[18] = if variant == 4 { pitch } else { align(sps.width, 32) }; // db_pitch
+    decode[18] = align(sps.width, 32); // db_pitch
     decode[19] = align(sps.height, 64); // db_aligned_height
     decode[25] = pitch;
     decode[26] = pitch / 2;
     decode[36] = chroma_off;
-    decode[41] = if variant == 4 { pitch / 2 } else { align(sps.width / 2, 32) }; // db_pitch_uv
+    decode[41] = align(sps.width / 2, 32); // db_pitch_uv
     for (i, v) in decode.iter().enumerate() {
         vram_write32(bar5, emb_off + 56 + (i as u64) * 4, *v);
     }
@@ -2401,26 +2389,6 @@ pub fn hw_decode_idr(
     for off in (0..dt_size as u64).step_by(4) {
         snap.extend_from_slice(&vram_read32(bar5, target_off + off).to_le_bytes());
     }
-    // Surface compare scan: how much of each plane firmware
-    // actually wrote, plus DPB head and full feedback, so a
-    // mismatch names the exact plane/step instead of guessing.
-    let untouched_y = snap[..chroma_off as usize]
-        .iter()
-        .filter(|&&byte| byte == 0xa5)
-        .count();
-    let untouched_uv = snap[chroma_off as usize..]
-        .iter()
-        .filter(|&&byte| byte == 0xa5)
-        .count();
-    let untouched = untouched_y + untouched_uv;
-    let mut dpb_untouched_head = 0usize;
-    for off in (0..65_536u64).step_by(4) {
-        dpb_untouched_head += vram_read32(bar5, dpb_off + off)
-            .to_le_bytes()
-            .iter()
-            .filter(|&&byte| byte == 0xa5)
-            .count();
-    }
     let (width, height) = (sps.width as usize, sps.height as usize);
     let mut y = Vec::with_capacity(width * height);
     for row in 0..height {
@@ -2437,7 +2405,7 @@ pub fn hw_decode_idr(
         }
     }
     hw_log(format!(
-        "hw_h264 variant={variant} decoded=true width={} height={} coded={}x{} pitch={pitch} dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size} bsd_size={} sps_flags={sps_flags} pps_flags={pps_flags} avc5={:#x} avc6={:#x} create_polls={create_polls} decode_polls={decode_polls} untouched={untouched} untouched_y={untouched_y} untouched_uv={untouched_uv} dpb_untouched_head={dpb_untouched_head} first_y=[{:#04x},{:#04x},{:#04x},{:#04x}] feedback=[{:#x},{:#x},{:#x},{:#x}]\n",
+        "hw_h264 variant={variant} decoded=true width={} height={} coded={}x{} pitch={pitch} dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size} bsd_size={} sps_flags={sps_flags} pps_flags={pps_flags} avc5={:#x} avc6={:#x} create_polls={create_polls} decode_polls={decode_polls} first_y=[{:#04x},{:#04x},{:#04x},{:#04x}] feedback=[{:#x},{:#x},{:#x},{:#x}]\n",
         sps.width,
         sps.height,
         sps.coded_width,
