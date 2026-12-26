@@ -1963,14 +1963,14 @@ pub fn hw_ready() -> bool {
     unsafe { (*core::ptr::addr_of!(HW_STATE)).is_some() }
 }
 
-// Buffer layout inside the 488..496 MiB VRAM window above the
-// stage-4/5 areas. Sized for one 1920x1088 NV12 frame at pitch
-// 2048 (dt_size 3.34 MiB) in both DPB and target.
-const S6_SESSION_OFF: u64 = 488 << 20;
-const S6_EMB_OFF: u64 = S6_SESSION_OFF + 0x8_0000;
-const S6_DPB_OFF: u64 = S6_EMB_OFF + 0x1_0000;
-const S6_TARGET_OFF: u64 = S6_DPB_OFF + 0x36_0000;
-const S6_BITSTREAM_OFF: u64 = S6_TARGET_OFF + 0x36_0000;
+// Player-integration buffers start above the stage-5 IB/fence
+// area (489.25 MiB) and must end below the MMHub scratch page at
+// 504 MiB. Offsets are computed per stream: Mesa sizes the DPB
+// and hardware context from the frame geometry (ac_vcn_dec.c
+// ac_vcn_dec_dpb_size / calc_ctx_size_avc), so a 1080p session
+// needs megabytes, not the stage-5 test's fixed small buffers.
+const S6_BASE_OFF: u64 = 490 << 20;
+const S6_LIMIT_OFF: u64 = 504 << 20;
 const S6_MAX_BITSTREAM: usize = 0x4_0000;
 
 struct BitReader<'a> {
@@ -2013,6 +2013,8 @@ struct SpsFields {
     level_idc: u32,
     chroma_format: u32,
     bit_depth: u32,
+    log2_max_frame_num_minus4: u32,
+    poc_type: u32,
     log2_max_poc_lsb_minus4: u32,
     max_ref: u32,
     coded_width: u32,
@@ -2042,7 +2044,7 @@ fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
             return None; // scaling matrices: CPU fallback
         }
     }
-    r.ue()?; // log2_max_frame_num_minus4
+    let log2_max_frame_num_minus4 = r.ue()?;
     let poc_type = r.ue()?;
     let mut log2_max_poc_lsb_minus4 = 0;
     if poc_type == 0 {
@@ -2078,6 +2080,8 @@ fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
         level_idc,
         chroma_format,
         bit_depth,
+        log2_max_frame_num_minus4,
+        poc_type,
         log2_max_poc_lsb_minus4,
         max_ref,
         coded_width,
@@ -2092,9 +2096,12 @@ fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
 struct PpsFields {
     cabac: bool,
     num_ref_l0_minus1: u32,
+    weighted_pred: bool,
     weighted_bipred: u32,
     pic_init_qp_minus26: i32,
+    pic_init_qs_minus26: i32,
     chroma_qp_offset: i32,
+    second_chroma_qp_offset: i32,
     deblock_present: bool,
     transform_8x8: bool,
 }
@@ -2110,15 +2117,16 @@ fn parse_pps_fields(rbsp: &[u8]) -> Option<PpsFields> {
     }
     let num_ref_l0_minus1 = r.ue()?;
     r.ue()?;
-    r.bit()?; // weighted_pred
+    let weighted_pred = r.bit()? != 0;
     let weighted_bipred = r.bits(2)?;
     let pic_init_qp_minus26 = r.se()?;
-    r.se()?;
+    let pic_init_qs_minus26 = r.se()?;
     let chroma_qp_offset = r.se()?;
     let deblock_present = r.bit()? != 0;
     r.bit()?;
     r.bit()?;
     let mut transform_8x8 = false;
+    let mut second_chroma_qp_offset = chroma_qp_offset;
     // Extended fields follow when more RBSP data remains; the
     // trailing stop bit alone means defaults.
     if r.pos + 1 < rbsp.len() * 8 {
@@ -2126,13 +2134,19 @@ fn parse_pps_fields(rbsp: &[u8]) -> Option<PpsFields> {
         if r.bit()? != 0 {
             return None; // scaling matrices: CPU fallback
         }
+        if r.pos + 1 < rbsp.len() * 8 {
+            second_chroma_qp_offset = r.se()?;
+        }
     }
     Some(PpsFields {
         cabac,
         num_ref_l0_minus1,
+        weighted_pred,
         weighted_bipred,
         pic_init_qp_minus26,
+        pic_init_qs_minus26,
         chroma_qp_offset,
+        second_chroma_qp_offset,
         deblock_present,
         transform_8x8,
     })
@@ -2165,15 +2179,28 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
         return None;
     }
     // Slice NALs as Annex B, like Mesa's VA frontend submits.
+    // Copy the raw AVCC NAL bytes: the stage-5 stream that
+    // hash-matched carried its emulation-prevention bytes, while
+    // rust_h264's RBSP has them stripped, which desyncs the
+    // firmware slice parser.
     let mut bitstream: Vec<u8> = Vec::new();
-    for nal in rust_h264::nal::parse_avcc(packet, config.length_size) {
-        if nal.nal_unit_type == rust_h264::nal::NalUnitType::SliceIdr {
-            bitstream.extend_from_slice(&[0, 0, 0, 1]);
-            // Rebuild the NAL header byte; RBSP is emulation-free,
-            // which the firmware parser accepts like the embedded
-            // test stream's raw slice.
-            bitstream.push((nal.nal_ref_idc << 5) | 5);
-            bitstream.extend_from_slice(&nal.rbsp);
+    {
+        let mut pos = 0usize;
+        while pos + config.length_size <= packet.len() {
+            let mut len = 0usize;
+            for i in 0..config.length_size {
+                len = (len << 8) | packet[pos + i] as usize;
+            }
+            pos += config.length_size;
+            if len == 0 || pos + len > packet.len() {
+                break;
+            }
+            let nal = &packet[pos..pos + len];
+            if nal[0] & 0x1f == 5 {
+                bitstream.extend_from_slice(&[0, 0, 0, 1]);
+                bitstream.extend_from_slice(nal);
+            }
+            pos += len;
         }
     }
     if bitstream.is_empty() || bitstream.len() > S6_MAX_BITSTREAM {
@@ -2183,32 +2210,64 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
     let pitch = (sps.coded_width + 255) & !255;
     let chroma_off = pitch * sps.coded_height;
     let dt_size = chroma_off + pitch * sps.coded_height / 2;
-    if dt_size as u64 > 0x36_0000 {
+    // Mesa tier-0 sizing (ac_vcn_dec.c): a session created for a
+    // one-reference stream uses max_num_ref = 2 slots; dpb_size
+    // and hw_ctxt_size scale with the frame geometry. The old
+    // fixed stage-5 values (208896 context, dt_size*2 DPB in a
+    // 3.36 MiB slot) left the 1080p target fully untouched.
+    let slots = 2u32;
+    let align = |v: u32, a: u32| (v + a - 1) & !(a - 1);
+    let image_size = align(
+        align(sps.width, 32) * align(align(sps.height, 16), 32) * 3 / 2,
+        1024,
+    );
+    let dpb_size = image_size * slots;
+    let width_mb = align(sps.width, 16) / 16;
+    let height_mb = align(align(sps.height, 16) / 16, 2);
+    let hw_ctx_size = slots * align(width_mb * height_mb * 192, 256);
+    let session_size = 131_072u64 + hw_ctx_size as u64;
+    let align64k = |v: u64| (v + 0xffff) & !0xffff;
+    let session_off = S6_BASE_OFF;
+    let emb_off = session_off + align64k(session_size);
+    let dpb_off = emb_off + 0x1_0000;
+    let target_off = dpb_off + align64k(dpb_size as u64);
+    let bitstream_off = target_off + align64k(dt_size as u64);
+    if bitstream_off + S6_MAX_BITSTREAM as u64 > S6_LIMIT_OFF {
+        hw_log(format!(
+            "hw_h264 used=false reason=vram-window dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size}\n"
+        ));
         return None;
     }
     let (bar5, doorbell_bar, b, fb_base) = (state.bar5, state.doorbell_bar, state.b, state.fb_base);
-    // Zero session/embedded, prefill target so unwritten bytes show.
-    for off in (S6_SESSION_OFF..S6_DPB_OFF).step_by(4) {
+    // Zero session/embedded, prefill DPB and target so unwritten
+    // bytes show in the surface scan below.
+    for off in (session_off..emb_off + 0x1_0000).step_by(4) {
         vram_write32(bar5, off, 0);
     }
-    for off in (S6_TARGET_OFF..S6_TARGET_OFF + dt_size as u64).step_by(4) {
+    for off in (dpb_off..dpb_off + dpb_size as u64).step_by(4) {
         vram_write32(bar5, off, 0xa5a5_a5a5);
     }
-    vram_write_bytes(bar5, S6_BITSTREAM_OFF, &bitstream);
-    for off in (S6_EMB_OFF + S5_IT_OFFSET..S6_EMB_OFF + S5_IT_OFFSET + 224).step_by(4) {
+    for off in (target_off..target_off + dt_size as u64).step_by(4) {
+        vram_write32(bar5, off, 0xa5a5_a5a5);
+    }
+    vram_write_bytes(bar5, bitstream_off, &bitstream);
+    for off in (emb_off + S5_IT_OFFSET..emb_off + S5_IT_OFFSET + 224).step_by(4) {
         vram_write32(bar5, off, 0x1010_1010);
     }
     let handle = S5_STREAM_HANDLE ^ 0x100;
+    // Create/decode width and height are the display size in Mesa
+    // (param.max_width/max_height, cmd.width/cmd.height), not the
+    // coded 1088 height.
     let create: [u32; 14] = [
         40, 56, 1, 0, handle, 0,
         1, 40, 16, 0,
-        7, 0, sps.coded_width, sps.coded_height,
+        7, 0, sps.width, sps.height,
     ];
     for (i, v) in create.iter().enumerate() {
-        vram_write32(bar5, S6_EMB_OFF + (i as u64) * 4, *v);
+        vram_write32(bar5, emb_off + (i as u64) * 4, *v);
     }
-    let session_mc = fb_base + S6_SESSION_OFF;
-    let emb_mc = fb_base + S6_EMB_OFF;
+    let session_mc = fb_base + session_off;
+    let emb_mc = fb_base + emb_off;
     let mut sink = |_: &str| {};
     let mut ib = Vec::new();
     ib_send_cmd(&mut ib, 5, session_mc);
@@ -2222,7 +2281,7 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
         hw_log("hw_h264 used=false reason=create-fence-timeout\n".into());
         return None;
     }
-    for off in (S6_EMB_OFF..S6_EMB_OFF + 1408).step_by(4) {
+    for off in (emb_off..emb_off + 1408).step_by(4) {
         vram_write32(bar5, off, 0);
     }
     let header: [u32; 14] = [
@@ -2231,47 +2290,55 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
         6, 244, 1124, 0,
     ];
     for (i, v) in header.iter().enumerate() {
-        vram_write32(bar5, S6_EMB_OFF + (i as u64) * 4, *v);
+        vram_write32(bar5, emb_off + (i as u64) * 4, *v);
     }
     let mut decode = [0u32; 47];
     decode[0] = 7;
-    decode[2] = sps.coded_width;
-    decode[3] = sps.coded_height;
+    decode[2] = sps.width;
+    decode[3] = sps.height;
     decode[4] = (bitstream.len() as u32 + 127) & !127;
-    decode[5] = dt_size * 2; // DPB: current + reference frame
+    decode[5] = dpb_size;
     decode[6] = dt_size;
-    decode[9] = 208_896;
+    decode[9] = hw_ctx_size;
     decode[10] = 131_072;
     decode[17] = 0xa1f;
-    decode[18] = sps.coded_width;
-    decode[19] = sps.coded_height;
+    decode[18] = align(sps.width, 32); // db_pitch
+    decode[19] = align(sps.height, 64); // db_aligned_height
     decode[25] = pitch;
     decode[26] = pitch / 2;
     decode[36] = chroma_off;
-    decode[41] = ((sps.coded_width / 2) + 31) & !31;
+    decode[41] = align(sps.width / 2, 32); // db_pitch_uv
     for (i, v) in decode.iter().enumerate() {
-        vram_write32(bar5, S6_EMB_OFF + 56 + (i as u64) * 4, *v);
+        vram_write32(bar5, emb_off + 56 + (i as u64) * 4, *v);
     }
+    // Flag packing per Mesa build_avc_msg: pps bit0 is
+    // transform_8x8 and bit8 is entropy_coding_mode (cabac);
+    // the old code had them swapped.
     let sps_flags = (sps.direct_8x8 as u32)
         | ((sps.frame_mbs_only as u32) << 2)
-        | if sps.profile_idc >= 100 { 1 << 7 } else { 0 };
-    let pps_flags = (pps.cabac as u32)
+        | (1 << 7);
+    let pps_flags = (pps.transform_8x8 as u32)
         | ((pps.deblock_present as u32) << 3)
         | (pps.weighted_bipred << 4)
-        | ((pps.transform_8x8 as u32) << 8);
+        | ((pps.weighted_pred as u32) << 6)
+        | ((pps.cabac as u32) << 8);
     let avc_head: [u32; 9] = [
         profile,
         sps.level_idc,
         sps_flags,
         pps_flags,
-        sps.chroma_format,
-        (sps.max_ref << 16) | (sps.log2_max_poc_lsb_minus4 << 8),
+        sps.chroma_format | (sps.log2_max_frame_num_minus4 << 24),
+        sps.poc_type
+            | (sps.log2_max_poc_lsb_minus4 << 8)
+            | (sps.max_ref << 16),
         (pps.pic_init_qp_minus26 as u32 & 0xff)
-            | ((pps.chroma_qp_offset as u32 & 0xff) << 8),
+            | ((pps.pic_init_qs_minus26 as u32 & 0xff) << 8)
+            | ((pps.chroma_qp_offset as u32 & 0xff) << 16)
+            | ((pps.second_chroma_qp_offset as u32 & 0xff) << 24),
         pps.num_ref_l0_minus1 << 16,
         0,
     ];
-    let avc_off = S6_EMB_OFF + 244;
+    let avc_off = emb_off + 244;
     for (i, v) in avc_head.iter().enumerate() {
         vram_write32(bar5, avc_off + (i as u64) * 4, *v);
     }
@@ -2279,17 +2346,17 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
     for i in 0..4 {
         vram_write32(bar5, avc_off + 472 + i * 4, 0xffff_ffff);
     }
-    vram_write32(bar5, S6_EMB_OFF + S5_FEEDBACK_OFFSET, 44);
-    vram_write32(bar5, S6_EMB_OFF + S5_FEEDBACK_OFFSET + 4, 44);
+    vram_write32(bar5, emb_off + S5_FEEDBACK_OFFSET, 44);
+    vram_write32(bar5, emb_off + S5_FEEDBACK_OFFSET + 4, 44);
     let mut ib = Vec::new();
     ib_send_cmd(&mut ib, 5, session_mc);
     ib_send_cmd(&mut ib, 0, emb_mc);
-    ib_send_cmd(&mut ib, 1, fb_base + S6_DPB_OFF);
+    ib_send_cmd(&mut ib, 1, fb_base + dpb_off);
     ib_send_cmd(&mut ib, 0x206, session_mc + 131_072);
     ib_send_cmd(&mut ib, 0x204, emb_mc + S5_IT_OFFSET);
     ib_send_cmd(&mut ib, 3, emb_mc + S5_FEEDBACK_OFFSET);
-    ib_send_cmd(&mut ib, 0x100, fb_base + S6_BITSTREAM_OFF);
-    ib_send_cmd(&mut ib, 2, fb_base + S6_TARGET_OFF);
+    ib_send_cmd(&mut ib, 0x100, fb_base + bitstream_off);
+    ib_send_cmd(&mut ib, 2, fb_base + target_off);
     ib.push(0x506);
     ib.push(1);
     state.fence_seq += 1;
@@ -2304,9 +2371,28 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
     // Read the NV12 target back dword-wise and unpack planes.
     let mut snap = Vec::with_capacity(dt_size as usize);
     for off in (0..dt_size as u64).step_by(4) {
-        snap.extend_from_slice(&vram_read32(bar5, S6_TARGET_OFF + off).to_le_bytes());
+        snap.extend_from_slice(&vram_read32(bar5, target_off + off).to_le_bytes());
     }
-    let untouched = snap.iter().filter(|&&byte| byte == 0xa5).count();
+    // Surface compare scan: how much of each plane firmware
+    // actually wrote, plus DPB head and full feedback, so a
+    // mismatch names the exact plane/step instead of guessing.
+    let untouched_y = snap[..chroma_off as usize]
+        .iter()
+        .filter(|&&byte| byte == 0xa5)
+        .count();
+    let untouched_uv = snap[chroma_off as usize..]
+        .iter()
+        .filter(|&&byte| byte == 0xa5)
+        .count();
+    let untouched = untouched_y + untouched_uv;
+    let mut dpb_untouched_head = 0usize;
+    for off in (0..65_536u64).step_by(4) {
+        dpb_untouched_head += vram_read32(bar5, dpb_off + off)
+            .to_le_bytes()
+            .iter()
+            .filter(|&&byte| byte == 0xa5)
+            .count();
+    }
     let (width, height) = (sps.width as usize, sps.height as usize);
     let mut y = Vec::with_capacity(width * height);
     for row in 0..height {
@@ -2323,10 +2409,19 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
         }
     }
     hw_log(format!(
-        "hw_h264 decoded=true width={} height={} pitch={pitch} create_polls={create_polls} decode_polls={decode_polls} untouched={untouched} feedback_status={:#x}\n",
+        "hw_h264 decoded=true width={} height={} coded={}x{} pitch={pitch} dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size} bsd_size={} sps_flags={sps_flags} pps_flags={pps_flags} avc5={:#x} avc6={:#x} create_polls={create_polls} decode_polls={decode_polls} untouched={untouched} untouched_y={untouched_y} untouched_uv={untouched_uv} dpb_untouched_head={dpb_untouched_head} first_y=[{:#04x},{:#04x},{:#04x},{:#04x}] feedback=[{:#x},{:#x},{:#x},{:#x}]\n",
         sps.width,
         sps.height,
-        vram_read32(bar5, S6_EMB_OFF + S5_FEEDBACK_OFFSET + 12),
+        sps.coded_width,
+        sps.coded_height,
+        decode[4],
+        avc_head[5],
+        avc_head[6],
+        snap[0], snap[1], snap[2], snap[3],
+        vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET),
+        vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 4),
+        vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 8),
+        vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 12),
     ));
     Some((sps.width, sps.height, y, u, v))
 }
