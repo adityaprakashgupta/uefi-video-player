@@ -1692,7 +1692,11 @@ fn play_video(
     let mut packet_index = 0usize;
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
-    while frame_queue.len() < 16 && packet_index < video_indices.len() {
+    // Prefill only a few frames: filling 16 before the clock
+    // starts was most of the 5-6 s black-screen start delay when
+    // every packet also carried GPU readback. The playback loop
+    // tops the queue up two packets at a time between frames.
+    while frame_queue.len() < 4 && packet_index < video_indices.len() {
         let packet = media.packets[video_indices[packet_index] as usize];
         decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue)?;
         packet_index += 1;
@@ -2185,7 +2189,13 @@ fn play_video(
                 continue 'playback;
             }
         }
-        while frame_queue.len() < 16 && packet_index < video_indices.len() {
+        // Top up at most two packets per presentation iteration.
+        // Filling to 16 unconditionally blocked the loop inside
+        // decode while audio ran on, so the picture froze on the
+        // first frame at 0 FPS even though controls still worked.
+        let mut fill_budget = 2;
+        while frame_queue.len() < 8 && packet_index < video_indices.len() && fill_budget > 0 {
+            fill_budget -= 1;
             let decode_t0 = rdtsc();
             let packet = media.packets[video_indices[packet_index] as usize];
             if let Err(error) = decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue) {

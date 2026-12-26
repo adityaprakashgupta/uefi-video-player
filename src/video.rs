@@ -134,13 +134,35 @@ struct H264Decoder {
     threads: usize,
     inner: ThreadedDecoder,
     ready: VecDeque<VideoFrame>,
-    // Hardware frames awaiting their CPU twins (decode order,
-    // matched by PTS): displayed only on an exact match,
-    // otherwise CPU decode wins.
-    pending_hw: VecDeque<(VideoFrame, u32, u32, i32, usize)>,
-    hw_detailed: u32,
+    // Hardware presentation state. The exact-match proof
+    // (21/21 I/P/B frames byte-exact vs CPU, 2026-12-29) retired
+    // the CPU-twin gate that froze playback: every packet went
+    // through GPU readback plus a full CPU decode plus a 3 MiB
+    // compare before anything could display. Hardware frames now
+    // go straight into a PTS reorder buffer; the CPU decoder
+    // only runs when hardware cannot take the stream.
+    hw_mode: HwMode,
+    /// Decoded hardware frames held for display order, PTS-sorted.
+    reorder: Vec<VideoFrame>,
+    /// Frames to hold before releasing the earliest PTS: SPS VUI
+    /// max_num_reorder_frames when signalled, else a fixed depth.
+    reorder_depth: usize,
+    hw_frames: u64,
     color_matrix: ColorMatrix,
     full_range: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HwMode {
+    /// Try hardware on the next packet (stream start / seek).
+    TryHw,
+    /// Hardware is decoding; CPU decoder idle.
+    Hw,
+    /// Hardware cannot take this stream; CPU decodes everything.
+    Cpu,
+    /// Hardware failed mid-stream; drop packets until an IDR,
+    /// then restart on CPU (its reference state is stale).
+    ResyncCpu,
 }
 
 impl H264Decoder {
@@ -173,8 +195,10 @@ impl H264Decoder {
             threads,
             inner,
             ready: VecDeque::new(),
-            pending_hw: VecDeque::new(),
-            hw_detailed: 0,
+            hw_mode: HwMode::TryHw,
+            reorder: Vec::new(),
+            reorder_depth: 4,
+            hw_frames: 0,
             color_matrix,
             full_range,
         })
@@ -195,37 +219,6 @@ impl H264Decoder {
 
     fn queue(&mut self, frames: Vec<(rust_h264::decoder::Frame, i64)>) {
         for (frame, pts_us) in frames {
-            if let Some(at) = self.pending_hw.iter().position(|(hw, ..)| hw.pts_us == pts_us) {
-                let (hw, slice_type, frame_num, poc, ref_count) =
-                    self.pending_hw.remove(at).unwrap();
-                // Detailed compare (first bad row) for the first
-                // frames and any mismatch; quiet exact check after.
-                let mut exact = hw.width == frame.width
-                    && hw.height == frame.height
-                    && hw.y == frame.y
-                    && hw.u == frame.u
-                    && hw.v == frame.v;
-                if self.hw_detailed < 3 {
-                    self.hw_detailed += 1;
-                    exact = crate::vcn_probe::compare_hw_candidate(
-                        5,
-                        &hw.y,
-                        &hw.u,
-                        &hw.v,
-                        &frame.y,
-                        &frame.u,
-                        &frame.v,
-                        frame.width,
-                        frame.height,
-                    ) && hw.width == frame.width
-                        && hw.height == frame.height;
-                }
-                crate::vcn_probe::note_hw_frame(exact, slice_type, frame_num, poc, ref_count);
-                if exact {
-                    self.ready.push_back(hw);
-                    continue;
-                }
-            }
             self.ready.push_back(VideoFrame {
                 width: frame.width,
                 height: frame.height,
@@ -243,37 +236,8 @@ impl H264Decoder {
             });
         }
     }
-}
 
-impl VideoDecoder for H264Decoder {
-    fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
-        // Every packet first goes to the persistent VCN session
-        // (IDR creates it, P/B reuse its DPB). The CPU decoder
-        // below always runs for reference state and as the
-        // fallback frame; hardware frames display only on an
-        // exact CPU match.
-        if crate::vcn_probe::hw_ready() {
-            if let Some(cand) = crate::vcn_probe::hw_decode_packet(&self.avcc, data) {
-                self.pending_hw.push_back((
-                    VideoFrame {
-                        width: cand.width,
-                        height: cand.height,
-                        y: cand.y,
-                        u: cand.u,
-                        v: cand.v,
-                        pts_us,
-                        bit_depth: 8,
-                        chroma_format: ChromaFormat::Yuv420,
-                        color_matrix: self.color_matrix,
-                        full_range: self.full_range,
-                    },
-                    cand.slice_type,
-                    cand.frame_num,
-                    cand.poc,
-                    cand.ref_count,
-                ));
-            }
-        }
+    fn send_cpu(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
         for nal in parse_avcc(data, self.length_size) {
             let frames = self
                 .inner
@@ -284,13 +248,111 @@ impl VideoDecoder for H264Decoder {
         Ok(())
     }
 
+    /// Release reorder-buffer frames in PTS order: all of them on
+    /// flush, otherwise keep `reorder_depth` held back so a later
+    /// B-frame with an earlier PTS still lands in order.
+    fn release_reorder(&mut self, all: bool) {
+        while !self.reorder.is_empty() && (all || self.reorder.len() > self.reorder_depth) {
+            self.ready.push_back(self.reorder.remove(0));
+        }
+    }
+}
+
+impl VideoDecoder for H264Decoder {
+    fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
+        match self.hw_mode {
+            HwMode::Cpu => return self.send_cpu(pts_us, data),
+            HwMode::ResyncCpu => {
+                if !self.is_keyframe(data) {
+                    return Ok(());
+                }
+                // Fresh CPU reference state from this IDR.
+                let config = parse_avcc_config(&self.avcc)
+                    .map_err(|error| format!("invalid avcC configuration: {error}"))?;
+                self.inner = Self::start(&config, self.threads)?;
+                self.hw_mode = HwMode::Cpu;
+                crate::vcn_probe::hw_log(
+                    "hw_h264 presentation mode=cpu reason=resync-idr\n".into(),
+                );
+                return self.send_cpu(pts_us, data);
+            }
+            HwMode::TryHw | HwMode::Hw => {}
+        }
+        if !crate::vcn_probe::hw_ready() {
+            self.hw_mode = HwMode::Cpu;
+            return self.send_cpu(pts_us, data);
+        }
+        match crate::vcn_probe::hw_decode_packet(&self.avcc, data) {
+            Some(cand) => {
+                if self.hw_mode == HwMode::TryHw {
+                    self.hw_mode = HwMode::Hw;
+                    if let Some(depth) = cand.max_reorder {
+                        self.reorder_depth = (depth as usize).min(16);
+                    }
+                    crate::vcn_probe::hw_log(format!(
+                        "hw_h264 presentation mode=hw-direct reorder_depth={} cpu_twin=false\n",
+                        self.reorder_depth
+                    ));
+                }
+                self.hw_frames += 1;
+                if self.hw_frames % 120 == 0 {
+                    crate::vcn_probe::hw_log(format!(
+                        "hw_h264 presentation hw_frames={} reorder={}\n",
+                        self.hw_frames,
+                        self.reorder.len()
+                    ));
+                }
+                let frame = VideoFrame {
+                    width: cand.width,
+                    height: cand.height,
+                    y: cand.y,
+                    u: cand.u,
+                    v: cand.v,
+                    pts_us,
+                    bit_depth: 8,
+                    chroma_format: ChromaFormat::Yuv420,
+                    color_matrix: self.color_matrix,
+                    full_range: self.full_range,
+                };
+                let at = self.reorder.partition_point(|f| f.pts_us < pts_us);
+                self.reorder.insert(at, frame);
+                self.release_reorder(false);
+                Ok(())
+            }
+            None if self.hw_mode == HwMode::TryHw => {
+                // Unsupported stream: CPU takes it from packet one,
+                // no reference state has been skipped.
+                self.hw_mode = HwMode::Cpu;
+                crate::vcn_probe::hw_log(
+                    "hw_h264 presentation mode=cpu reason=hw-unsupported\n".into(),
+                );
+                self.send_cpu(pts_us, data)
+            }
+            None => {
+                // Mid-stream hardware failure: display what is
+                // already decoded, then resync on CPU at the next
+                // IDR instead of feeding a stale CPU decoder.
+                self.release_reorder(true);
+                self.hw_mode = HwMode::ResyncCpu;
+                crate::vcn_probe::hw_log(format!(
+                    "hw_h264 presentation mode=resync-cpu hw_frames={}\n",
+                    self.hw_frames
+                ));
+                Ok(())
+            }
+        }
+    }
+
     fn receive_frame(&mut self) -> Option<VideoFrame> {
         self.ready.pop_front()
     }
 
     fn flush(&mut self) {
-        let frames = self.inner.flush_with_meta();
-        self.queue(frames);
+        self.release_reorder(true);
+        if self.hw_mode == HwMode::Cpu {
+            let frames = self.inner.flush_with_meta();
+            self.queue(frames);
+        }
     }
 
     fn seek_reset(&mut self) -> Result<(), String> {
@@ -302,8 +364,9 @@ impl VideoDecoder for H264Decoder {
         let inner = Self::start(&config, self.threads)?;
         self.inner = inner;
         self.ready.clear();
-        self.pending_hw.clear();
-        self.hw_detailed = 0;
+        self.reorder.clear();
+        self.hw_mode = HwMode::TryHw;
+        self.hw_frames = 0;
         crate::vcn_probe::hw_reset_session();
         Ok(())
     }

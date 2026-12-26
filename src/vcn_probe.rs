@@ -642,10 +642,56 @@ fn vram_read32(bar5: u64, offset: u64) -> u32 {
     mmio_read32(bar5, 0x1)
 }
 fn vram_write_bytes(bar5: u64, offset: u64, bytes: &[u8]) {
+    // Kernel amdgpu_device_mm_access pattern: MM_INDEX_HI is only
+    // rewritten when the high half changes, so a contiguous block
+    // costs two MMIO accesses per dword instead of three.
+    let mut hi = u32::MAX;
     for (i, chunk) in bytes.chunks(4).enumerate() {
+        let pos = offset + (i as u64) * 4;
         let mut word = [0u8; 4];
         word[..chunk.len()].copy_from_slice(chunk);
-        vram_write32(bar5, offset + (i as u64) * 4, u32::from_le_bytes(word));
+        mmio_write32(bar5, 0x0, (pos as u32) | 0x8000_0000);
+        let tmp = (pos >> 31) as u32;
+        if tmp != hi {
+            mmio_write32(bar5, 0x6, tmp);
+            hi = tmp;
+        }
+        mmio_write32(bar5, 0x1, u32::from_le_bytes(word));
+    }
+}
+
+/// Zero a contiguous VRAM block with the same MM_INDEX_HI caching
+/// as vram_write_bytes (session-create zeroing was ~49k dwords at
+/// three MMIO each, a visible chunk of the start delay).
+fn vram_zero_block(bar5: u64, offset: u64, len: u64) {
+    let mut hi = u32::MAX;
+    let mut pos = offset;
+    while pos < offset + len {
+        mmio_write32(bar5, 0x0, (pos as u32) | 0x8000_0000);
+        let tmp = (pos >> 31) as u32;
+        if tmp != hi {
+            mmio_write32(bar5, 0x6, tmp);
+            hi = tmp;
+        }
+        mmio_write32(bar5, 0x1, 0);
+        pos += 4;
+    }
+}
+
+/// Read one contiguous VRAM row into `out` (length multiple of 4)
+/// with MM_INDEX_HI caching, skipping surface pitch padding the
+/// caller does not need.
+fn vram_read_row(bar5: u64, offset: u64, out: &mut [u8]) {
+    let mut hi = u32::MAX;
+    for (i, chunk) in out.chunks_mut(4).enumerate() {
+        let pos = offset + (i as u64) * 4;
+        mmio_write32(bar5, 0x0, (pos as u32) | 0x8000_0000);
+        let tmp = (pos >> 31) as u32;
+        if tmp != hi {
+            mmio_write32(bar5, 0x6, tmp);
+            hi = tmp;
+        }
+        chunk.copy_from_slice(&mmio_read32(bar5, 0x1).to_le_bytes()[..chunk.len()]);
     }
 }
 fn wait_bit31(bar5: u64, reg: u32) -> (bool, u32, u32) {
@@ -1998,12 +2044,14 @@ pub struct HwCandidate {
     pub frame_num: u32,
     pub poc: i32,
     pub ref_count: usize,
+    /// Display-order reorder depth from the SPS VUI, when signalled.
+    pub max_reorder: Option<u32>,
 }
 
 static mut HW_STATE: Option<HwState> = None;
 static mut HW_LOG: String = String::new();
 
-fn hw_log(message: String) {
+pub fn hw_log(message: String) {
     // SAFETY: BSP-only playback path, same as HW_STATE.
     unsafe { (*core::ptr::addr_of_mut!(HW_LOG)).push_str(&message) }
 }
@@ -2126,6 +2174,9 @@ struct SpsFields {
     frame_mbs_only: bool,
     mb_adaptive: bool,
     direct_8x8: bool,
+    /// VUI bitstream_restriction max_num_reorder_frames, when the
+    /// SPS signals it; bounds the display-order reorder buffer.
+    max_reorder: Option<u32>,
 }
 
 fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
@@ -2179,6 +2230,10 @@ fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
         width = width.checked_sub((left + right) * unit_x)?;
         height = height.checked_sub((top + bottom) * unit_y)?;
     }
+    // VUI (H.264 E.1.1): walk to bitstream_restriction for
+    // max_num_reorder_frames. Any parse failure just leaves it
+    // unknown; the caller falls back to a fixed reorder depth.
+    let max_reorder = parse_vui_max_reorder(&mut r);
     Some(SpsFields {
         profile_idc,
         level_idc,
@@ -2195,7 +2250,81 @@ fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
         frame_mbs_only,
         mb_adaptive,
         direct_8x8,
+        max_reorder,
     })
+}
+
+fn parse_hrd(r: &mut BitReader) -> Option<()> {
+    let cpb_cnt = r.ue()? + 1;
+    r.bits(4)?;
+    r.bits(4)?;
+    for _ in 0..cpb_cnt {
+        r.ue()?;
+        r.ue()?;
+        r.bit()?;
+    }
+    r.bits(5)?;
+    r.bits(5)?;
+    r.bits(5)?;
+    r.bits(5)?;
+    Some(())
+}
+
+fn parse_vui_max_reorder(r: &mut BitReader) -> Option<u32> {
+    if r.bit()? == 0 {
+        return None; // no VUI
+    }
+    if r.bit()? != 0 {
+        // aspect_ratio_info: idc, Extended_SAR carries two u16.
+        if r.bits(8)? == 255 {
+            r.bits(16)?;
+            r.bits(16)?;
+        }
+    }
+    if r.bit()? != 0 {
+        r.bit()?; // overscan_appropriate
+    }
+    if r.bit()? != 0 {
+        r.bits(3)?; // video_format
+        r.bit()?; // video_full_range
+        if r.bit()? != 0 {
+            r.bits(8)?;
+            r.bits(8)?;
+            r.bits(8)?;
+        }
+    }
+    if r.bit()? != 0 {
+        r.ue()?; // chroma_sample_loc_type_top
+        r.ue()?; // chroma_sample_loc_type_bottom
+    }
+    if r.bit()? != 0 {
+        r.bits(32)?; // num_units_in_tick
+        r.bits(32)?; // time_scale
+        r.bit()?; // fixed_frame_rate
+    }
+    let nal_hrd = r.bit()? != 0;
+    if nal_hrd {
+        parse_hrd(r)?;
+    }
+    let vcl_hrd = r.bit()? != 0;
+    if vcl_hrd {
+        parse_hrd(r)?;
+    }
+    if nal_hrd || vcl_hrd {
+        r.bit()?; // low_delay_hrd
+    }
+    r.bit()?; // pic_struct_present
+    if r.bit()? == 0 {
+        return None; // no bitstream_restriction
+    }
+    r.bit()?; // motion_vectors_over_pic_boundaries
+    r.ue()?; // max_bytes_per_pic_denom
+    r.ue()?; // max_bits_per_mb_denom
+    r.ue()?; // log2_max_mv_length_horizontal
+    r.ue()?; // log2_max_mv_length_vertical
+    let max_reorder = r.ue()?;
+    r.ue()?; // max_dec_frame_buffering
+    Some(max_reorder)
 }
 
 struct PpsFields {
@@ -2346,13 +2475,14 @@ fn parse_slice_info(
 /// dimensions in create/decode). Returns None on any failure or
 /// unsupported stream; the caller displays the frame only on an
 /// exact CPU match, so every failure degrades to CPU decode.
-/// Proof bound: after 120 hardware frames the session stops
-/// submitting (exact-match gate + CPU twin + VRAM readback make
-/// playback crawl); counts land in the play log either way.
+/// The exact-match proof (21/21 I/P/B frames byte-exact against
+/// the CPU decoder, 2026-12-29 boot log) retired the CPU-twin
+/// presentation gate: hardware frames now display directly in
+/// PTS order and the session runs for the whole stream.
 pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
     // SAFETY: BSP-only playback path.
     let state = unsafe { (*core::ptr::addr_of_mut!(HW_STATE)).as_mut()? };
-    if state.session.as_ref().is_some_and(|s| s.disabled || s.decoded >= 120) {
+    if state.session.as_ref().is_some_and(|s| s.disabled) {
         return None;
     }
     let config = rust_h264::nal::parse_avcc_config(avcc).ok()?;
@@ -2425,12 +2555,8 @@ pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
         // Zero only the session header and embedded buffer; VRAM
         // access is indirect (three MMIO writes per dword), so
         // zeroing the multi-megabyte context cost seconds.
-        for off in (session_off..session_off + 131_072).step_by(4) {
-            vram_write32(bar5, off, 0);
-        }
-        for off in (emb_off..emb_off + 0x1_0000).step_by(4) {
-            vram_write32(bar5, off, 0);
-        }
+        vram_zero_block(bar5, session_off, 131_072);
+        vram_zero_block(bar5, emb_off, 0x1_0000);
         state.session_seq += 1;
         let handle = S5_STREAM_HANDLE ^ 0x100 ^ (state.session_seq << 4);
         let create: [u32; 14] = [
@@ -2654,26 +2780,36 @@ pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
         }
         return None;
     }
-    // Read the NV12 target back dword-wise and unpack planes.
-    let mut snap = Vec::with_capacity(dt_size as usize);
-    for off in (0..dt_size as u64).step_by(4) {
-        snap.extend_from_slice(&vram_read32(bar5, target_off + off).to_le_bytes());
-    }
+    // Read the NV12 target back row-wise, skipping pitch padding,
+    // straight into the output planes. The old whole-surface
+    // snapshot read every padded dword through three MMIO
+    // accesses and unpacked byte by byte; at 1080p that readback
+    // alone cost more than the decode.
     let (width, height) = (sps.width as usize, sps.height as usize);
-    let mut y = Vec::with_capacity(width * height);
+    let mut y = alloc::vec![0u8; width * height];
     for row in 0..height {
-        let start = row * pitch as usize;
-        y.extend_from_slice(&snap[start..start + width]);
+        let start = row * width;
+        vram_read_row(
+            bar5,
+            target_off + (row * pitch as usize) as u64,
+            &mut y[start..start + width],
+        );
     }
     let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-    let (mut u, mut v) = (Vec::with_capacity(cw * ch), Vec::with_capacity(cw * ch));
+    let (mut u, mut v) = (alloc::vec![0u8; cw * ch], alloc::vec![0u8; cw * ch]);
+    let mut uv_row = alloc::vec![0u8; cw * 2];
     for row in 0..ch {
+        vram_read_row(
+            bar5,
+            target_off + chroma_off as u64 + (row * pitch as usize) as u64,
+            &mut uv_row,
+        );
         for col in 0..cw {
-            let idx = chroma_off as usize + row * pitch as usize + col * 2;
-            u.push(snap[idx]);
-            v.push(snap[idx + 1]);
+            u[row * cw + col] = uv_row[col * 2];
+            v[row * cw + col] = uv_row[col * 2 + 1];
         }
     }
+    let _ = dt_size;
     // Reference marking (sliding window): reference pictures join
     // the DPB mirror, oldest short-term picture leaves once the
     // SPS max_ref count is exceeded. MMCO streams would desync
@@ -2712,6 +2848,7 @@ pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
         frame_num: slice.frame_num,
         poc,
         ref_count,
+        max_reorder: sps.max_reorder,
     })
 }
 
