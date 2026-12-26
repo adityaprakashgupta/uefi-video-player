@@ -1059,26 +1059,99 @@ struct Renderer {
     /// Last frame without OSD, snapshotted only while the OSD
     /// is visible so paused redraws/toggles restore cleanly.
     clean_pixels: Vec<BltPixel>,
+    /// clean_pixels holds the last frame without OSD.
+    clean_valid: bool,
     fb_base: *mut u8,
     fb_stride: usize,
     fb_bgr: Option<bool>,
     workers: mp::Workers,
     ticks_per_second: u64,
     convert_us: u64,
+    present_us: u64,
     blit_us: u64,
     gop_modes: String,
 }
 
 impl Renderer {
     /// How frames reach the screen, for the log and stats:
-    /// direct parallel framebuffer writes, or the firmware
-    /// Blt copy when the GOP mode has no framebuffer.
+    /// double-buffered convert+OSD composite in RAM with a
+    /// parallel present copy, or the firmware Blt copy when
+    /// the GOP mode has no framebuffer.
     fn present_mode(&self) -> &'static str {
         if self.fb_bgr.is_some() {
-            "direct-fb-parallel"
+            "double-buffer-parallel"
         } else {
             "gop-blit"
         }
+    }
+
+    /// Snapshot the clean backbuffer before OSD compositing.
+    /// Parallel band copy at 720p and up: a single-threaded
+    /// 8 MiB memcpy on every OSD-visible frame would itself
+    /// eat the frame slot the double buffer is saving.
+    fn snapshot_clean(&mut self) {
+        if self.clean_pixels.len() != self.pixels.len() {
+            self.clean_pixels = vec![BltPixel::new(0, 0, 0); self.pixels.len()];
+        }
+        if self.workers.count > 0 && self.target_width * self.target_height >= 1280 * 720 {
+            self.workers.present_copy(
+                self.pixels.as_ptr().cast::<u32>(),
+                self.clean_pixels.as_mut_ptr().cast::<u32>(),
+                self.target_width,
+                self.target_width,
+                self.target_width,
+                self.target_height,
+            );
+        } else {
+            self.clean_pixels.copy_from_slice(&self.pixels);
+        }
+        self.clean_valid = true;
+    }
+
+    /// Copy the composited backbuffer to the framebuffer.
+    /// No-op in BltOnly modes (the caller Blits instead).
+    fn present_backbuffer(&mut self) {
+        let Some(_bgr) = self.fb_bgr else { return };
+        if self.target_width == 0 || self.pixels.is_empty() {
+            return;
+        }
+        let t0 = rdtsc();
+        // SAFETY: fb_base/stride from GOP mode info; offset and
+        // target dims are within the screen by construction,
+        // and present_copy waits for every AP before returning.
+        let dst = unsafe {
+            self.fb_base
+                .add((self.offset_y * self.fb_stride + self.offset_x) * 4)
+                .cast::<u32>()
+        };
+        if self.workers.count > 0 && self.target_width * self.target_height >= 1280 * 720 {
+            self.workers.present_copy(
+                self.pixels.as_ptr().cast::<u32>(),
+                dst,
+                self.target_width,
+                self.fb_stride,
+                self.target_width,
+                self.target_height,
+            );
+        } else {
+            for row in 0..self.target_height {
+                // SAFETY: same rectangle contract as above.
+                unsafe {
+                    let src = core::slice::from_raw_parts(
+                        self.pixels.as_ptr().cast::<u32>().add(row * self.target_width),
+                        self.target_width,
+                    );
+                    let d = core::slice::from_raw_parts_mut(
+                        dst.add(row * self.fb_stride),
+                        self.target_width,
+                    );
+                    presentation::copy_row_pixels(src, d);
+                }
+            }
+        }
+        let t1 = rdtsc();
+        self.present_us +=
+            t1.saturating_sub(t0).saturating_mul(1_000_000) / self.ticks_per_second;
     }
 }
 
@@ -1110,18 +1183,21 @@ impl Renderer {
         }
         let mode_info = gop.current_mode_info();
         let (screen_width, screen_height) = mode_info.resolution();
-        // Direct framebuffer, merged convert+present: the GOP
-        // Blt copy measured ~20ms/frame at 1080p (firmware
-        // single-threaded RAM->framebuffer copy), which alone
-        // exceeds the 16.7ms slot of a 60fps stream and capped
-        // GPU-decoded playback near 35fps. Single-core direct
-        // writes measured ~31ms in v29, but that was one core
-        // serialising on uncacheable write latency; conversion
-        // now writes the framebuffer from every AP with
-        // non-temporal streaming stores, so the write latency
-        // parallelises and there is no intermediate pixel
-        // buffer or firmware copy at all. BltOnly/Bitmask
-        // modes have no framebuffer and keep the Blt path.
+        // Double-buffered presentation: convert and composite
+        // the OSD in a RAM backbuffer, then copy the complete
+        // frame to the framebuffer in parallel bands. The
+        // previous direct convert wrote the framebuffer first
+        // and drew the OSD over it afterwards, so every frame
+        // overwrote the overlay and redrew it single-threaded
+        // while scanout was running: the controls/stats
+        // flickered on every file. It was also slower at
+        // 60fps duty cycle (20-29ms/frame streaming-store
+        // convert at 1080p60 in the 2026-12-29 boot log, vs
+        // ~5ms for the same convert at 24fps), so presentation
+        // now converts into cacheable RAM and presents with
+        // regular stores in ~8 contiguous bands. BltOnly/
+        // Bitmask modes have no framebuffer and keep the
+        // firmware Blt of the same backbuffer.
         const DIRECT_FRAMEBUFFER: bool = true;
         let (fb_base, fb_stride, fb_bgr) = match mode_info.pixel_format() {
             _ if !DIRECT_FRAMEBUFFER => (core::ptr::null_mut(), screen_width, None),
@@ -1158,12 +1234,14 @@ impl Renderer {
             columns: Vec::new(),
             pixels: Vec::new(),
             clean_pixels: Vec::new(),
+            clean_valid: false,
             fb_base,
             fb_stride,
             fb_bgr,
             workers,
             ticks_per_second,
             convert_us: 0,
+            present_us: 0,
             blit_us: 0,
             gop_modes,
         })
@@ -1211,24 +1289,18 @@ impl Renderer {
                 .collect();
             self.pixels = vec![BltPixel::new(0, 0, 0); self.target_width * self.target_height];
             self.clean_pixels.clear();
+            self.clean_valid = false;
         }
         let chroma_width = frame.chroma_width() as usize;
         let chroma_height = frame.chroma_height() as usize;
         let t0 = rdtsc();
-        let (dest, dest_stride, bgr) = match self.fb_bgr {
-            Some(bgr) => (
-                // SAFETY: fb_base/stride from GOP mode info; offset and
-                // target dims are within the screen by construction.
-                unsafe {
-                    self.fb_base
-                        .add((self.offset_y * self.fb_stride + self.offset_x) * 4)
-                        .cast::<u32>()
-                },
-                self.fb_stride,
-                bgr,
-            ),
-            None => (self.pixels.as_mut_ptr().cast::<u32>(), self.target_width, true),
-        };
+        // Convert into the RAM backbuffer in the framebuffer's
+        // channel order (BGR for the firmware Blt path), so the
+        // OSD composites over a complete frame in RAM and the
+        // present copy is a raw pixel move.
+        let dest = self.pixels.as_mut_ptr().cast::<u32>();
+        let dest_stride = self.target_width;
+        let bgr = self.fb_bgr.unwrap_or(true);
         let job = mp::Job {
             y: frame.y.as_ptr(),
             u: frame.u.as_ptr(),
@@ -1237,7 +1309,8 @@ impl Renderer {
             pixels: dest,
             dest_stride,
             bgr,
-            stream_dest: self.fb_bgr.is_some(),
+            stream_dest: false,
+            chunk_rows: 64,
             source_w: source_width,
             source_h: source_height,
             chroma_w: chroma_width,
@@ -1256,13 +1329,10 @@ impl Renderer {
             color_matrix: frame.color_matrix,
             full_range: frame.full_range,
         };
-        // Parallel only for direct framebuffer writes at
-        // 720p and up: uncacheable write latency is what
-        // parallelises. Conversion into a RAM buffer measured
-        // slower parallel in v28, and small frames do not
-        // amortise waking every AP, so those stay on the BSP.
-        if self.fb_bgr.is_some()
-            && self.workers.count > 0
+        // Parallel conversion at 720p and up in 64-row bands;
+        // small frames do not amortise waking every AP, so
+        // those stay on the BSP.
+        if self.workers.count > 0
             && self.target_width * self.target_height >= 1280 * 720
         {
             self.workers.run(&job);
@@ -1271,36 +1341,24 @@ impl Renderer {
         }
         let t1 = rdtsc();
         self.convert_us += t1.saturating_sub(t0).saturating_mul(1_000_000) / self.ticks_per_second;
-        if let Some(bgr) = self.fb_bgr {
-            // Conversion already wrote the framebuffer; no Blt
-            // copy. The OSD, when visible, is drawn straight
-            // into the framebuffer over the fresh frame, so
-            // stats/progress cost no extra copy either.
-            if let Some(osd) = osd {
-                if osd.visible() {
-                    // SAFETY: dest/stride/target dims are the
-                    // framebuffer rectangle validated above.
-                    let fb = unsafe {
-                        core::slice::from_raw_parts_mut(
-                            dest.cast::<BltPixel>(),
-                            (self.target_height - 1) * self.fb_stride + self.target_width,
-                        )
-                    };
-                    draw_osd(fb, self.target_width, self.target_height, self.fb_stride, bgr, osd);
-                }
-            }
-            return Ok(());
-        }
+        // Composite the OSD into the backbuffer before anything
+        // reaches the screen: the framebuffer only ever sees
+        // complete frames, so the overlay cannot flicker.
+        // Snapshot the clean frame first (OSD-visible frames
+        // only) so a paused toggle restores it exactly.
         if let Some(osd) = osd {
             if osd.visible() {
-                // Snapshot the clean frame (OSD-visible frames
-                // only) so a paused toggle can restore it.
-                if self.clean_pixels.len() != self.pixels.len() {
-                    self.clean_pixels = vec![BltPixel::new(0, 0, 0); self.pixels.len()];
-                }
-                self.clean_pixels.copy_from_slice(&self.pixels);
-                draw_osd(&mut self.pixels, self.target_width, self.target_height, self.target_width, true, osd);
+                self.snapshot_clean();
+                draw_osd(&mut self.pixels, self.target_width, self.target_height, self.target_width, bgr, osd);
+            } else {
+                self.clean_valid = false;
             }
+        } else {
+            self.clean_valid = false;
+        }
+        if self.fb_bgr.is_some() {
+            self.present_backbuffer();
+            return Ok(());
         }
         let result = self
             .gop
@@ -1503,36 +1561,29 @@ impl Renderer {
         if self.target_width == 0 || self.pixels.is_empty() {
             return;
         }
-        if let Some(bgr) = self.fb_bgr {
-            // Direct framebuffer: draw over the frozen frame
-            // in place. There is no clean snapshot to restore
-            // (reading the framebuffer back is the slow path
-            // this design avoids), so toggling a panel off
-            // while paused leaves it until the next frame
-            // renders over it; during playback every frame is
-            // converted fresh under the OSD anyway.
-            if osd.visible() {
-                // SAFETY: fb_base/stride from GOP mode info;
-                // offset and target dims are within the screen.
-                let fb = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        self.fb_base
-                            .add((self.offset_y * self.fb_stride + self.offset_x) * 4)
-                            .cast::<BltPixel>(),
-                        (self.target_height - 1) * self.fb_stride + self.target_width,
-                    )
-                };
-                draw_osd(fb, self.target_width, self.target_height, self.fb_stride, bgr, osd);
+        // Restore the clean frame in the backbuffer, composite
+        // the OSD there, then present the complete frame. The
+        // old direct path drew over the frozen framebuffer in
+        // place with no clean snapshot, so toggling a panel
+        // off while paused left it on screen and every stats
+        // refresh visibly redrew over scanout.
+        if !self.clean_valid || self.clean_pixels.len() != self.pixels.len() {
+            // Backbuffer currently holds a clean frame (no OSD
+            // was composited into it); snapshot it now.
+            if self.clean_pixels.len() != self.pixels.len() {
+                self.clean_pixels = vec![BltPixel::new(0, 0, 0); self.pixels.len()];
             }
-            return;
+            self.clean_pixels.copy_from_slice(&self.pixels);
+            self.clean_valid = true;
         }
-        if self.clean_pixels.len() == self.pixels.len() {
-            self.pixels.copy_from_slice(&self.clean_pixels);
-        } else {
-            self.clean_pixels.clone_from(&self.pixels);
-        }
+        self.pixels.copy_from_slice(&self.clean_pixels);
         if osd.visible() {
-            draw_osd(&mut self.pixels, self.target_width, self.target_height, self.target_width, true, osd);
+            let bgr = self.fb_bgr.unwrap_or(true);
+            draw_osd(&mut self.pixels, self.target_width, self.target_height, self.target_width, bgr, osd);
+        }
+        if self.fb_bgr.is_some() {
+            self.present_backbuffer();
+            return;
         }
         let _ = self.gop.blt(BltOp::BufferToVideo {
             buffer: &self.pixels,
@@ -2157,7 +2208,7 @@ fn play_video(
                 display_fps_x10 / 10, display_fps_x10 % 10, rendered, skipped,
                 video_kbps,
                 frame_queue.len(), audio_ahead_s_x10 / 10, audio_ahead_s_x10 % 10,
-                decode_us / frames_done, renderer.convert_us / frames_rendered, renderer.blit_us / frames_rendered, renderer.present_mode(),
+                decode_us / frames_done, (renderer.convert_us + renderer.present_us) / frames_rendered, renderer.blit_us / frames_rendered, renderer.present_mode(),
                 renderer.workers.total_cores, renderer.workers.count,
                 arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations,
                 media.packets.len(), index_is_done(indexer),
@@ -2378,10 +2429,10 @@ fn play_video(
             if now >= next_log_us {
                 let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
-                    decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000,
+                    decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.blit_us / 1000,
                     arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch, media.packets.len(), index_is_done(indexer)
                 );
                 if append_audio_log(source, &line).is_none() {
@@ -2401,11 +2452,11 @@ fn play_video(
         let _ = append_audio_log(
             source,
             &format!(
-                "{outcome} elapsed_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={}\n",
+                "{outcome} elapsed_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} blit_ms={}\n",
                 clock.elapsed_us() / 1000,
                 max_late_us / 1000,
                 renderer.workers.total_cores, renderer.workers.count,
-                decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000
+                decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.blit_us / 1000
             ),
         );
     }

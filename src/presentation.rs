@@ -159,6 +159,36 @@ pub fn convert_row_420_8bit(
     convert_row_420_8bit_impl(converter, y_row, u_row, v_row, out, bgr, false);
 }
 
+/// Copy one row of packed pixels with regular SSE stores.
+/// The present copy from the RAM backbuffer to the GOP
+/// framebuffer uses these instead of non-temporal streaming
+/// stores: on this firmware the framebuffer mapping makes
+/// MOVNTDQ serialise (direct streaming convert measured
+/// 20-29ms/frame at 1080p60 while the same convert into RAM
+/// plus a regular-store copy stays inside the frame slot),
+/// and regular stores let write-combining burst full lines.
+pub fn copy_row_pixels(src: &[u32], dst: &mut [u32]) {
+    let width = src.len().min(dst.len());
+    let mut x = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is x86-64 baseline; loads/stores stay
+        // inside the checked width.
+        unsafe {
+            use core::arch::x86_64::*;
+            while x + 4 <= width {
+                let v = _mm_loadu_si128(src.as_ptr().add(x).cast::<__m128i>());
+                _mm_storeu_si128(dst.as_mut_ptr().add(x).cast::<__m128i>(), v);
+                x += 4;
+            }
+        }
+    }
+    while x < width {
+        dst[x] = src[x];
+        x += 1;
+    }
+}
+
 /// Same conversion, but the packed pixels go out with
 /// non-temporal streaming stores. For a GOP framebuffer mapped
 /// uncacheable, regular stores serialise on device-memory write

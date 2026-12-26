@@ -1,7 +1,8 @@
 #[path = "../../../src/presentation.rs"]
 mod presentation;
 use presentation::{
-    convert_row_420_8bit, convert_row_420_8bit_stream, scale, should_skip, ColorConverter,
+    convert_row_420_8bit, convert_row_420_8bit_stream, copy_row_pixels, scale, should_skip,
+    ColorConverter,
     ColorMatrix,
 };
 
@@ -201,4 +202,19 @@ fn convert_row_420_8bit_stream_matches_regular() {
         convert_row_420_8bit_stream(&converter, &y, &u, &v, &mut offset[1..], bgr);
         assert_eq!(&offset[1..], &regular[..], "offset bgr={bgr}");
     }
+}
+
+#[test]
+fn copy_row_pixels_copies_exactly_including_tail() {
+    for width in [0usize, 1, 3, 4, 5, 17, 1920] {
+        let src: Vec<u32> = (0..width as u32).map(|i| i.wrapping_mul(2654435761)).collect();
+        let mut dst = vec![0xdeadbeefu32; width];
+        copy_row_pixels(&src, &mut dst);
+        assert_eq!(dst, src, "width {width}");
+    }
+    // Shorter destination copies only what fits.
+    let src = [1u32, 2, 3, 4, 5];
+    let mut dst = [0u32; 3];
+    copy_row_pixels(&src, &mut dst);
+    assert_eq!(dst, [1, 2, 3]);
 }
