@@ -743,7 +743,11 @@ impl Mpeg4Decoder {
     fn new(config: Vec<u8>) -> Result<Self, String> {
         let mut decoder = Self {
             config,
-            inner: oxideav_mpeg4video::Mpeg4VideoDecoder::new(),
+            inner: oxideav_mpeg4video::Mpeg4VideoDecoder::with_options(
+                oxideav_mpeg4video::DecodeOptions::spec().with_inverse_transform(
+                    oxideav_mpeg4video::InverseTransformSelection::VariantRc,
+                ),
+            ),
             ready: VecDeque::new(),
         };
         decoder.feed_config()?;
@@ -822,7 +826,11 @@ impl VideoDecoder for Mpeg4Decoder {
     }
 
     fn seek_reset(&mut self) -> Result<(), String> {
-        let inner = oxideav_mpeg4video::Mpeg4VideoDecoder::new();
+        let inner = oxideav_mpeg4video::Mpeg4VideoDecoder::with_options(
+            oxideav_mpeg4video::DecodeOptions::spec().with_inverse_transform(
+                oxideav_mpeg4video::InverseTransformSelection::VariantRc,
+            ),
+        );
         self.inner = inner;
         self.ready.clear();
         self.feed_config()
