@@ -1228,6 +1228,48 @@ fn ib_send_cmd(ib: &mut Vec<u32>, cmd: u32, addr: u64) {
     ib.push(cmd << 1);
 }
 
+/// Kernel job form (amdgpu_ib.c amdgpu_ib_schedule): insert_start,
+/// emit_ib, emit_fence, insert_end. The Mesa GPCOM writes live in
+/// the IB, fetched by the VCPU through IB_VMID/IB_BAR/IB_SIZE
+/// (vcn_v2_0_dec_ring_emit_ib internal offsets 0x1e1/0x5a7/0x5a6/
+/// 0x1e2, VMID 0), padded to 16 dwords with NO_OP pairs like the
+/// libdrm vcn test IBs. The earlier IB create failure predates the
+/// ring fetch-alignment fix, so IB fetch was never actually
+/// disproven; inline ring packets are the untested deviation from
+/// every Linux driver path (Mesa, libdrm, kernel ring test).
+#[allow(clippy::too_many_arguments)]
+fn submit_ib_job(
+    bar5: u64,
+    doorbell_bar: u64,
+    b: u32,
+    fb_base: u64,
+    ring_dw: u32,
+    payload: &[u32],
+    fence_val: u32,
+    sink: &mut dyn FnMut(&str),
+) -> (bool, u32, u32) {
+    let mut ib: Vec<u32> = payload.to_vec();
+    while ib.len() % 16 != 0 {
+        ib.push(0x53f);
+        ib.push(0);
+    }
+    for (i, v) in ib.iter().enumerate() {
+        vram_write32(bar5, S5_IB_OFF + (i as u64) * 4, *v);
+    }
+    let ib_mc = fb_base + S5_IB_OFF;
+    sink(&format!(
+        "vcn-probe stage5 ib-submit ib_mc={ib_mc:#x} ib_dw={} fence_val={fence_val:#x}\n",
+        ib.len()
+    ));
+    let emit_ib: [u32; 8] = [
+        0x1e1, 0,
+        0x5a7, ib_mc as u32,
+        0x5a6, (ib_mc >> 32) as u32,
+        0x1e2, ib.len() as u32,
+    ];
+    submit_ring_job(bar5, doorbell_bar, b, fb_base, ring_dw, &emit_ib, fence_val, sink)
+}
+
 fn stage5_log(
     bar5: u64,
     doorbell_bar: u64,
@@ -1286,20 +1328,22 @@ fn stage5_log(
     if !probe_ok {
         return;
     }
-    // Frame, DPB and feedback stayed untouched with MMHub fault
-    // status zero, so translation is not faulting and the decode
-    // message itself is being ignored. Re-audit against Mesa
-    // ac_vcn_dec.c build_avc_msg/vcn_build_decode_cmd found the
-    // earlier zero-flags change was wrong: send_cmd accumulates
-    // decode_buffer_flags even on the VCN_DEC path and the decode
-    // message carries msg|dpb|bitstream|target|feedback|it|context
-    // = 0xa1f. Mesa also sends bsd_size exact (not 128-aligned),
-    // leaves db/dt field modes and dt bottom offsets zero, keeps
-    // the AVC scaling lists zero (they go in the IT table only),
-    // and leaves status_report_feedback_number zero. Variant 0 is
-    // that Mesa-exact message with a 4-byte start code slice; the
-    // rest isolate one slice-data/flags suspect each, one fresh
-    // session per variant, all in one boot.
+    // Embedded-buffer audit against Mesa ac_vcn_dec.c/h exact:
+    // header 40 + codec index 16, decode at 56 (188 bytes), AVC at
+    // 244 (1124 bytes), total 1368; get_embedded_size puts IT at
+    // align(256+188+116+64+164+1124,256)=2048 and feedback at
+    // align(2048+224,256)=2304. All already exact, and every
+    // inline variant still left frame/DPB/feedback untouched with
+    // MMHub fault zero. The remaining deviation from Linux is the
+    // submission form itself: Mesa/libdrm/kernel all execute the
+    // GPCOM writes from an IB (emit_ib), never inline in the ring.
+    // The old IB failure predates the ring alignment fix. Variants
+    // (fresh session each, one boot): 0 IB + radeonsi bsd_size
+    // align128 (si_video_dec.c decode_cmd_init), 1 inline control,
+    // 2 IB + status_report_feedback_number=1 (libdrm
+    // vcn_dec_decode_msg header), 3 IB + bsd_size exact,
+    // 4 IB + libdrm decode fields (db_* and flags zero),
+    // 5 IB + 256-aligned dt pitch (libdrm surface pitch).
     for variant in 0..6u32 {
         for off in (S5_BASE_OFF..S5_FENCE_OFF + 0x1000).step_by(4) {
             vram_write32(bar5, off, 0);
@@ -1310,12 +1354,8 @@ fn stage5_log(
         for off in (S5_DPB_OFF..S5_DPB_OFF + 0x6000).step_by(4) {
             vram_write32(bar5, off, 0xa5a5_a5a5);
         }
-        let bitstream: &[u8] = match variant {
-            2 => &slice[1..], // 3-byte start code, like libdrm
-            3 => &slice[4..], // raw NAL, no start code
-            4 => TEST_STREAM, // full access unit
-            _ => slice,
-        };
+        let bitstream: &[u8] = slice;
+        let use_ib = variant != 1;
         vram_write_bytes(bar5, S5_BITSTREAM_OFF, bitstream);
         for off in (S5_EMB_OFF + S5_IT_OFFSET..S5_EMB_OFF + S5_IT_OFFSET + 224).step_by(4) {
             vram_write32(bar5, off, 0x1010_1010);
@@ -1332,23 +1372,25 @@ fn stage5_log(
         let mut ib = Vec::new();
         ib_send_cmd(&mut ib, 5, session_mc);
         ib_send_cmd(&mut ib, 0, emb_mc);
-        let (ok, polls, next_dw) = submit_ring_job(
-            bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a60 + variant, sink,
-        );
+        let (ok, polls, next_dw) = if use_ib {
+            submit_ib_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a60 + variant, sink)
+        } else {
+            submit_ring_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a60 + variant, sink)
+        };
         ring_dw = next_dw;
         log_line!(
-            "vcn-probe stage5 variant={variant} create fence_ok={ok} polls={polls} session=[{:#x},{:#x}]\n",
+            "vcn-probe stage5 variant={variant} create fence_ok={ok} polls={polls} use_ib={use_ib} session=[{:#x},{:#x}]\n",
             vram_read32(bar5, S5_SESSION_OFF),
             vram_read32(bar5, S5_SESSION_OFF + 4),
         );
         if !ok {
-            return;
+            continue;
         }
         for off in (S5_EMB_OFF..S5_EMB_OFF + 1408).step_by(4) {
             vram_write32(bar5, off, 0);
         }
         let header: [u32; 14] = [
-            40, 1368, 2, 1, handle, 0,
+            40, 1368, 2, 1, handle, if variant == 2 { 1 } else { 0 },
             2, 56, 188, 0,
             6, 244, 1124, 0,
         ];
@@ -1359,26 +1401,36 @@ fn stage5_log(
         decode[0] = 7;
         decode[2] = 128;
         decode[3] = 128;
-        // bsd_size exact like Mesa; variant 1 isolates the old
-        // 128-aligned size.
-        decode[4] = if variant == 1 {
-            (bitstream.len() as u32 + 127) & !127
-        } else {
+        // radeonsi decode_cmd_init aligns bitstream_size to 128 and
+        // zero-pads; variant 3 isolates exact size.
+        decode[4] = if variant == 3 {
             bitstream.len() as u32
+        } else {
+            (bitstream.len() as u32 + 127) & !127
         };
         decode[5] = 417_792;
         decode[6] = 24_576;
         decode[9] = 208_896;
         decode[10] = 131_072;
         // decode_buffer_flags: msg|dpb|bitstream|target|feedback|
-        // it_scaling|context. Variant 5 is the zero-flags control.
-        decode[17] = if variant == 5 { 0 } else { 0xa1f };
-        decode[18] = 128;
-        decode[19] = 128;
-        decode[25] = 128;
-        decode[26] = 64;
-        decode[36] = 16_384;
-        decode[41] = 64;
+        // it_scaling|context = 0xa1f (Mesa send_cmd accumulation).
+        // Variant 4 uses the libdrm message fields: flags and db_*
+        // all zero.
+        decode[17] = if variant == 4 { 0 } else { 0xa1f };
+        if variant != 4 {
+            decode[18] = 128; // db_pitch
+            decode[19] = 128; // db_aligned_height
+            decode[41] = 64; // db_pitch_uv
+        }
+        if variant == 5 {
+            decode[25] = 256; // dt_pitch, 256-aligned surface
+            decode[26] = 128; // dt_uv_pitch
+            decode[36] = 256 * 128; // dt_chroma_top_offset
+        } else {
+            decode[25] = 128;
+            decode[26] = 64;
+            decode[36] = 16_384;
+        }
         for (i, v) in decode.iter().enumerate() {
             vram_write32(bar5, S5_EMB_OFF + 56 + (i as u64) * 4, *v);
         }
@@ -1428,9 +1480,11 @@ fn stage5_log(
         ib_send_cmd(&mut ib, 2, fb_base + S5_TARGET_OFF);
         ib.push(0x506);
         ib.push(1);
-        let (ok, polls, next_dw) = submit_ring_job(
-            bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a70 + variant, sink,
-        );
+        let (ok, polls, next_dw) = if use_ib {
+            submit_ib_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a70 + variant, sink)
+        } else {
+            submit_ring_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a70 + variant, sink)
+        };
         ring_dw = next_dw;
         let mut untouched = 0u32;
         for i in 0..16_384u64 {
@@ -1469,7 +1523,7 @@ fn stage5_log(
             );
         }
         if !ok {
-            return;
+            continue;
         }
         if untouched < 16_384 {
             let frame = cpu_frame.as_ref().unwrap();
