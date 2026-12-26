@@ -1286,17 +1286,20 @@ fn stage5_log(
     if !probe_ok {
         return;
     }
-    // Feedback stayed at the dummy header (44,44,0,...) and the
-    // frame was untouched: 0x2c is header_size/total_size we wrote,
-    // not a firmware error code, and feedback status/errorBits
-    // (dwords 4/6) stayed zero, so firmware never reported the
-    // decode. Audit against Mesa ac_vcn_dec.c and the libdrm VCN
-    // test found decode_buffer_flags must be zero on the VCN_DEC
-    // path: Mesa send_cmd returns early without setting the flags
-    // for AMD_IP_VCN_DEC, and the libdrm decode message has zero
-    // there; we sent 0xa1f. Try that first, then cumulative
-    // libdrm-style differences, one fresh session per variant, all
-    // in one boot so each restart tests every remaining suspect.
+    // Frame, DPB and feedback stayed untouched with MMHub fault
+    // status zero, so translation is not faulting and the decode
+    // message itself is being ignored. Re-audit against Mesa
+    // ac_vcn_dec.c build_avc_msg/vcn_build_decode_cmd found the
+    // earlier zero-flags change was wrong: send_cmd accumulates
+    // decode_buffer_flags even on the VCN_DEC path and the decode
+    // message carries msg|dpb|bitstream|target|feedback|it|context
+    // = 0xa1f. Mesa also sends bsd_size exact (not 128-aligned),
+    // leaves db/dt field modes and dt bottom offsets zero, keeps
+    // the AVC scaling lists zero (they go in the IT table only),
+    // and leaves status_report_feedback_number zero. Variant 0 is
+    // that Mesa-exact message with a 4-byte start code slice; the
+    // rest isolate one slice-data/flags suspect each, one fresh
+    // session per variant, all in one boot.
     for variant in 0..6u32 {
         for off in (S5_BASE_OFF..S5_FENCE_OFF + 0x1000).step_by(4) {
             vram_write32(bar5, off, 0);
@@ -1344,9 +1347,8 @@ fn stage5_log(
         for off in (S5_EMB_OFF..S5_EMB_OFF + 1408).step_by(4) {
             vram_write32(bar5, off, 0);
         }
-        let status_report = if variant >= 1 { 1 } else { 0 };
         let header: [u32; 14] = [
-            40, 1368, 2, 1, handle, status_report,
+            40, 1368, 2, 1, handle, 0,
             2, 56, 188, 0,
             6, 244, 1124, 0,
         ];
@@ -1357,35 +1359,26 @@ fn stage5_log(
         decode[0] = 7;
         decode[2] = 128;
         decode[3] = 128;
-        decode[4] = (bitstream.len() as u32 + 127) & !127;
+        // bsd_size exact like Mesa; variant 1 isolates the old
+        // 128-aligned size.
+        decode[4] = if variant == 1 {
+            (bitstream.len() as u32 + 127) & !127
+        } else {
+            bitstream.len() as u32
+        };
         decode[5] = 417_792;
         decode[6] = 24_576;
         decode[9] = 208_896;
         decode[10] = 131_072;
-        // decode[17] decode_buffer_flags stays zero (see above).
+        // decode_buffer_flags: msg|dpb|bitstream|target|feedback|
+        // it_scaling|context. Variant 5 is the zero-flags control.
+        decode[17] = if variant == 5 { 0 } else { 0xa1f };
         decode[18] = 128;
         decode[19] = 128;
         decode[25] = 128;
         decode[26] = 64;
         decode[36] = 16_384;
         decode[41] = 64;
-        if variant >= 1 {
-            // libdrm-style field modes and plane bottom offsets.
-            decode[23] = 1; // db_field_mode
-            decode[30] = 1; // dt_field_mode
-            decode[35] = 8_192; // dt_luma_bottom_offset
-            decode[37] = 24_576; // dt_chroma_bottom_offset
-            decode[38] = 16_384; // dt_chromaV_top_offset
-            decode[39] = 24_576; // dt_chromaV_bottom_offset
-        }
-        if variant >= 5 {
-            // libdrm leaves the DPB geometry fields zero and uses
-            // the full-width chroma pitch.
-            decode[18] = 0;
-            decode[19] = 0;
-            decode[41] = 0;
-            decode[26] = 128;
-        }
         for (i, v) in decode.iter().enumerate() {
             vram_write32(bar5, S5_EMB_OFF + 56 + (i as u64) * 4, *v);
         }
@@ -1404,23 +1397,26 @@ fn stage5_log(
         for (i, v) in avc_head.iter().enumerate() {
             vram_write32(bar5, avc_off + (i as u64) * 4, *v);
         }
-        if variant >= 1 {
-            // Flat scaling lists inside the AVC message as well as
-            // the IT table, like the libdrm message.
-            for off in (avc_off + 36..avc_off + 260).step_by(4) {
-                vram_write32(bar5, off, 0x1010_1010);
-            }
-            // used_for_reference_flags is the last dword of the
-            // 1124-byte AVC message.
-            vram_write32(bar5, avc_off + 1120, 1);
-        }
+        // Mesa leaves the AVC scaling lists zero; the flat lists
+        // live in the IT scaling table only. The IDR is used for
+        // reference, so used_for_reference_flags (last dword of
+        // the 1124-byte AVC message) carries bit 0.
+        vram_write32(bar5, avc_off + 1120, 1);
         vram_write32(bar5, avc_off + 464, 0);
         for i in 0..4 {
             vram_write32(bar5, avc_off + 472 + i * 4, 0xffff_ffff);
         }
         vram_write32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET, 44);
         vram_write32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 4, 44);
-        vram_write32(bar5, S5_EMB_OFF + S5_FEEDBACK_OFFSET + 12, status_report);
+        // Slice-data evidence: first bitstream dwords and the exact
+        // decode params firmware will read, read back from VRAM.
+        log_line!(
+            "vcn-probe stage5 variant={variant} params bsd_size={} flags={:#x} bs_first=[{:#010x},{:#010x}] avc_head=[{},{},{},{}]\n",
+            decode[4], decode[17],
+            vram_read32(bar5, S5_BITSTREAM_OFF),
+            vram_read32(bar5, S5_BITSTREAM_OFF + 4),
+            avc_head[0], avc_head[1], avc_head[2], avc_head[3],
+        );
         let mut ib = Vec::new();
         ib_send_cmd(&mut ib, 5, session_mc);
         ib_send_cmd(&mut ib, 0, emb_mc);
