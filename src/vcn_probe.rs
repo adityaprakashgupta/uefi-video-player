@@ -1526,6 +1526,18 @@ fn stage5_log(
             continue;
         }
         if untouched < 16_384 {
+            // Layout evidence: untouched bytes per 128-byte row over
+            // the whole target allocation, so a pitched/tiled write
+            // pattern is visible instead of only the first plane.
+            let mut rows = [0u32; 24];
+            for (r, row) in rows.iter_mut().enumerate() {
+                for i in 0..128u64 {
+                    if vram_read_byte(bar5, S5_TARGET_OFF + (r as u64) * 128 + i) == 0xa5 {
+                        *row += 1;
+                    }
+                }
+            }
+            log_line!("vcn-probe stage5 variant={variant} target_rows_untouched={rows:?}\n");
             let frame = cpu_frame.as_ref().unwrap();
             let mut gpu_hash = 0xcbf2_9ce4_8422_2325u64;
             let (mut y_match, mut uv_match) = (0u32, 0u32);
@@ -1550,7 +1562,9 @@ fn stage5_log(
                 "vcn-probe stage5 result variant={variant} gpu_hash={gpu_hash:#018x} cpu_hash={cpu_hash:#018x} hash_match={} y_match={y_match}/16384 uv_match={uv_match}/8192 untouched_y={untouched}\n",
                 gpu_hash == cpu_hash,
             );
-            return;
+            if gpu_hash == cpu_hash {
+                return;
+            }
         }
     }
 }
