@@ -205,7 +205,7 @@ impl H264Decoder {
                     && hw.y == frame.y
                     && hw.u == frame.u
                     && hw.v == frame.v;
-                if self.hw_detailed < 3 || !exact {
+                if self.hw_detailed < 3 {
                     self.hw_detailed += 1;
                     exact = crate::vcn_probe::compare_hw_candidate(
                         5,

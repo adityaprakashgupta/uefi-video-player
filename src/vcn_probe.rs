@@ -2071,8 +2071,8 @@ pub fn note_hw_frame(exact: bool, slice_type: u32, frame_num: u32, poc: i32, ref
 // and hardware context from the frame geometry (ac_vcn_dec.c
 // ac_vcn_dec_dpb_size / calc_ctx_size_avc), so a 1080p session
 // needs megabytes, not the stage-5 test's fixed small buffers.
-const S6_BASE_OFF: u64 = 490 << 20;
-const S6_LIMIT_OFF: u64 = 504 << 20;
+const S6_BASE_OFF: u64 = 448 << 20;
+const S6_LIMIT_OFF: u64 = 480 << 20;
 const S6_MAX_BITSTREAM: usize = 0x4_0000;
 
 struct BitReader<'a> {
@@ -2387,14 +2387,19 @@ pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
     let mut sink = |_: &str| {};
     // Create the persistent session on first use / geometry
     // change. Buffer sizing is the boot-proven IDR layout
-    // (slots=2 fits the 490-504 MiB VRAM window at 1080p).
+    // Tier-0 DPB slots must cover every reference picture plus
+    // the current one (Mesa NUM_H264_REFS / max_ref + 1); with
+    // slots=2 the B-frame at frame_num=3 mismatched because its
+    // references had been evicted from the firmware DPB. The
+    // 448-480 MiB window below the stage-3 area fits slots=4
+    // at 1080p.
     let need_create = state.session.as_ref().is_none_or(|s| {
         s.coded_width != sps.coded_width || s.coded_height != sps.coded_height
     });
     if need_create {
         let base_pitch = (sps.coded_width + 255) & !255;
         let dt_size_max = base_pitch * sps.coded_height + base_pitch * sps.coded_height / 2;
-        let slots = 2u32;
+        let slots = sps.max_ref + 1;
         let align = |v: u32, a: u32| (v + a - 1) & !(a - 1);
         let image_size = align(
             align(sps.width, 32) * align(align(sps.height, 16), 32) * 3 / 2,
