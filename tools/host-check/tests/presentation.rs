@@ -1,6 +1,9 @@
 #[path = "../../../src/presentation.rs"]
 mod presentation;
-use presentation::{convert_row_420_8bit, scale, should_skip, ColorConverter, ColorMatrix};
+use presentation::{
+    convert_row_420_8bit, convert_row_420_8bit_stream, scale, should_skip, ColorConverter,
+    ColorMatrix,
+};
 
 #[test]
 fn slow_decode_cannot_suppress_display_for_the_rest_of_the_clip() {
@@ -173,5 +176,29 @@ fn convert_row_420_8bit_matches_scalar_converter() {
                 assert_eq!(out[x], expected, "matrix={matrix:?} full={full} bgr={bgr} x={x}");
             }
         }
+    }
+}
+
+#[test]
+fn convert_row_420_8bit_stream_matches_regular() {
+    // Streaming (non-temporal) stores must produce exactly the
+    // same pixels as regular stores, aligned or not; the
+    // framebuffer path depends on it.
+    let converter = ColorConverter::new(8, ColorMatrix::Bt709, false);
+    let width = 1920usize;
+    let y: Vec<u8> = (0..width).map(|i| (i * 37 % 256) as u8).collect();
+    let u: Vec<u8> = (0..width / 2).map(|i| (i * 91 % 256) as u8).collect();
+    let v: Vec<u8> = (0..width / 2).map(|i| (255 - i * 53 % 256) as u8).collect();
+    for bgr in [true, false] {
+        let mut regular = vec![0u32; width];
+        convert_row_420_8bit(&converter, &y, &u, &v, &mut regular, bgr);
+        // 16-byte aligned destination: streaming stores taken.
+        let mut streamed = vec![0u32; width];
+        convert_row_420_8bit_stream(&converter, &y, &u, &v, &mut streamed, bgr);
+        assert_eq!(streamed, regular, "aligned bgr={bgr}");
+        // Offset destination: alignment fallback taken.
+        let mut offset = vec![0u32; width + 1];
+        convert_row_420_8bit_stream(&converter, &y, &u, &v, &mut offset[1..], bgr);
+        assert_eq!(&offset[1..], &regular[..], "offset bgr={bgr}");
     }
 }

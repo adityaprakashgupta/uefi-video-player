@@ -156,6 +156,37 @@ pub fn convert_row_420_8bit(
     out: &mut [u32],
     bgr: bool,
 ) {
+    convert_row_420_8bit_impl(converter, y_row, u_row, v_row, out, bgr, false);
+}
+
+/// Same conversion, but the packed pixels go out with
+/// non-temporal streaming stores. For a GOP framebuffer mapped
+/// uncacheable, regular stores serialise on device-memory write
+/// latency; streaming stores fill write-combining buffers and
+/// burst full cache lines instead. The caller must SFENCE once
+/// after the last row so the stores are globally visible before
+/// anything else touches the framebuffer. Rows whose start is
+/// not 16-byte aligned fall back to regular stores.
+pub fn convert_row_420_8bit_stream(
+    converter: &ColorConverter,
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    out: &mut [u32],
+    bgr: bool,
+) {
+    convert_row_420_8bit_impl(converter, y_row, u_row, v_row, out, bgr, true);
+}
+
+fn convert_row_420_8bit_impl(
+    converter: &ColorConverter,
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    out: &mut [u32],
+    bgr: bool,
+    stream: bool,
+) {
     let width = out.len().min(y_row.len());
     let mut x = 0usize;
     #[cfg(target_arch = "x86_64")]
@@ -167,7 +198,7 @@ pub fn convert_row_420_8bit(
         // a plain host build falls back to scalar.
         #[cfg(target_feature = "sse4.1")]
         unsafe {
-            x = convert_row_420_8bit_sse41(converter, y_row, u_row, v_row, out, bgr);
+            x = convert_row_420_8bit_sse41(converter, y_row, u_row, v_row, out, bgr, stream);
         }
     }
     while x < width {
@@ -194,6 +225,7 @@ unsafe fn convert_row_420_8bit_sse41(
     v_row: &[u8],
     out: &mut [u32],
     bgr: bool,
+    stream: bool,
 ) -> usize {
     use core::arch::x86_64::*;
     let width = out.len().min(y_row.len());
@@ -266,7 +298,15 @@ unsafe fn convert_row_420_8bit_sse41(
             lo,
             _mm_or_si128(_mm_slli_epi32(mid, 8), _mm_slli_epi32(hi, 16)),
         );
-        _mm_storeu_si128(out.as_mut_ptr().add(x).cast::<__m128i>(), packed);
+        let dest = out.as_mut_ptr().add(x).cast::<__m128i>();
+        // Streaming stores need 16-byte alignment; x advances in
+        // 4-pixel (16-byte) steps, so the row start decides for
+        // the whole row.
+        if stream && (dest as usize) % 16 == 0 {
+            _mm_stream_si128(dest, packed);
+        } else {
+            _mm_storeu_si128(dest, packed);
+        }
         x += 4;
     }
     x

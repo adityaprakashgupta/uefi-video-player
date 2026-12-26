@@ -250,6 +250,7 @@ static JOB_MATRIX: AtomicUsize = AtomicUsize::new(0);
 static JOB_FULL_RANGE: AtomicBool = AtomicBool::new(false);
 static JOB_DEST_STRIDE: AtomicUsize = AtomicUsize::new(0);
 static JOB_BGR: AtomicBool = AtomicBool::new(true);
+static JOB_STREAM_DEST: AtomicBool = AtomicBool::new(false);
 
 pub struct Job {
     pub y: *const u8,
@@ -259,6 +260,9 @@ pub struct Job {
     pub pixels: *mut u32,
     pub dest_stride: usize,
     pub bgr: bool,
+    /// Destination is the GOP framebuffer: write with
+    /// non-temporal streaming stores and SFENCE at the end.
+    pub stream_dest: bool,
     pub source_w: usize,
     pub source_h: usize,
     pub chroma_w: usize,
@@ -302,6 +306,7 @@ fn process_rows() {
     let bytes_per_sample = if bit_depth > 8 { 2 } else { 1 };
     let dest_stride = JOB_DEST_STRIDE.load(Ordering::Acquire);
     let bgr = JOB_BGR.load(Ordering::Acquire);
+    let stream_dest = JOB_STREAM_DEST.load(Ordering::Acquire);
     if target_w == 0 || target_h == 0 {
         return;
     }
@@ -316,11 +321,15 @@ fn process_rows() {
         && chroma_w == source_w.div_ceil(2)
     {
         loop {
-            let start = NEXT_ROW.fetch_add(32, Ordering::AcqRel);
+            // 16-row chunks: with every AP writing the
+            // framebuffer, smaller chunks balance the tail
+            // better than 32 and the atomic claim is trivial
+            // next to a row of device-memory writes.
+            let start = NEXT_ROW.fetch_add(16, Ordering::AcqRel);
             if start >= target_h {
                 break;
             }
-            let end = (start + 32).min(target_h);
+            let end = (start + 16).min(target_h);
             for row in start..end {
                 // SAFETY: same published-buffer contract as below.
                 unsafe {
@@ -333,20 +342,27 @@ fn process_rows() {
                         pixels.add(row * dest_stride),
                         target_w,
                     );
-                    crate::presentation::convert_row_420_8bit(
-                        &converter, y_row, u_row, v_row, out, bgr,
-                    );
+                    if stream_dest {
+                        crate::presentation::convert_row_420_8bit_stream(
+                            &converter, y_row, u_row, v_row, out, bgr,
+                        );
+                    } else {
+                        crate::presentation::convert_row_420_8bit(
+                            &converter, y_row, u_row, v_row, out, bgr,
+                        );
+                    }
                 }
             }
         }
+        fence_stream_dest(stream_dest);
         return;
     }
     loop {
-        let start = NEXT_ROW.fetch_add(32, Ordering::AcqRel);
+        let start = NEXT_ROW.fetch_add(16, Ordering::AcqRel);
         if start >= target_h {
             break;
         }
-        let end = (start + 32).min(target_h);
+        let end = (start + 16).min(target_h);
         for row in start..end {
             let sy = row * source_h / target_h;
             let chroma_y = if chroma_sub_y {
@@ -397,6 +413,21 @@ fn process_rows() {
                     *out.add(x) = prev_pixel;
                 }
             }
+        }
+    }
+    fence_stream_dest(stream_dest);
+}
+
+/// Streaming stores are weakly ordered: SFENCE makes this
+/// core's framebuffer writes globally visible before it
+/// reports the conversion job done.
+fn fence_stream_dest(stream_dest: bool) {
+    if stream_dest {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SFENCE is available wherever SSE streaming
+        // stores are, and is a no-op ordering hint otherwise.
+        unsafe {
+            core::arch::x86_64::_mm_sfence();
         }
     }
 }
@@ -571,6 +602,7 @@ impl Workers {
         JOB_FULL_RANGE.store(job.full_range, Ordering::Release);
         JOB_DEST_STRIDE.store(job.dest_stride, Ordering::Release);
         JOB_BGR.store(job.bgr, Ordering::Release);
+        JOB_STREAM_DEST.store(job.stream_dest, Ordering::Release);
         NEXT_ROW.store(0, Ordering::Release);
     }
 
@@ -580,14 +612,23 @@ impl Workers {
         DONE.store(0, Ordering::Release);
         GENERATION.fetch_add(1, Ordering::AcqRel);
         process_rows();
-        while (DONE.load(Ordering::Acquire) as usize) < self.count {
+        // The dedicated audio-pump AP never takes conversion
+        // jobs, so it never reports DONE; waiting for it would
+        // hang the frame. Every other AP reports exactly once.
+        let expected = self
+            .count
+            .saturating_sub(usize::from(AUDIO_ACTIVE.load(Ordering::Acquire)));
+        while (DONE.load(Ordering::Acquire) as usize) < expected {
             core::hint::spin_loop();
         }
     }
 
-    /// Convert on the BSP only. v28 measured parallel conversion slower
-    /// than v27 single-core (9.4ms vs 6ms/frame): 15 APs spinning on the
-    /// generation counter and job lock thrash cache/memory bandwidth.
+    /// Convert on the BSP only. v28 measured parallel conversion to a
+    /// RAM buffer slower than v27 single-core (9.4ms vs 6ms/frame):
+    /// 15 APs spinning on the generation counter and job lock thrash
+    /// cache/memory bandwidth. Direct framebuffer writes are the
+    /// opposite case: uncacheable device memory serialises on
+    /// per-core write latency, so parallel writers scale.
     pub fn run_local(&self, job: &Job) {
         Self::publish(job);
         process_rows();
