@@ -639,6 +639,7 @@ impl Renderer {
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
             vp9_mt::set_executor(mp::submit);
+            rav1d::shim::thread::set_spawner(mp::submit_rav1d);
         }
         Ok(Self {
             gop,
@@ -1365,6 +1366,10 @@ fn play_video(
             ),
         );
     }
+    // Drop the decoder before stopping workers: AV1 tile threads
+    // live in dedicated AP slots and only exit when the decoder
+    // tells them to die, so they must be gone before STOP is set.
+    drop(decoder);
     renderer.workers.stop();
     // Errors return to the picker (with a notice), never exit the app.
     match play_error {

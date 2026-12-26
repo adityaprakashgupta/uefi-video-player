@@ -82,6 +82,66 @@ fn pop_job() -> Option<Box<dyn FnOnce() + Send>> {
         }
     }
 }
+
+// Dedicated long-lived worker slots for rav1d tile threads. These
+// closures run until the decoder tells them to die, so they must
+// never go through the FIFO job queue: quiesce_jobs() would wait on
+// them forever at a seek, and a generation bump could drop a queued
+// worker. Like the audio pump, an AP claims a slot role and returns
+// to the normal worker loop when the closure exits.
+const RAV1D_SLOTS: usize = 8;
+struct Rav1dSlot {
+    // 0 = free, 1 = being filled, 2 = ready, 3 = claimed/running
+    state: AtomicUsize,
+    job: UnsafeCell<Option<Box<dyn FnOnce() + Send>>>,
+}
+unsafe impl Sync for Rav1dSlot {}
+static RAV1D_SLOT_LIST: [Rav1dSlot; RAV1D_SLOTS] = [const {
+    Rav1dSlot {
+        state: AtomicUsize::new(0),
+        job: UnsafeCell::new(None),
+    }
+}; RAV1D_SLOTS];
+
+/// Hand a long-lived rav1d worker closure to a free AP slot.
+/// Returns false when every slot is taken; the caller must then
+/// keep the decoder single-threaded rather than run it inline.
+pub fn submit_rav1d(job: Box<dyn FnOnce() + Send>) -> bool {
+    for slot in &RAV1D_SLOT_LIST {
+        if slot
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            // SAFETY: state 1 is exclusively ours until we publish 2.
+            unsafe { *slot.job.get() = Some(job) };
+            slot.state.store(2, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+fn claim_rav1d_slot() -> Option<(usize, Box<dyn FnOnce() + Send>)> {
+    for (index, slot) in RAV1D_SLOT_LIST.iter().enumerate() {
+        if slot
+            .state
+            .compare_exchange(2, 3, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            // SAFETY: state 3 is exclusively ours; the submitter
+            // published the job before storing state 2.
+            let job = unsafe { (*slot.job.get()).take() };
+            return job.map(|job| (index, job));
+        }
+    }
+    None
+}
+
+fn release_rav1d_slot(index: usize) {
+    RAV1D_SLOT_LIST[index].state.store(0, Ordering::Release);
+}
+
 fn finish_job() { JOB_ACTIVE.fetch_sub(1, Ordering::AcqRel); }
 /// Cancel queued decode jobs and wait for in-flight ones to finish.
 /// Must be called before dropping/recreating the decoder on seek, so no
@@ -312,6 +372,14 @@ fn worker_loop() {
             // Back off: checking the job lock every spin from 15 APs
             // contends with the BSP. Poll it every 256 pauses.
             idle = idle.wrapping_add(1);
+            if idle % 64 == 0 {
+                if let Some((slot, job)) = claim_rav1d_slot() {
+                    idle = 0;
+                    job();
+                    release_rav1d_slot(slot);
+                    continue;
+                }
+            }
             if idle % 256 == 0 {
                 if let Some(job) = pop_job() {
                     idle = 0;

@@ -122,18 +122,22 @@ pub mod parking_lot {
         }
 
         pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
-            let state = self.state.load(Ordering::Acquire);
-            if state == usize::MAX {
-                return None;
-            }
-            if self
-                .state
-                .compare_exchange(state, state + 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                Some(RwLockReadGuard { lock: self })
-            } else {
-                None
+            // Loop on reader-count races: a single CAS attempt made
+            // concurrent readers spuriously fail, and rav1d unwraps
+            // try_read in task completion paths.
+            loop {
+                let state = self.state.load(Ordering::Acquire);
+                if state == usize::MAX {
+                    return None;
+                }
+                if self
+                    .state
+                    .compare_exchange(state, state + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Some(RwLockReadGuard { lock: self });
+                }
+                core::hint::spin_loop();
             }
         }
 
@@ -231,12 +235,16 @@ pub mod parking_lot {
         }
     }
 
-    /// Generation-counting condvar. `wait` releases the mutex and
-    /// spins until a notify bumps the generation, then relocks.
-    /// Only multi-threaded paths wait, and those are disabled in
-    /// this build; this exists so they compile.
+    /// Ticket condvar with a timeout backstop. `wait` takes a
+    /// ticket while still holding the mutex, releases it, and spins
+    /// until its ticket is served or a deadline passes; the timeout
+    /// makes a lost wakeup self-healing because every rav1d wait
+    /// site rechecks its predicate. `notify_one` serves the oldest
+    /// waiting ticket only, so waiters do not thundering-herd the
+    /// task lock; `notify_all` serves every registered ticket.
     pub struct Condvar {
-        generation: AtomicU32,
+        next_ticket: AtomicU32,
+        served: AtomicU32,
     }
 
     impl Default for Condvar {
@@ -248,17 +256,23 @@ pub mod parking_lot {
     impl Condvar {
         pub const fn new() -> Self {
             Self {
-                generation: AtomicU32::new(0),
+                next_ticket: AtomicU32::new(0),
+                served: AtomicU32::new(0),
             }
         }
 
         pub fn wait<T>(&self, guard: &mut MutexGuard<'_, T>) {
-            let generation = self.generation.load(Ordering::Acquire);
+            let ticket = self.next_ticket.fetch_add(1, Ordering::AcqRel);
             let mutex = guard.mutex;
-            // Release without running the guard's drop twice: the
-            // guard is relocked in place before returning.
             mutex.locked.store(false, Ordering::Release);
-            while self.generation.load(Ordering::Acquire) == generation {
+            // Deadline backstop (~2M spins): a notify that raced the
+            // ticket registration cannot strand this waiter forever.
+            let mut spins = 0u32;
+            while self.served.load(Ordering::Acquire) <= ticket {
+                spins = spins.wrapping_add(1);
+                if spins > 2_000_000 {
+                    break;
+                }
                 core::hint::spin_loop();
             }
             loop {
@@ -274,11 +288,39 @@ pub mod parking_lot {
         }
 
         pub fn notify_one(&self) {
-            self.generation.fetch_add(1, Ordering::Release);
+            // Serve one more ticket, but never run ahead of the
+            // tickets actually taken: a notify with no waiter must
+            // not pre-serve a future waiter.
+            loop {
+                let served = self.served.load(Ordering::Acquire);
+                if served >= self.next_ticket.load(Ordering::Acquire) {
+                    return;
+                }
+                if self
+                    .served
+                    .compare_exchange(served, served + 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
         }
 
         pub fn notify_all(&self) {
-            self.generation.fetch_add(1, Ordering::Release);
+            let next = self.next_ticket.load(Ordering::Acquire);
+            loop {
+                let served = self.served.load(Ordering::Acquire);
+                if served >= next {
+                    return;
+                }
+                if self
+                    .served
+                    .compare_exchange(served, next, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
         }
     }
 }
@@ -342,10 +384,32 @@ impl<T> OnceLock<T> {
     }
 }
 
-/// Thread shim: spawning is unsupported (single-threaded build),
-/// `park` spins. Only the `n_threads > 1` paths touch these.
+/// Thread shim over a host-registered spawner. The UEFI player
+/// registers dedicated AP slots; host builds register std threads.
+/// Without a spawner, spawn fails and the decoder must stay
+/// single-threaded (the caller clamps n_threads accordingly).
 pub mod thread {
-    pub struct JoinHandle<T>(core::marker::PhantomData<T>);
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Runs `job` on another core; returns false if no slot is free.
+    pub type Spawner = fn(Box<dyn FnOnce() + Send>) -> bool;
+    static SPAWNER: AtomicUsize = AtomicUsize::new(0);
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(2);
+
+    pub fn set_spawner(spawner: Spawner) {
+        SPAWNER.store(spawner as usize, Ordering::Release);
+    }
+
+    pub fn has_spawner() -> bool {
+        SPAWNER.load(Ordering::Acquire) != 0
+    }
+
+    pub struct JoinHandle<T> {
+        done: Arc<AtomicBool>,
+        _marker: core::marker::PhantomData<T>,
+    }
 
     pub struct Thread;
 
@@ -381,11 +445,32 @@ pub mod thread {
             self
         }
 
-        pub fn spawn<F, T>(self, _f: F) -> Result<JoinHandle<T>, ()>
+        pub fn spawn<F, T>(self, f: F) -> Result<JoinHandle<T>, ()>
         where
-            F: FnOnce() -> T,
+            F: FnOnce() -> T + Send + 'static,
+            T: Send + 'static,
         {
-            Err(())
+            let spawner = SPAWNER.load(Ordering::Acquire);
+            if spawner == 0 {
+                return Err(());
+            }
+            // SAFETY: set_spawner stores a valid fn pointer.
+            let spawner: Spawner = unsafe { core::mem::transmute(spawner) };
+            let done = Arc::new(AtomicBool::new(false));
+            let done2 = done.clone();
+            let _id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let _ = f();
+                done2.store(true, Ordering::Release);
+            });
+            if spawner(job) {
+                Ok(JoinHandle {
+                    done,
+                    _marker: core::marker::PhantomData,
+                })
+            } else {
+                Err(())
+            }
         }
     }
 
@@ -394,7 +479,17 @@ pub mod thread {
             &Thread
         }
 
+        /// Spin until the worker closure has returned.
+        pub fn wait(&self) {
+            while !self.done.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+
         pub fn join(self) -> Result<T, ()> {
+            self.wait();
+            // The return value is dropped in the worker closure;
+            // rav1d workers return unit.
             Err(())
         }
     }

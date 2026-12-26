@@ -774,10 +774,17 @@ fn delayed_fg_task<'l, 'ttd: 'l>(
 }
 
 pub fn rav1d_worker_task(task_thread: Arc<Rav1dTaskContextTaskThread>) {
-    // The main thread will unpark us once `task_thread.c` is set.
-    thread::park();
-    let c = &*task_thread.c.lock().take().unwrap();
-    let mut tc = Rav1dTaskContext::new(task_thread);
+    // The main thread sets `task_thread.c` after spawning us; on
+    // the UEFI AP slots there is no park/unpark, so spin until it
+    // appears instead of unwrapping an empty slot.
+    let c_arc = loop {
+        if let Some(c) = task_thread.c.lock().take() {
+            break c;
+        }
+        core::hint::spin_loop();
+    };
+    let c = &*c_arc;
+    let mut tc = Box::new(Rav1dTaskContext::new(task_thread));
 
     // We clone the Arc here for the lifetime of this function to avoid an
     // immutable borrow of tc across the call to park
