@@ -1105,6 +1105,8 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
                     fb_base,
                     ring_dw,
                     fence_seq: 0x5b00,
+                    session: None,
+                    session_seq: 0,
                 });
             }
             sink("hw_h264 ready=true stage=player-integration\n");
@@ -1942,6 +1944,60 @@ struct HwState {
     fb_base: u64,
     ring_dw: u32,
     fence_seq: u32,
+    session: Option<HwSession>,
+    session_seq: u32,
+}
+
+/// One reference picture in the tier-0 DPB, tracked host-side so
+/// the AVC message can carry Mesa's frame_num_list /
+/// field_order_cnt_list for inter frames. Firmware owns the DPB
+/// contents (tier 0, decoded_pic_idx = frame_num); this list only
+/// mirrors which pictures are reference pictures, in decode order.
+#[derive(Clone, Copy)]
+struct RefPic {
+    frame_num: u32,
+    poc: i32,
+}
+
+/// Persistent VCN decode session for one H.264 stream: created on
+/// the first packet, reused for every following P/B packet so the
+/// firmware DPB keeps its reference pictures. Recreated only on
+/// seek / new stream (hw_reset_session) or geometry change.
+struct HwSession {
+    handle: u32,
+    coded_width: u32,
+    coded_height: u32,
+    session_off: u64,
+    emb_off: u64,
+    dpb_off: u64,
+    target_off: u64,
+    bitstream_off: u64,
+    dpb_size: u32,
+    hw_ctx_size: u32,
+    pitch: u32,
+    chroma_off: u32,
+    dt_size: u32,
+    refs: Vec<RefPic>,
+    prev_poc_msb: i32,
+    prev_poc_lsb: u32,
+    decoded: u32,
+    exact: u32,
+    disabled: bool,
+}
+
+/// One hardware-decoded frame plus the slice facts the caller
+/// needs for exact-match accounting.
+pub struct HwCandidate {
+    pub width: u32,
+    pub height: u32,
+    pub y: Vec<u8>,
+    pub u: Vec<u8>,
+    pub v: Vec<u8>,
+    pub slice_type: u32,
+    pub is_idr: bool,
+    pub frame_num: u32,
+    pub poc: i32,
+    pub ref_count: usize,
 }
 
 static mut HW_STATE: Option<HwState> = None;
@@ -1961,6 +2017,52 @@ pub fn take_hw_log() -> String {
 pub fn hw_ready() -> bool {
     // SAFETY: BSP-only, see hw_log.
     unsafe { (*core::ptr::addr_of!(HW_STATE)).is_some() }
+}
+
+/// Drop the persistent session (seek, new stream, playback end):
+/// the next packet creates a fresh session and DPB.
+pub fn hw_reset_session() {
+    // SAFETY: BSP-only, see hw_log.
+    if let Some(state) = unsafe { (*core::ptr::addr_of_mut!(HW_STATE)).as_mut() } {
+        if let Some(session) = state.session.take() {
+            hw_log(format!(
+                "hw_h264 session-reset decoded={} exact={} disabled={}\n",
+                session.decoded, session.exact, session.disabled
+            ));
+        }
+    }
+}
+
+/// Aggregate exact-match accounting for inter frames; detailed
+/// per-frame compare logs would flood the play log, so only the
+/// first frames, mismatches, and every 30th exact frame log. A
+/// mismatch disables the session: the DPB can no longer be
+/// trusted, so the rest of the stream falls back to CPU.
+pub fn note_hw_frame(exact: bool, slice_type: u32, frame_num: u32, poc: i32, ref_count: usize) {
+    // SAFETY: BSP-only, see hw_log.
+    let Some(state) = (unsafe { (*core::ptr::addr_of_mut!(HW_STATE)).as_mut() }) else { return };
+    let Some(session) = state.session.as_mut() else { return };
+    if exact {
+        session.exact += 1;
+    }
+    let kind = match slice_type % 5 {
+        0 => "P",
+        1 => "B",
+        2 => "I",
+        _ => "?",
+    };
+    if !exact {
+        session.disabled = true;
+        hw_log(format!(
+            "hw_h264 inter mismatch kind={kind} frame_num={frame_num} poc={poc} refs={ref_count} decoded={} exact={} action=disable-session fallback=cpu\n",
+            session.decoded, session.exact
+        ));
+    } else if session.exact <= 3 || session.exact % 30 == 0 {
+        hw_log(format!(
+            "hw_h264 inter exact kind={kind} frame_num={frame_num} poc={poc} refs={ref_count} decoded={} exact={}\n",
+            session.decoded, session.exact
+        ));
+    }
 }
 
 // Player-integration buffers start above the stage-5 IB/fence
@@ -2022,6 +2124,7 @@ struct SpsFields {
     width: u32,
     height: u32,
     frame_mbs_only: bool,
+    mb_adaptive: bool,
     direct_8x8: bool,
 }
 
@@ -2062,8 +2165,9 @@ fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
     let width_mbs = r.ue()? + 1;
     let height_map = r.ue()? + 1;
     let frame_mbs_only = r.bit()? != 0;
+    let mut mb_adaptive = false;
     if !frame_mbs_only {
-        r.bit()?;
+        mb_adaptive = r.bit()? != 0;
     }
     let direct_8x8 = r.bit()? != 0;
     let coded_width = width_mbs * 16;
@@ -2089,6 +2193,7 @@ fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
         width,
         height,
         frame_mbs_only,
+        mb_adaptive,
         direct_8x8,
     })
 }
@@ -2096,6 +2201,7 @@ fn parse_sps_fields(rbsp: &[u8]) -> Option<SpsFields> {
 struct PpsFields {
     cabac: bool,
     num_ref_l0_minus1: u32,
+    num_ref_l1_minus1: u32,
     weighted_pred: bool,
     weighted_bipred: u32,
     pic_init_qp_minus26: i32,
@@ -2116,7 +2222,7 @@ fn parse_pps_fields(rbsp: &[u8]) -> Option<PpsFields> {
         return None; // slice groups: CPU fallback
     }
     let num_ref_l0_minus1 = r.ue()?;
-    r.ue()?;
+    let num_ref_l1_minus1 = r.ue()?;
     let weighted_pred = r.bit()? != 0;
     let weighted_bipred = r.bits(2)?;
     let pic_init_qp_minus26 = r.se()?;
@@ -2141,6 +2247,7 @@ fn parse_pps_fields(rbsp: &[u8]) -> Option<PpsFields> {
     Some(PpsFields {
         cabac,
         num_ref_l0_minus1,
+        num_ref_l1_minus1,
         weighted_pred,
         weighted_bipred,
         pic_init_qp_minus26,
@@ -2152,150 +2259,282 @@ fn parse_pps_fields(rbsp: &[u8]) -> Option<PpsFields> {
     })
 }
 
-/// Hardware-decode one IDR access unit from an AVCC packet.
-/// Returns tightly packed candidates for each surface geometry
-/// variant; the caller displays one only on an exact CPU match.
-/// Every step is bounded; failures only log.
-pub fn hw_decode_idr(
-    avcc: &[u8],
+struct SliceInfo {
+    slice_type: u32,
+    frame_num: u32,
+    poc_lsb: u32,
+    is_idr: bool,
+    nal_ref_idc: u32,
+}
+
+/// Parse the first slice header of a packet: first_mb_in_slice,
+/// slice_type, pps_id, frame_num, idr_pic_id (IDR only), and
+/// pic_order_cnt_lsb (POC type 0). The firmware parses the rest
+/// of the slice itself; the host only needs frame_num/POC and
+/// reference marking to fill Mesa's AVC message lists.
+fn parse_slice_info(
     packet: &[u8],
-) -> Vec<(u32, u32, u32, Vec<u8>, Vec<u8>, Vec<u8>)> {
+    length_size: usize,
+    sps: &SpsFields,
+) -> Option<(SliceInfo, Vec<u8>)> {
+    let mut bitstream: Vec<u8> = Vec::new();
+    let mut info: Option<SliceInfo> = None;
+    let mut pos = 0usize;
+    while pos + length_size <= packet.len() {
+        let mut len = 0usize;
+        for i in 0..length_size {
+            len = (len << 8) | packet[pos + i] as usize;
+        }
+        pos += length_size;
+        if len == 0 || pos + len > packet.len() {
+            break;
+        }
+        let nal = &packet[pos..pos + len];
+        let nal_type = nal[0] & 0x1f;
+        if nal_type == 1 || nal_type == 5 {
+            // Raw AVCC NAL bytes as Annex B, like Mesa's VA
+            // frontend submits; emulation-prevention bytes stay,
+            // matching the hash-proven stage-5 stream.
+            bitstream.extend_from_slice(&[0, 0, 0, 1]);
+            bitstream.extend_from_slice(nal);
+            if info.is_none() {
+                // RBSP for header parsing: strip emulation
+                // prevention (00 00 03 -> 00 00).
+                let mut rbsp: Vec<u8> = Vec::with_capacity(nal.len());
+                let mut i = 1usize;
+                while i < nal.len() {
+                    if i + 2 < nal.len() && nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] == 3 {
+                        rbsp.extend_from_slice(&[0, 0]);
+                        i += 3;
+                    } else {
+                        rbsp.push(nal[i]);
+                        i += 1;
+                    }
+                }
+                let mut r = BitReader { data: &rbsp, pos: 0 };
+                r.ue()?; // first_mb_in_slice
+                let slice_type = r.ue()?;
+                r.ue()?; // pps_id
+                let frame_num = r.bits(sps.log2_max_frame_num_minus4 + 4)?;
+                if nal_type == 5 {
+                    r.ue()?; // idr_pic_id
+                }
+                let poc_lsb = if sps.poc_type == 0 {
+                    r.bits(sps.log2_max_poc_lsb_minus4 + 4)?
+                } else {
+                    0
+                };
+                info = Some(SliceInfo {
+                    slice_type,
+                    frame_num,
+                    poc_lsb,
+                    is_idr: nal_type == 5,
+                    nal_ref_idc: ((nal[0] >> 5) & 3) as u32,
+                });
+            }
+        }
+        pos += len;
+    }
+    Some((info?, bitstream))
+}
+
+/// Hardware-decode one access unit (IDR, P, or B) from an AVCC
+/// packet on the persistent session. The session and its
+/// firmware DPB are created on the first packet and reused, so
+/// inter frames can reference earlier pictures; Mesa tier-0
+/// message geometry is the boot-proven variant 5 (coded
+/// dimensions in create/decode). Returns None on any failure or
+/// unsupported stream; the caller displays the frame only on an
+/// exact CPU match, so every failure degrades to CPU decode.
+/// Proof bound: after 120 hardware frames the session stops
+/// submitting (exact-match gate + CPU twin + VRAM readback make
+/// playback crawl); counts land in the play log either way.
+pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
     // SAFETY: BSP-only playback path.
-    let Some(state) = (unsafe { (*core::ptr::addr_of_mut!(HW_STATE)).as_mut() }) else { return Vec::new() };
-    let Ok(config) = rust_h264::nal::parse_avcc_config(avcc) else { return Vec::new() };
-    let Some(sps_nal) = config.sps_nals.first() else { return Vec::new() };
-    let Some(pps_nal) = config.pps_nals.first() else { return Vec::new() };
-    let Some(sps) = parse_sps_fields(&sps_nal.rbsp) else { return Vec::new() };
-    let Some(pps) = parse_pps_fields(&pps_nal.rbsp) else { return Vec::new() };
+    let state = unsafe { (*core::ptr::addr_of_mut!(HW_STATE)).as_mut()? };
+    if state.session.as_ref().is_some_and(|s| s.disabled || s.decoded >= 120) {
+        return None;
+    }
+    let config = rust_h264::nal::parse_avcc_config(avcc).ok()?;
+    let sps_nal = config.sps_nals.first()?;
+    let pps_nal = config.pps_nals.first()?;
+    let sps = parse_sps_fields(&sps_nal.rbsp)?;
+    let pps = parse_pps_fields(&pps_nal.rbsp)?;
     let profile = match sps.profile_idc {
         66 => 0,
         77 => 1,
         100 => 2,
-        _ => return Vec::new(),
+        _ => return None,
     };
     if sps.chroma_format != 1 || sps.bit_depth != 8 || !sps.frame_mbs_only
         || sps.coded_width > 1920 || sps.coded_height > 1088 || sps.width == 0 || sps.height == 0
+        || sps.poc_type == 1
     {
-        hw_log(format!(
-            "hw_h264 used=false reason=unsupported-stream profile={} chroma={} depth={} coded={}x{}\n",
-            sps.profile_idc, sps.chroma_format, sps.bit_depth, sps.coded_width, sps.coded_height
-        ));
-        return Vec::new();
-    }
-    // Slice NALs as Annex B, like Mesa's VA frontend submits.
-    // Copy the raw AVCC NAL bytes: the stage-5 stream that
-    // hash-matched carried its emulation-prevention bytes, while
-    // rust_h264's RBSP has them stripped, which desyncs the
-    // firmware slice parser.
-    let mut bitstream: Vec<u8> = Vec::new();
-    {
-        let mut pos = 0usize;
-        while pos + config.length_size <= packet.len() {
-            let mut len = 0usize;
-            for i in 0..config.length_size {
-                len = (len << 8) | packet[pos + i] as usize;
-            }
-            pos += config.length_size;
-            if len == 0 || pos + len > packet.len() {
-                break;
-            }
-            let nal = &packet[pos..pos + len];
-            if nal[0] & 0x1f == 5 {
-                bitstream.extend_from_slice(&[0, 0, 0, 1]);
-                bitstream.extend_from_slice(nal);
-            }
-            pos += len;
+        if state.session.is_none() {
+            hw_log(format!(
+                "hw_h264 used=false reason=unsupported-stream profile={} chroma={} depth={} coded={}x{} poc_type={}\n",
+                sps.profile_idc, sps.chroma_format, sps.bit_depth, sps.coded_width, sps.coded_height, sps.poc_type
+            ));
         }
+        return None;
     }
+    let (slice, bitstream) = parse_slice_info(packet, config.length_size, &sps)?;
     if bitstream.is_empty() || bitstream.len() > S6_MAX_BITSTREAM {
         hw_log(format!("hw_h264 used=false reason=bitstream-size bytes={}\n", bitstream.len()));
-        return Vec::new();
-    }
-    let base_pitch = (sps.coded_width + 255) & !255;
-    let dt_size_max = base_pitch * sps.coded_height
-        + base_pitch * sps.coded_height / 2;
-    // Mesa tier-0 sizing (ac_vcn_dec.c): a session created for a
-    // one-reference stream uses max_num_ref = 2 slots; dpb_size
-    // and hw_ctxt_size scale with the frame geometry. The old
-    // fixed stage-5 values (208896 context, dt_size*2 DPB in a
-    // 3.36 MiB slot) left the 1080p target fully untouched.
-    let slots = 2u32;
-    let align = |v: u32, a: u32| (v + a - 1) & !(a - 1);
-    let image_size = align(
-        align(sps.width, 32) * align(align(sps.height, 16), 32) * 3 / 2,
-        1024,
-    );
-    let dpb_size = image_size * slots;
-    let width_mb = align(sps.width, 16) / 16;
-    let height_mb = align(align(sps.height, 16) / 16, 2);
-    let hw_ctx_size = slots * align(width_mb * height_mb * 192, 256);
-    let session_size = 131_072u64 + hw_ctx_size as u64;
-    let align64k = |v: u64| (v + 0xffff) & !0xffff;
-    let session_off = S6_BASE_OFF;
-    let emb_off = session_off + align64k(session_size);
-    let dpb_off = emb_off + 0x1_0000;
-    let target_off = dpb_off + align64k(dpb_size as u64);
-    let bitstream_off = target_off + align64k(dt_size_max as u64);
-    if bitstream_off + S6_MAX_BITSTREAM as u64 > S6_LIMIT_OFF {
-        hw_log(format!(
-            "hw_h264 used=false reason=vram-window dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size_max}\n"
-        ));
-        return Vec::new();
+        return None;
     }
     let (bar5, doorbell_bar, b, fb_base) = (state.bar5, state.doorbell_bar, state.b, state.fb_base);
-    // Boot-log proven geometry (variant 5): coded dimensions in
-    // create/decode exact-matched the CPU frame at 1920x1080
-    // (y/u/v all full match, used=true). Trying the other five
-    // geometries first cost seconds of black screen, so only the
-    // proven variant runs now.
-    let mut candidates = Vec::new();
-    for variant in [5u32] {
+    let mut sink = |_: &str| {};
+    // Create the persistent session on first use / geometry
+    // change. Buffer sizing is the boot-proven IDR layout
+    // (slots=2 fits the 490-504 MiB VRAM window at 1080p).
+    let need_create = state.session.as_ref().is_none_or(|s| {
+        s.coded_width != sps.coded_width || s.coded_height != sps.coded_height
+    });
+    if need_create {
+        let base_pitch = (sps.coded_width + 255) & !255;
+        let dt_size_max = base_pitch * sps.coded_height + base_pitch * sps.coded_height / 2;
+        let slots = 2u32;
+        let align = |v: u32, a: u32| (v + a - 1) & !(a - 1);
+        let image_size = align(
+            align(sps.width, 32) * align(align(sps.height, 16), 32) * 3 / 2,
+            1024,
+        );
+        let dpb_size = image_size * slots;
+        let width_mb = align(sps.width, 16) / 16;
+        let height_mb = align(align(sps.height, 16) / 16, 2);
+        let hw_ctx_size = slots * align(width_mb * height_mb * 192, 256);
+        let session_size = 131_072u64 + hw_ctx_size as u64;
+        let align64k = |v: u64| (v + 0xffff) & !0xffff;
+        let session_off = S6_BASE_OFF;
+        let emb_off = session_off + align64k(session_size);
+        let dpb_off = emb_off + 0x1_0000;
+        let target_off = dpb_off + align64k(dpb_size as u64);
+        let bitstream_off = target_off + align64k(dt_size_max as u64);
+        if bitstream_off + S6_MAX_BITSTREAM as u64 > S6_LIMIT_OFF {
+            hw_log(format!(
+                "hw_h264 used=false reason=vram-window dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size_max}\n"
+            ));
+            return None;
+        }
+        // Zero only the session header and embedded buffer; VRAM
+        // access is indirect (three MMIO writes per dword), so
+        // zeroing the multi-megabyte context cost seconds.
+        for off in (session_off..session_off + 131_072).step_by(4) {
+            vram_write32(bar5, off, 0);
+        }
+        for off in (emb_off..emb_off + 0x1_0000).step_by(4) {
+            vram_write32(bar5, off, 0);
+        }
+        state.session_seq += 1;
+        let handle = S5_STREAM_HANDLE ^ 0x100 ^ (state.session_seq << 4);
+        let create: [u32; 14] = [
+            40, 56, 1, 0, handle, 0,
+            1, 40, 16, 0,
+            7, 0, sps.coded_width, sps.coded_height,
+        ];
+        for (i, v) in create.iter().enumerate() {
+            vram_write32(bar5, emb_off + (i as u64) * 4, *v);
+        }
+        let mut ib = Vec::new();
+        ib_send_cmd(&mut ib, 5, fb_base + session_off);
+        ib_send_cmd(&mut ib, 0, fb_base + emb_off);
+        state.fence_seq += 1;
+        let (ok, create_polls, next_dw) = submit_ib_job(
+            bar5, doorbell_bar, b, fb_base, state.ring_dw, &ib, state.fence_seq, &mut sink,
+        );
+        state.ring_dw = next_dw;
+        if !ok {
+            hw_log("hw_h264 used=false reason=create-fence-timeout\n".into());
+            return None;
+        }
         let pitch = base_pitch;
         let chroma_off = pitch * sps.coded_height;
-        let dt_size = chroma_off + pitch * sps.coded_height / 2;
-        let (msg_width, msg_height) = (sps.coded_width, sps.coded_height);
-    // Zero only the session header and embedded buffer. VRAM
-    // access here is indirect (three MMIO writes per dword), so
-    // zeroing the multi-megabyte hardware context and prefilling
-    // DPB/target with a sentinel cost seconds of black screen;
-    // firmware initialises the context and writes the whole
-    // display area, and the caller exact-matches against CPU.
-    for off in (session_off..session_off + 131_072).step_by(4) {
-        vram_write32(bar5, off, 0);
+        hw_log(format!(
+            "hw_h264 session-create handle={handle:#x} coded={}x{} max_ref={} slots={slots} dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} create_polls={create_polls}\n",
+            sps.coded_width, sps.coded_height, sps.max_ref
+        ));
+        state.session = Some(HwSession {
+            handle,
+            coded_width: sps.coded_width,
+            coded_height: sps.coded_height,
+            session_off,
+            emb_off,
+            dpb_off,
+            target_off,
+            bitstream_off,
+            dpb_size,
+            hw_ctx_size,
+            pitch,
+            chroma_off,
+            dt_size: chroma_off + pitch * sps.coded_height / 2,
+            refs: Vec::new(),
+            prev_poc_msb: 0,
+            prev_poc_lsb: 0,
+            decoded: 0,
+            exact: 0,
+            disabled: false,
+        });
     }
-    for off in (emb_off..emb_off + 0x1_0000).step_by(4) {
-        vram_write32(bar5, off, 0);
+    let session = state.session.as_mut()?;
+    if slice.is_idr {
+        // IDR clears the DPB firmware-side; mirror it host-side.
+        session.refs.clear();
+        session.prev_poc_msb = 0;
+        session.prev_poc_lsb = 0;
     }
+    // POC: type 0 via prev reference POC msb/lsb (H.264 8.2.1.1),
+    // type 2 from frame_num (8.2.1.3, frame_mbs_only).
+    let poc: i32 = if sps.poc_type == 0 {
+        let max_lsb = 1i32 << (sps.log2_max_poc_lsb_minus4 + 4);
+        let lsb = slice.poc_lsb as i32;
+        let prev_lsb = session.prev_poc_lsb as i32;
+        let msb = if slice.is_idr {
+            0
+        } else if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
+            session.prev_poc_msb + max_lsb
+        } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
+            session.prev_poc_msb - max_lsb
+        } else {
+            session.prev_poc_msb
+        };
+        if slice.nal_ref_idc != 0 {
+            session.prev_poc_msb = msb;
+            session.prev_poc_lsb = slice.poc_lsb;
+        }
+        msb + lsb
+    } else {
+        // POC type 2: IDR is 0, reference pictures step by 2 per
+        // frame_num, non-reference pictures sit one below.
+        let base = 2 * slice.frame_num as i32;
+        if slice.is_idr {
+            0
+        } else if slice.nal_ref_idc != 0 {
+            base
+        } else {
+            base - 1
+        }
+    };
+    let ref_count = session.refs.len();
+    let (session_off, emb_off, dpb_off, target_off, bitstream_off) = (
+        session.session_off,
+        session.emb_off,
+        session.dpb_off,
+        session.target_off,
+        session.bitstream_off,
+    );
+    let (dpb_size, hw_ctx_size, pitch, chroma_off, dt_size, handle) = (
+        session.dpb_size,
+        session.hw_ctx_size,
+        session.pitch,
+        session.chroma_off,
+        session.dt_size,
+        session.handle,
+    );
+    let refs_snapshot: Vec<RefPic> = session.refs.clone();
     vram_write_bytes(bar5, bitstream_off, &bitstream);
     for off in (emb_off + S5_IT_OFFSET..emb_off + S5_IT_OFFSET + 224).step_by(4) {
         vram_write32(bar5, off, 0x1010_1010);
-    }
-    let handle = S5_STREAM_HANDLE ^ 0x100 ^ variant;
-    // Create/decode width and height are the display size in Mesa
-    // (param.max_width/max_height, cmd.width/cmd.height), not the
-    // coded 1088 height.
-    let create: [u32; 14] = [
-        40, 56, 1, 0, handle, 0,
-        1, 40, 16, 0,
-        7, 0, msg_width, msg_height,
-    ];
-    for (i, v) in create.iter().enumerate() {
-        vram_write32(bar5, emb_off + (i as u64) * 4, *v);
-    }
-    let session_mc = fb_base + session_off;
-    let emb_mc = fb_base + emb_off;
-    let mut sink = |_: &str| {};
-    let mut ib = Vec::new();
-    ib_send_cmd(&mut ib, 5, session_mc);
-    ib_send_cmd(&mut ib, 0, emb_mc);
-    state.fence_seq += 1;
-    let (ok, create_polls, next_dw) = submit_ib_job(
-        bar5, doorbell_bar, b, fb_base, state.ring_dw, &ib, state.fence_seq, &mut sink,
-    );
-    state.ring_dw = next_dw;
-    if !ok {
-        hw_log(format!("hw_h264 variant={variant} used=false reason=create-fence-timeout\n"));
-        continue;
     }
     for off in (emb_off..emb_off + 1408).step_by(4) {
         vram_write32(bar5, off, 0);
@@ -2308,10 +2547,11 @@ pub fn hw_decode_idr(
     for (i, v) in header.iter().enumerate() {
         vram_write32(bar5, emb_off + (i as u64) * 4, *v);
     }
+    let align = |v: u32, a: u32| (v + a - 1) & !(a - 1);
     let mut decode = [0u32; 47];
     decode[0] = 7;
-    decode[2] = msg_width;
-    decode[3] = msg_height;
+    decode[2] = sps.coded_width;
+    decode[3] = sps.coded_height;
     decode[4] = (bitstream.len() as u32 + 127) & !127;
     decode[5] = dpb_size;
     decode[6] = dt_size;
@@ -2328,9 +2568,9 @@ pub fn hw_decode_idr(
         vram_write32(bar5, emb_off + 56 + (i as u64) * 4, *v);
     }
     // Flag packing per Mesa build_avc_msg: pps bit0 is
-    // transform_8x8 and bit8 is entropy_coding_mode (cabac);
-    // the old code had them swapped.
+    // transform_8x8 and bit8 is entropy_coding_mode (cabac).
     let sps_flags = (sps.direct_8x8 as u32)
+        | ((sps.mb_adaptive as u32) << 1)
         | ((sps.frame_mbs_only as u32) << 2)
         | (1 << 7);
     let pps_flags = (pps.transform_8x8 as u32)
@@ -2351,19 +2591,38 @@ pub fn hw_decode_idr(
             | ((pps.pic_init_qs_minus26 as u32 & 0xff) << 8)
             | ((pps.chroma_qp_offset as u32 & 0xff) << 16)
             | ((pps.second_chroma_qp_offset as u32 & 0xff) << 24),
-        pps.num_ref_l0_minus1 << 16,
+        (pps.num_ref_l0_minus1 << 16) | (pps.num_ref_l1_minus1 << 24),
         0,
     ];
     let avc_off = emb_off + 244;
     for (i, v) in avc_head.iter().enumerate() {
         vram_write32(bar5, avc_off + (i as u64) * 4, *v);
     }
-    vram_write32(bar5, avc_off + 1120, 1);
+    // AVC message layout (Mesa ac_vcn_dec.h rvcn_dec_message_avc_t):
+    // frame_num at 260, frame_num_list[16] at 264,
+    // curr_field_order_cnt_list[2] at 328,
+    // field_order_cnt_list[16][2] at 336, decoded_pic_idx at 464
+    // (= frame_num in tier 0, Mesa get_h264_msg),
+    // curr_pic_ref_frame_num at 468, ref_frame_list[16] at 472
+    // (all 0xff in tier 0), used_for_reference_flags at 1120.
+    vram_write32(bar5, avc_off + 260, slice.frame_num);
+    for (i, r) in refs_snapshot.iter().take(16).enumerate() {
+        vram_write32(bar5, avc_off + 264 + (i as u64) * 4, r.frame_num);
+        vram_write32(bar5, avc_off + 336 + (i as u64) * 8, r.poc as u32);
+        vram_write32(bar5, avc_off + 336 + (i as u64) * 8 + 4, r.poc as u32);
+    }
+    vram_write32(bar5, avc_off + 328, poc as u32);
+    vram_write32(bar5, avc_off + 332, poc as u32);
+    vram_write32(bar5, avc_off + 464, slice.frame_num);
+    vram_write32(bar5, avc_off + 468, ref_count as u32);
     for i in 0..4 {
         vram_write32(bar5, avc_off + 472 + i * 4, 0xffff_ffff);
     }
+    vram_write32(bar5, avc_off + 1120, (slice.nal_ref_idc != 0) as u32);
     vram_write32(bar5, emb_off + S5_FEEDBACK_OFFSET, 44);
     vram_write32(bar5, emb_off + S5_FEEDBACK_OFFSET + 4, 44);
+    let session_mc = fb_base + session_off;
+    let emb_mc = fb_base + emb_off;
     let mut ib = Vec::new();
     ib_send_cmd(&mut ib, 5, session_mc);
     ib_send_cmd(&mut ib, 0, emb_mc);
@@ -2381,8 +2640,14 @@ pub fn hw_decode_idr(
     );
     state.ring_dw = next_dw;
     if !ok {
-        hw_log(format!("hw_h264 variant={variant} used=false reason=decode-fence-timeout\n"));
-        continue;
+        hw_log(format!(
+            "hw_h264 used=false reason=decode-fence-timeout frame_num={} poc={poc}\n",
+            slice.frame_num
+        ));
+        if let Some(session) = state.session.as_mut() {
+            session.disabled = true;
+        }
+        return None;
     }
     // Read the NV12 target back dword-wise and unpack planes.
     let mut snap = Vec::with_capacity(dt_size as usize);
@@ -2404,34 +2669,45 @@ pub fn hw_decode_idr(
             v.push(snap[idx + 1]);
         }
     }
-    hw_log(format!(
-        "hw_h264 variant={variant} decoded=true width={} height={} coded={}x{} pitch={pitch} dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size} bsd_size={} sps_flags={sps_flags} pps_flags={pps_flags} avc5={:#x} avc6={:#x} create_polls={create_polls} decode_polls={decode_polls} first_y=[{:#04x},{:#04x},{:#04x},{:#04x}] feedback=[{:#x},{:#x},{:#x},{:#x}]\n",
-        sps.width,
-        sps.height,
-        sps.coded_width,
-        sps.coded_height,
-        decode[4],
-        avc_head[5],
-        avc_head[6],
-        snap[0], snap[1], snap[2], snap[3],
-        vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET),
-        vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 4),
-        vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 8),
-        vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 12),
-    ));
-        candidates.push((variant, sps.width, sps.height, y, u, v));
+    // Reference marking (sliding window): reference pictures join
+    // the DPB mirror, oldest short-term picture leaves once the
+    // SPS max_ref count is exceeded. MMCO streams would desync
+    // this mirror; the exact-match gate catches that as a
+    // mismatch and disables the session instead of displaying a
+    // wrong frame.
+    if let Some(session) = state.session.as_mut() {
+        session.decoded += 1;
+        if slice.nal_ref_idc != 0 {
+            session.refs.push(RefPic { frame_num: slice.frame_num, poc });
+            while session.refs.len() > (sps.max_ref.max(1) as usize) {
+                session.refs.remove(0);
+            }
+        }
+        if session.decoded <= 3 || session.decoded % 30 == 0 {
+            hw_log(format!(
+                "hw_h264 decoded={} kind={} frame_num={} poc={poc} refs={ref_count} decode_polls={decode_polls} feedback=[{:#x},{:#x},{:#x},{:#x}]\n",
+                session.decoded,
+                match slice.slice_type % 5 { 0 => "P", 1 => "B", 2 => "I", _ => "?" },
+                slice.frame_num,
+                vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET),
+                vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 4),
+                vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 8),
+                vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 12),
+            ));
+        }
     }
-    candidates
-
-}
-
-/// Record whether the hardware frame matched the CPU frame and
-/// was therefore displayed, or CPU fallback was used.
-pub fn note_hw_result(exact: bool, width: u32, height: u32) {
-    hw_log(format!(
-        "hw_h264 used={exact} exact_match={exact} width={width} height={height} fallback={}\n",
-        if exact { "none" } else { "cpu" }
-    ));
+    Some(HwCandidate {
+        width: sps.width,
+        height: sps.height,
+        y,
+        u,
+        v,
+        slice_type: slice.slice_type,
+        is_idr: slice.is_idr,
+        frame_num: slice.frame_num,
+        poc,
+        ref_count,
+    })
 }
 
 /// Compare one hardware candidate with the CPU frame, logging

@@ -134,10 +134,11 @@ struct H264Decoder {
     threads: usize,
     inner: ThreadedDecoder,
     ready: VecDeque<VideoFrame>,
-    // Hardware IDR frame awaiting its CPU twin: displayed only
-    // when both match exactly, otherwise CPU decode wins.
-    pending_hw: Vec<(u32, VideoFrame)>,
-    hw_tried: bool,
+    // Hardware frames awaiting their CPU twins (decode order,
+    // matched by PTS): displayed only on an exact match,
+    // otherwise CPU decode wins.
+    pending_hw: VecDeque<(VideoFrame, u32, u32, i32, usize)>,
+    hw_detailed: u32,
     color_matrix: ColorMatrix,
     full_range: bool,
 }
@@ -172,8 +173,8 @@ impl H264Decoder {
             threads,
             inner,
             ready: VecDeque::new(),
-            pending_hw: Vec::new(),
-            hw_tried: false,
+            pending_hw: VecDeque::new(),
+            hw_detailed: 0,
             color_matrix,
             full_range,
         })
@@ -194,33 +195,33 @@ impl H264Decoder {
 
     fn queue(&mut self, frames: Vec<(rust_h264::decoder::Frame, i64)>) {
         for (frame, pts_us) in frames {
-            if self.pending_hw.first().is_some_and(|(_, hw)| hw.pts_us == pts_us) {
-                let candidates = core::mem::take(&mut self.pending_hw);
-                let mut chosen = None;
-                for (variant, hw) in candidates {
-                    let exact = hw.width == frame.width
-                        && hw.height == frame.height
-                        && crate::vcn_probe::compare_hw_candidate(
-                            variant,
-                            &hw.y,
-                            &hw.u,
-                            &hw.v,
-                            &frame.y,
-                            &frame.u,
-                            &frame.v,
-                            frame.width,
-                            frame.height,
-                        );
-                    if exact && chosen.is_none() {
-                        chosen = Some(hw);
-                    }
+            if let Some(at) = self.pending_hw.iter().position(|(hw, ..)| hw.pts_us == pts_us) {
+                let (hw, slice_type, frame_num, poc, ref_count) =
+                    self.pending_hw.remove(at).unwrap();
+                // Detailed compare (first bad row) for the first
+                // frames and any mismatch; quiet exact check after.
+                let mut exact = hw.width == frame.width
+                    && hw.height == frame.height
+                    && hw.y == frame.y
+                    && hw.u == frame.u
+                    && hw.v == frame.v;
+                if self.hw_detailed < 3 || !exact {
+                    self.hw_detailed += 1;
+                    exact = crate::vcn_probe::compare_hw_candidate(
+                        5,
+                        &hw.y,
+                        &hw.u,
+                        &hw.v,
+                        &frame.y,
+                        &frame.u,
+                        &frame.v,
+                        frame.width,
+                        frame.height,
+                    ) && hw.width == frame.width
+                        && hw.height == frame.height;
                 }
-                crate::vcn_probe::note_hw_result(
-                    chosen.is_some(),
-                    frame.width,
-                    frame.height,
-                );
-                if let Some(hw) = chosen {
+                crate::vcn_probe::note_hw_frame(exact, slice_type, frame_num, poc, ref_count);
+                if exact {
                     self.ready.push_back(hw);
                     continue;
                 }
@@ -246,32 +247,31 @@ impl H264Decoder {
 
 impl VideoDecoder for H264Decoder {
     fn send_packet(&mut self, pts_us: i64, data: &[u8]) -> Result<(), String> {
-        // First IDR of a play/seek: try the VCN hardware decoder.
-        // The CPU decoder below always runs for reference state
-        // and as the fallback frame.
-        if !self.hw_tried && self.is_keyframe(data) {
-            self.hw_tried = true;
-            if crate::vcn_probe::hw_ready() {
-                self.pending_hw = crate::vcn_probe::hw_decode_idr(&self.avcc, data)
-                    .into_iter()
-                    .map(|(variant, width, height, y, u, v)| {
-                        (
-                            variant,
-                            VideoFrame {
-                                width,
-                                height,
-                                y,
-                                u,
-                                v,
-                                pts_us,
-                                bit_depth: 8,
-                                chroma_format: ChromaFormat::Yuv420,
-                                color_matrix: self.color_matrix,
-                                full_range: self.full_range,
-                            },
-                        )
-                    })
-                    .collect();
+        // Every packet first goes to the persistent VCN session
+        // (IDR creates it, P/B reuse its DPB). The CPU decoder
+        // below always runs for reference state and as the
+        // fallback frame; hardware frames display only on an
+        // exact CPU match.
+        if crate::vcn_probe::hw_ready() {
+            if let Some(cand) = crate::vcn_probe::hw_decode_packet(&self.avcc, data) {
+                self.pending_hw.push_back((
+                    VideoFrame {
+                        width: cand.width,
+                        height: cand.height,
+                        y: cand.y,
+                        u: cand.u,
+                        v: cand.v,
+                        pts_us,
+                        bit_depth: 8,
+                        chroma_format: ChromaFormat::Yuv420,
+                        color_matrix: self.color_matrix,
+                        full_range: self.full_range,
+                    },
+                    cand.slice_type,
+                    cand.frame_num,
+                    cand.poc,
+                    cand.ref_count,
+                ));
             }
         }
         for nal in parse_avcc(data, self.length_size) {
@@ -303,7 +303,8 @@ impl VideoDecoder for H264Decoder {
         self.inner = inner;
         self.ready.clear();
         self.pending_hw.clear();
-        self.hw_tried = false;
+        self.hw_detailed = 0;
+        crate::vcn_probe::hw_reset_session();
         Ok(())
     }
 
