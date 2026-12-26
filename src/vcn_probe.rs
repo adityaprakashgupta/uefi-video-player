@@ -2153,21 +2153,25 @@ fn parse_pps_fields(rbsp: &[u8]) -> Option<PpsFields> {
 }
 
 /// Hardware-decode one IDR access unit from an AVCC packet.
-/// Returns (width, height, y, u, v) tightly packed, or None for
-/// CPU fallback. Every step is bounded; failures only log.
-pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, Vec<u8>, Vec<u8>)> {
+/// Returns tightly packed candidates for each surface geometry
+/// variant; the caller displays one only on an exact CPU match.
+/// Every step is bounded; failures only log.
+pub fn hw_decode_idr(
+    avcc: &[u8],
+    packet: &[u8],
+) -> Vec<(u32, u32, u32, Vec<u8>, Vec<u8>, Vec<u8>)> {
     // SAFETY: BSP-only playback path.
-    let state = unsafe { (*core::ptr::addr_of_mut!(HW_STATE)).as_mut()? };
-    let config = rust_h264::nal::parse_avcc_config(avcc).ok()?;
-    let sps_nal = config.sps_nals.first()?;
-    let pps_nal = config.pps_nals.first()?;
-    let sps = parse_sps_fields(&sps_nal.rbsp)?;
-    let pps = parse_pps_fields(&pps_nal.rbsp)?;
+    let Some(state) = (unsafe { (*core::ptr::addr_of_mut!(HW_STATE)).as_mut() }) else { return Vec::new() };
+    let Ok(config) = rust_h264::nal::parse_avcc_config(avcc) else { return Vec::new() };
+    let Some(sps_nal) = config.sps_nals.first() else { return Vec::new() };
+    let Some(pps_nal) = config.pps_nals.first() else { return Vec::new() };
+    let Some(sps) = parse_sps_fields(&sps_nal.rbsp) else { return Vec::new() };
+    let Some(pps) = parse_pps_fields(&pps_nal.rbsp) else { return Vec::new() };
     let profile = match sps.profile_idc {
         66 => 0,
         77 => 1,
         100 => 2,
-        _ => return None,
+        _ => return Vec::new(),
     };
     if sps.chroma_format != 1 || sps.bit_depth != 8 || !sps.frame_mbs_only
         || sps.coded_width > 1920 || sps.coded_height > 1088 || sps.width == 0 || sps.height == 0
@@ -2176,7 +2180,7 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
             "hw_h264 used=false reason=unsupported-stream profile={} chroma={} depth={} coded={}x{}\n",
             sps.profile_idc, sps.chroma_format, sps.bit_depth, sps.coded_width, sps.coded_height
         ));
-        return None;
+        return Vec::new();
     }
     // Slice NALs as Annex B, like Mesa's VA frontend submits.
     // Copy the raw AVCC NAL bytes: the stage-5 stream that
@@ -2205,11 +2209,13 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
     }
     if bitstream.is_empty() || bitstream.len() > S6_MAX_BITSTREAM {
         hw_log(format!("hw_h264 used=false reason=bitstream-size bytes={}\n", bitstream.len()));
-        return None;
+        return Vec::new();
     }
-    let pitch = (sps.coded_width + 255) & !255;
-    let chroma_off = pitch * sps.coded_height;
-    let dt_size = chroma_off + pitch * sps.coded_height / 2;
+    let base_pitch = (sps.coded_width + 255) & !255;
+    // Variant 2 uses a 64-row-aligned luma surface height, the
+    // largest target geometry tried below.
+    let dt_size_max = base_pitch * ((sps.height + 63) & !63)
+        + base_pitch * sps.coded_height / 2;
     // Mesa tier-0 sizing (ac_vcn_dec.c): a session created for a
     // one-reference stream uses max_num_ref = 2 slots; dpb_size
     // and hw_ctxt_size scale with the frame geometry. The old
@@ -2231,14 +2237,36 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
     let emb_off = session_off + align64k(session_size);
     let dpb_off = emb_off + 0x1_0000;
     let target_off = dpb_off + align64k(dpb_size as u64);
-    let bitstream_off = target_off + align64k(dt_size as u64);
+    let bitstream_off = target_off + align64k(dt_size_max as u64);
     if bitstream_off + S6_MAX_BITSTREAM as u64 > S6_LIMIT_OFF {
         hw_log(format!(
-            "hw_h264 used=false reason=vram-window dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size}\n"
+            "hw_h264 used=false reason=vram-window dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size_max}\n"
         ));
-        return None;
+        return Vec::new();
     }
     let (bar5, doorbell_bar, b, fb_base) = (state.bar5, state.doorbell_bar, state.b, state.fb_base);
+    // The 1080p frame is written but does not match the CPU frame
+    // yet (untouched counts show both planes written, feedback
+    // clean), so one boot tries each Mesa-plausible surface
+    // geometry and the caller exact-matches every candidate:
+    // 0 current pitch/chroma, 1 unpadded pitch, 2 64-aligned
+    // luma surface height for the chroma offset, 3 display-height
+    // chroma offset, 4 DPB pitch equals target pitch, 5 coded
+    // dimensions in create/decode.
+    let mut candidates = Vec::new();
+    for variant in 0..6u32 {
+        let pitch = if variant == 1 { sps.coded_width } else { base_pitch };
+        let chroma_off = match variant {
+            2 => pitch * ((sps.height + 63) & !63),
+            3 => pitch * sps.height,
+            _ => pitch * sps.coded_height,
+        };
+        let dt_size = chroma_off + pitch * sps.coded_height / 2;
+        let (msg_width, msg_height) = if variant == 5 {
+            (sps.coded_width, sps.coded_height)
+        } else {
+            (sps.width, sps.height)
+        };
     // Zero session/embedded, prefill DPB and target so unwritten
     // bytes show in the surface scan below.
     for off in (session_off..emb_off + 0x1_0000).step_by(4) {
@@ -2254,14 +2282,14 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
     for off in (emb_off + S5_IT_OFFSET..emb_off + S5_IT_OFFSET + 224).step_by(4) {
         vram_write32(bar5, off, 0x1010_1010);
     }
-    let handle = S5_STREAM_HANDLE ^ 0x100;
+    let handle = S5_STREAM_HANDLE ^ 0x100 ^ variant;
     // Create/decode width and height are the display size in Mesa
     // (param.max_width/max_height, cmd.width/cmd.height), not the
     // coded 1088 height.
     let create: [u32; 14] = [
         40, 56, 1, 0, handle, 0,
         1, 40, 16, 0,
-        7, 0, sps.width, sps.height,
+        7, 0, msg_width, msg_height,
     ];
     for (i, v) in create.iter().enumerate() {
         vram_write32(bar5, emb_off + (i as u64) * 4, *v);
@@ -2278,8 +2306,8 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
     );
     state.ring_dw = next_dw;
     if !ok {
-        hw_log("hw_h264 used=false reason=create-fence-timeout\n".into());
-        return None;
+        hw_log(format!("hw_h264 variant={variant} used=false reason=create-fence-timeout\n"));
+        continue;
     }
     for off in (emb_off..emb_off + 1408).step_by(4) {
         vram_write32(bar5, off, 0);
@@ -2294,20 +2322,20 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
     }
     let mut decode = [0u32; 47];
     decode[0] = 7;
-    decode[2] = sps.width;
-    decode[3] = sps.height;
+    decode[2] = msg_width;
+    decode[3] = msg_height;
     decode[4] = (bitstream.len() as u32 + 127) & !127;
     decode[5] = dpb_size;
     decode[6] = dt_size;
     decode[9] = hw_ctx_size;
     decode[10] = 131_072;
     decode[17] = 0xa1f;
-    decode[18] = align(sps.width, 32); // db_pitch
+    decode[18] = if variant == 4 { pitch } else { align(sps.width, 32) }; // db_pitch
     decode[19] = align(sps.height, 64); // db_aligned_height
     decode[25] = pitch;
     decode[26] = pitch / 2;
     decode[36] = chroma_off;
-    decode[41] = align(sps.width / 2, 32); // db_pitch_uv
+    decode[41] = if variant == 4 { pitch / 2 } else { align(sps.width / 2, 32) }; // db_pitch_uv
     for (i, v) in decode.iter().enumerate() {
         vram_write32(bar5, emb_off + 56 + (i as u64) * 4, *v);
     }
@@ -2365,8 +2393,8 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
     );
     state.ring_dw = next_dw;
     if !ok {
-        hw_log("hw_h264 used=false reason=decode-fence-timeout\n".into());
-        return None;
+        hw_log(format!("hw_h264 variant={variant} used=false reason=decode-fence-timeout\n"));
+        continue;
     }
     // Read the NV12 target back dword-wise and unpack planes.
     let mut snap = Vec::with_capacity(dt_size as usize);
@@ -2409,7 +2437,7 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
         }
     }
     hw_log(format!(
-        "hw_h264 decoded=true width={} height={} coded={}x{} pitch={pitch} dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size} bsd_size={} sps_flags={sps_flags} pps_flags={pps_flags} avc5={:#x} avc6={:#x} create_polls={create_polls} decode_polls={decode_polls} untouched={untouched} untouched_y={untouched_y} untouched_uv={untouched_uv} dpb_untouched_head={dpb_untouched_head} first_y=[{:#04x},{:#04x},{:#04x},{:#04x}] feedback=[{:#x},{:#x},{:#x},{:#x}]\n",
+        "hw_h264 variant={variant} decoded=true width={} height={} coded={}x{} pitch={pitch} dpb_size={dpb_size} hw_ctx_size={hw_ctx_size} dt_size={dt_size} bsd_size={} sps_flags={sps_flags} pps_flags={pps_flags} avc5={:#x} avc6={:#x} create_polls={create_polls} decode_polls={decode_polls} untouched={untouched} untouched_y={untouched_y} untouched_uv={untouched_uv} dpb_untouched_head={dpb_untouched_head} first_y=[{:#04x},{:#04x},{:#04x},{:#04x}] feedback=[{:#x},{:#x},{:#x},{:#x}]\n",
         sps.width,
         sps.height,
         sps.coded_width,
@@ -2423,7 +2451,10 @@ pub fn hw_decode_idr(avcc: &[u8], packet: &[u8]) -> Option<(u32, u32, Vec<u8>, V
         vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 8),
         vram_read32(bar5, emb_off + S5_FEEDBACK_OFFSET + 12),
     ));
-    Some((sps.width, sps.height, y, u, v))
+        candidates.push((variant, sps.width, sps.height, y, u, v));
+    }
+    candidates
+
 }
 
 /// Record whether the hardware frame matched the CPU frame and
@@ -2433,4 +2464,66 @@ pub fn note_hw_result(exact: bool, width: u32, height: u32) {
         "hw_h264 used={exact} exact_match={exact} width={width} height={height} fallback={}\n",
         if exact { "none" } else { "cpu" }
     ));
+}
+
+/// Compare one hardware candidate with the CPU frame, logging
+/// match counts and the first bad luma/chroma positions so a
+/// mismatch names its exact row instead of guessing.
+pub fn compare_hw_candidate(
+    variant: u32,
+    hw_y: &[u8],
+    hw_u: &[u8],
+    hw_v: &[u8],
+    cpu_y: &[u8],
+    cpu_u: &[u8],
+    cpu_v: &[u8],
+    width: u32,
+    height: u32,
+) -> bool {
+    let scan = |hw: &[u8], cpu: &[u8], row_width: usize| {
+        let mut matched = 0usize;
+        let mut first_bad = usize::MAX;
+        let mut bad_rows = 0usize;
+        let mut max_diff = 0u32;
+        for (i, (&a, &b)) in hw.iter().zip(cpu.iter()).enumerate() {
+            if a == b {
+                matched += 1;
+            } else {
+                if first_bad == usize::MAX {
+                    first_bad = i;
+                }
+                max_diff = max_diff.max((a as i32 - b as i32).unsigned_abs());
+            }
+        }
+        if row_width > 0 {
+            for (hw_row, cpu_row) in hw.chunks(row_width).zip(cpu.chunks(row_width)) {
+                if hw_row != cpu_row {
+                    bad_rows += 1;
+                }
+            }
+        }
+        (matched, first_bad, bad_rows, max_diff)
+    };
+    let (y_match, y_bad, y_bad_rows, y_max) = scan(hw_y, cpu_y, width as usize);
+    let cw = width.div_ceil(2) as usize;
+    let (u_match, u_bad, u_bad_rows, u_max) = scan(hw_u, cpu_u, cw);
+    let (v_match, v_bad, v_bad_rows, v_max) = scan(hw_v, cpu_v, cw);
+    let pos = |bad: usize, row_width: usize| {
+        if bad == usize::MAX {
+            (u32::MAX, u32::MAX)
+        } else {
+            ((bad / row_width) as u32, (bad % row_width) as u32)
+        }
+    };
+    let (y_row, y_col) = pos(y_bad, width as usize);
+    let (u_row, u_col) = pos(u_bad, cw);
+    let (v_row, v_col) = pos(v_bad, cw);
+    let exact = hw_y == cpu_y && hw_u == cpu_u && hw_v == cpu_v;
+    hw_log(format!(
+        "hw_h264 variant={variant} compare exact={exact} y_match={y_match}/{} u_match={u_match}/{} v_match={v_match}/{} first_bad_y=row{y_row}col{y_col} first_bad_u=row{u_row}col{u_col} first_bad_v=row{v_row}col{v_col} bad_rows_y={y_bad_rows}/{height} bad_rows_u={u_bad_rows} bad_rows_v={v_bad_rows} max_diff_y={y_max} max_diff_u={u_max} max_diff_v={v_max}\n",
+        cpu_y.len(),
+        cpu_u.len(),
+        cpu_v.len(),
+    ));
+    exact
 }
