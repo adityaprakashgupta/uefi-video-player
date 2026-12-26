@@ -156,7 +156,7 @@ pub fn saturate_idct_sample(value: i32, bits_per_pixel: u32) -> i32 {
 #[inline]
 fn idct_1d(input: &[f64; N]) -> [f64; N] {
     let cos = cos_table();
-    let scale = (2.0_f64 / N as f64).sqrt();
+    let scale = 0.5; // sqrt(2/8), exact
     // Each output accumulates its terms in ascending `u`, exactly as
     // the defining sum reads; the loops are nested `u`-outer so the
     // eight accumulators advance together, and a zero input (whose
@@ -183,7 +183,7 @@ fn idct_1d(input: &[f64; N]) -> [f64; N] {
 #[cfg(test)]
 fn idct_1d_reference(input: &[f64; N]) -> [f64; N] {
     let cos = cos_table();
-    let scale = (2.0_f64 / N as f64).sqrt();
+    let scale = 0.5; // sqrt(2/8), exact
     let mut output = [0.0f64; N];
     for x in 0..N {
         let mut acc = 0.0f64;
@@ -295,7 +295,11 @@ const HALF_INTEGER_TOLERANCE: f64 = 1e-8;
 /// half-integers (within [`HALF_INTEGER_TOLERANCE`]) per `rounding`.
 #[inline]
 fn round_to_integer(value: f64, rounding: HalfIntegerRounding) -> i32 {
-    let below = value.floor();
+    // Cast-based floor: IDCT outputs are bounded by a few thousand, and
+    // libm floor/round calls dominated this path on UEFI. Exact for
+    // every finite value in i32 range.
+    let trunc = value as i32;
+    let below = if value < trunc as f64 { trunc - 1 } else { trunc } as f64;
     if (value - below - 0.5).abs() < HALF_INTEGER_TOLERANCE {
         let below = below as i32;
         return match rounding {
@@ -309,7 +313,7 @@ fn round_to_integer(value: f64, rounding: HalfIntegerRounding) -> i32 {
             HalfIntegerRounding::ToEven => below + (below & 1),
         };
     }
-    value.round() as i32
+    if value - below >= 0.5 { below as i32 + 1 } else { below as i32 }
 }
 
 /// [`idct_8x8`] with an explicit [`HalfIntegerRounding`] for the
@@ -342,7 +346,7 @@ pub fn idct_8x8_rounded(
     // per-column sum, and a row of the row pass that is entirely zero
     // (its terms are exact zeros) is skipped.
     let cos = cos_table();
-    let scale = (2.0_f64 / N as f64).sqrt();
+    let scale = 0.5; // sqrt(2/8), exact
     let mut full = [[0.0f64; N]; N];
     for v in 0..N {
         if !row_coded[v] {
