@@ -1441,22 +1441,23 @@ fn stage5_log(
         // so variants move the chroma offset and the snapshot scan
         // below pinpoints where firmware actually writes chroma.
         decode[41] = 0; // db_pitch_uv, AV1 only in Mesa
-        let dt_pitch: u32 = if variant == 2 { 128 } else { 256 };
-        let dt_uv_pitch: u32 = match variant {
-            1 => 256,
-            5 => 64,
-            _ => dt_pitch / 2,
-        };
-        let chroma_off: u32 = match variant {
-            2 => 16_384,
-            3 => 24_576,
-            4 => 40_960,
-            _ => dt_pitch * 128,
-        };
+        // Log evidence 2026-12-29: variant5 (dt_uv_pitch=64) gave
+        // y_match=16384/16384 full, uv_match=83/8192, chroma blocks
+        // almost untouched; variant0 (uv128) gave y 16352 (first
+        // 32 bytes ca/de) and best_uv 4106/8192 at pitch256.
+        // Order control first: repeat uv64 first, uv128 second.
+        // Then chromaV offsets, dt_out_format, db_pitch_uv, and a
+        // moved chroma offset, all on the uv64 base.
+        let dt_pitch: u32 = 256;
+        let dt_uv_pitch: u32 = if variant == 1 { 128 } else { 64 };
+        let chroma_off: u32 = if variant == 5 { 40_960 } else { dt_pitch * 128 };
         decode[25] = dt_pitch;
         decode[26] = dt_uv_pitch;
         decode[28] = 0; // dt_swizzle_mode linear
-        decode[29] = if variant == 1 { 1 } else { 0 }; // dt_array_mode
+        decode[29] = 0; // dt_array_mode linear
+        if variant == 2 { decode[38] = chroma_off + 4096; decode[39] = chroma_off + 4096; } // dt_chromaV top/bottom
+        if variant == 3 { decode[31] = 1; } // dt_out_format
+        if variant == 4 { decode[41] = 64; } // db_pitch_uv
         decode[22] = decode[29]; // db_array_mode
         decode[36] = chroma_off; // dt_chroma_top_offset
         decode[37] = chroma_off; // dt_chroma_bottom_offset = top, progressive
@@ -1606,6 +1607,52 @@ fn stage5_log(
                 }
             }
             log_line!("vcn-probe stage5 variant={variant} dpb_y_match={dpb_y_match}/16384\n");
+            // Per-plane UV match at readback pitches 128/256 and a
+            // DPB snapshot scan: if DPB holds correct chroma, the
+            // decode is right and only target layout is wrong.
+            for rp in [128u64, 256] {
+                let (mut um, mut vm) = (0u32, 0u32);
+                for i in 0..4096u64 {
+                    let (crow, ccol) = (i / 64, i % 64);
+                    let base = S5_TARGET_OFF + decode[36] as u64 + crow * rp + ccol * 2;
+                    if vram_read_byte(bar5, base) == frame.u[i as usize] { um += 1; }
+                    if vram_read_byte(bar5, base + 1) == frame.v[i as usize] { vm += 1; }
+                }
+                log_line!("vcn-probe stage5 variant={variant} uv_planes pitch={rp} u_match={um}/4096 v_match={vm}/4096\n");
+            }
+            let mut dpb = Vec::with_capacity(0x6000);
+            for off in (0..0x6000u64).step_by(4) {
+                dpb.extend_from_slice(&vram_read32(bar5, S5_DPB_OFF + off).to_le_bytes());
+            }
+            let mut dpb_blocks = [0u32; 6];
+            for (i, byte) in dpb.iter().enumerate() {
+                if *byte == 0xa5 { dpb_blocks[i / 4096] += 1; }
+            }
+            let (mut dbest, mut doff, mut dpitch, mut dmode) = (0u32, 0usize, 0usize, 0u32);
+            for cand_off in (0..=16_384usize).step_by(256) {
+                for cand_pitch in [64usize, 128, 256] {
+                    if cand_off + cand_pitch * 64 > dpb.len() { continue; }
+                    for mode in 0..2u32 {
+                        let mut matches = 0u32;
+                        for plane in 0..2usize {
+                            for i in 0..4096usize {
+                                let (crow, ccol) = (i / 64, i % 64);
+                                let idx = if mode == 0 {
+                                    cand_off + crow * cand_pitch + ccol * 2 + plane
+                                } else {
+                                    cand_off + plane * cand_pitch * 64 + crow * cand_pitch + ccol
+                                };
+                                if idx < dpb.len() {
+                                    let cpu = if plane == 0 { frame.u[i] } else { frame.v[i] };
+                                    if dpb[idx] == cpu { matches += 1; }
+                                }
+                            }
+                        }
+                        if matches > dbest { dbest = matches; doff = cand_off; dpitch = cand_pitch; dmode = mode; }
+                    }
+                }
+            }
+            log_line!("vcn-probe stage5 variant={variant} dpb_scan blocks_untouched={dpb_blocks:?} best_uv match={dbest}/8192 off={doff} pitch={dpitch} mode={dmode}\n");
             // Snapshot the whole target allocation once (dword reads)
             // and pinpoint the chroma layout from evidence: untouched
             // bytes per 4 KiB block, Y mismatches per 16 rows, and the
