@@ -1,6 +1,6 @@
 #[path = "../../../src/presentation.rs"]
 mod presentation;
-use presentation::{scale, should_skip};
+use presentation::{convert_row_420_8bit, scale, should_skip, ColorConverter, ColorMatrix};
 
 #[test]
 fn slow_decode_cannot_suppress_display_for_the_rest_of_the_clip() {
@@ -68,7 +68,6 @@ fn scale_matches_the_old_pixel_coordinates() {
     }
 }
 
-use presentation::{ColorConverter, ColorMatrix};
 
 fn close(actual: (u8, u8, u8), expected: (i32, i32, i32), tol: i32) {
     let a = [actual.0 as i32, actual.1 as i32, actual.2 as i32];
@@ -142,4 +141,37 @@ fn rgb_planes_pass_through_scaled() {
     assert_eq!(c.convert(10, 20, 30), (30, 10, 20));
     let c = ColorConverter::new(10, ColorMatrix::Rgb, true);
     assert_eq!(c.convert(1023, 0, 512), (128, 255, 0));
+}
+
+#[test]
+fn convert_row_420_8bit_matches_scalar_converter() {
+    for (matrix, full) in [
+        (ColorMatrix::Bt601, false),
+        (ColorMatrix::Bt709, false),
+        (ColorMatrix::Bt2020, true),
+        (ColorMatrix::Rgb, false),
+    ] {
+        let converter = ColorConverter::new(8, matrix, full);
+        let width = 1919usize;
+        let y: Vec<u8> = (0..width).map(|i| (i * 37 % 256) as u8).collect();
+        let u: Vec<u8> = (0..width.div_ceil(2)).map(|i| (i * 91 % 256) as u8).collect();
+        let v: Vec<u8> = (0..width.div_ceil(2)).map(|i| (255 - i * 53 % 256) as u8).collect();
+        for bgr in [true, false] {
+            let mut out = vec![0u32; width];
+            convert_row_420_8bit(&converter, &y, &u, &v, &mut out, bgr);
+            for x in 0..width {
+                let (r, g, b) = converter.convert(
+                    i32::from(y[x]),
+                    i32::from(u[x / 2]),
+                    i32::from(v[x / 2]),
+                );
+                let expected = if bgr {
+                    u32::from(b) | u32::from(g) << 8 | u32::from(r) << 16
+                } else {
+                    u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16
+                };
+                assert_eq!(out[x], expected, "matrix={matrix:?} full={full} bgr={bgr} x={x}");
+            }
+        }
+    }
 }

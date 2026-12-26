@@ -175,6 +175,42 @@ fn process_rows() {
     if target_w == 0 || target_h == 0 {
         return;
     }
+    // Native-resolution 8-bit 4:2:0 fast path: row conversion with
+    // SSSE3/SSE4.1 lanes, no column table or per-pixel bounds work.
+    // Bit-identical to the generic path below at this geometry.
+    if bit_depth == 8
+        && chroma_sub_x
+        && chroma_sub_y
+        && target_w == source_w
+        && target_h == source_h
+        && chroma_w == source_w.div_ceil(2)
+    {
+        loop {
+            let start = NEXT_ROW.fetch_add(32, Ordering::AcqRel);
+            if start >= target_h {
+                break;
+            }
+            let end = (start + 32).min(target_h);
+            for row in start..end {
+                // SAFETY: same published-buffer contract as below.
+                unsafe {
+                    let y_row = core::slice::from_raw_parts(y.add(row * source_w), source_w);
+                    let u_row =
+                        core::slice::from_raw_parts(u.add((row / 2) * chroma_w), chroma_w);
+                    let v_row =
+                        core::slice::from_raw_parts(v.add((row / 2) * chroma_w), chroma_w);
+                    let out = core::slice::from_raw_parts_mut(
+                        pixels.add(row * dest_stride),
+                        target_w,
+                    );
+                    crate::presentation::convert_row_420_8bit(
+                        &converter, y_row, u_row, v_row, out, bgr,
+                    );
+                }
+            }
+        }
+        return;
+    }
     loop {
         let start = NEXT_ROW.fetch_add(32, Ordering::AcqRel);
         if start >= target_h {

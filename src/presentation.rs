@@ -141,3 +141,133 @@ impl ColorConverter {
         )
     }
 }
+
+/// Convert one row of 8-bit 4:2:0 samples to packed BGR/RGB u32
+/// pixels at native resolution (no scaling). Bit-identical to
+/// calling [`ColorConverter::convert`] per pixel with chroma
+/// duplicated horizontally. SSSE3/SSE4.1 path processes four
+/// pixels per i32-lane vector; the scalar tail and non-x86_64
+/// builds use the reference converter.
+pub fn convert_row_420_8bit(
+    converter: &ColorConverter,
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    out: &mut [u32],
+    bgr: bool,
+) {
+    let width = out.len().min(y_row.len());
+    let mut x = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is x86-64 baseline; the i32 multiply
+        // (_mm_mullo_epi32) needs SSE4.1, which the UEFI build
+        // enables globally via rustflags and host builds get from
+        // the same flags in CI. Guard with target_feature cfg so
+        // a plain host build falls back to scalar.
+        #[cfg(target_feature = "sse4.1")]
+        unsafe {
+            x = convert_row_420_8bit_sse41(converter, y_row, u_row, v_row, out, bgr);
+        }
+    }
+    while x < width {
+        let cx = (x / 2).min(u_row.len().saturating_sub(1));
+        let (r, g, b) = converter.convert(
+            i32::from(y_row[x]),
+            i32::from(u_row[cx]),
+            i32::from(v_row[cx]),
+        );
+        out[x] = if bgr {
+            u32::from(b) | u32::from(g) << 8 | u32::from(r) << 16
+        } else {
+            u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16
+        };
+        x += 1;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+unsafe fn convert_row_420_8bit_sse41(
+    converter: &ColorConverter,
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    out: &mut [u32],
+    bgr: bool,
+) -> usize {
+    use core::arch::x86_64::*;
+    let width = out.len().min(y_row.len());
+    if converter.rgb || width < 4 || u_row.len() < width.div_ceil(2) || v_row.len() < width.div_ceil(2) {
+        return 0;
+    }
+    // Coefficients in the same fixed-point form as convert():
+    // legacy BT.601 uses >>8 with +128 rounding, the generic path
+    // uses >>14 with +8192. Express both as (yy*c + k*chroma +
+    // round) >> shift with per-channel chroma coefficients.
+    let (yy_c, rv_c, gu_c, gv_c, bu_c, round, shift, y_off, c_center) =
+        if converter.legacy_bt601 {
+            (298, 409, -100, -208, 516, 128, 8, 16, 128)
+        } else {
+            (
+                converter.yy,
+                converter.rv,
+                converter.gu,
+                converter.gv,
+                converter.bu,
+                8192,
+                14,
+                converter.y_offset,
+                converter.c_center,
+            )
+        };
+    let yy_v = _mm_set1_epi32(yy_c);
+    let rv_v = _mm_set1_epi32(rv_c);
+    let gu_v = _mm_set1_epi32(gu_c);
+    let gv_v = _mm_set1_epi32(gv_c);
+    let bu_v = _mm_set1_epi32(bu_c);
+    let round_v = _mm_set1_epi32(round);
+    let y_off_v = _mm_set1_epi32(y_off);
+    let c_center_v = _mm_set1_epi32(c_center);
+    let zero = _mm_setzero_si128();
+    let max_v = _mm_set1_epi32(255);
+    let mut x = 0usize;
+    while x + 4 <= width {
+        // Load 4 luma bytes and 2 chroma bytes, widen to i32 lanes,
+        // duplicate chroma lanes horizontally (x/2 mapping).
+        let y4 = _mm_cvtsi32_si128(i32::from_le_bytes([
+            y_row[x], y_row[x + 1], y_row[x + 2], y_row[x + 3],
+        ]));
+        let yv = _mm_cvtepu8_epi32(y4);
+        let cx = x / 2;
+        let u2 = _mm_cvtsi32_si128(i32::from(u16::from_le_bytes([u_row[cx], u_row[cx + 1]])));
+        let v2 = _mm_cvtsi32_si128(i32::from(u16::from_le_bytes([v_row[cx], v_row[cx + 1]])));
+        let uv = _mm_shuffle_epi32(_mm_cvtepu8_epi32(u2), 0b01_01_00_00);
+        let vv = _mm_shuffle_epi32(_mm_cvtepu8_epi32(v2), 0b01_01_00_00);
+        let c = _mm_sub_epi32(yv, y_off_v);
+        let d = _mm_sub_epi32(uv, c_center_v);
+        let e = _mm_sub_epi32(vv, c_center_v);
+        let yy = _mm_mullo_epi32(yy_v, c);
+        let clamp = |value: __m128i| {
+            let shifted = if shift == 8 {
+                _mm_srai_epi32(_mm_add_epi32(value, round_v), 8)
+            } else {
+                _mm_srai_epi32(_mm_add_epi32(value, round_v), 14)
+            };
+            _mm_min_epi32(_mm_max_epi32(shifted, zero), max_v)
+        };
+        let r = clamp(_mm_add_epi32(yy, _mm_mullo_epi32(rv_v, e)));
+        let g = clamp(_mm_add_epi32(
+            yy,
+            _mm_add_epi32(_mm_mullo_epi32(gu_v, d), _mm_mullo_epi32(gv_v, e)),
+        ));
+        let b = clamp(_mm_add_epi32(yy, _mm_mullo_epi32(bu_v, d)));
+        let (lo, mid, hi) = if bgr { (b, g, r) } else { (r, g, b) };
+        let packed = _mm_or_si128(
+            lo,
+            _mm_or_si128(_mm_slli_epi32(mid, 8), _mm_slli_epi32(hi, 16)),
+        );
+        _mm_storeu_si128(out.as_mut_ptr().add(x).cast::<__m128i>(), packed);
+        x += 4;
+    }
+    x
+}
