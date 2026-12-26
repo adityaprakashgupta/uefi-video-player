@@ -34,11 +34,6 @@ const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
 
 #[entry]
 fn main() -> Status {
-    // Record the BSP and prewarm the arena reserve before anything
-    // allocates: the picker runs before playback, and with an empty
-    // reserve its first small allocation returned null and panicked
-    // at boot ("memory allocation of 64 bytes failed").
-    let _arena = arena::init_bsp();
     let _simd_mode = enable_sse_avx();
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
@@ -637,14 +632,9 @@ impl Renderer {
             dims: (screen_width, screen_height),
         })
         .map_err(|error| format!("could not clear display: {error:?}"))?;
-        // Ten chunks (160 MiB) of reserve, topped up here after the
-        // file and PCM are already in RAM, for AP decode allocations
-        // (luma planes are 4 MiB class) that cannot call Boot
-        // Services. This used to reserve 640 MiB by a stale target
-        // formula; allocating and later freeing that much fragmented
-        // firmware memory until the next play's large allocation
-        // failed in audio decode.
-        arena::prewarm(10);
+        // Pre-picker behaviour: prewarm four 64 MiB chunks on the BSP
+        // before AP workers start, after file and PCM are in RAM.
+        arena::prewarm(4);
         let workers = mp::Workers::start();
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
@@ -969,10 +959,6 @@ fn play_video(
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
     while frame_queue.len() < 16 && packet_index < video_packets.len() {
-        // BSP tops the arena reserve up between packets: AP decode
-        // workers cannot call Boot Services to refill it themselves,
-        // and an AP allocation failure deadlocks the picture pipeline.
-        arena::prewarm(10);
         decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue)?;
         packet_index += 1;
     }
@@ -1260,9 +1246,6 @@ fn play_video(
                 continue 'playback;
             }
         }
-        // Keep the arena reserve topped up from the BSP before
-        // submitting more decode work (see prefill loop).
-        arena::prewarm(10);
         while frame_queue.len() < 16 && packet_index < video_packets.len() {
             let decode_t0 = rdtsc();
             if let Err(error) = decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue) {
