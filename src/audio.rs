@@ -69,13 +69,20 @@ pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
     }
 
     let mut decoder = make_decoder(codec)?;
-    let mut samples = Vec::new();
+    // Reserve the whole track up front from the container duration:
+    // growing by doubling reallocates through ever-larger contiguous
+    // blocks and copies, and on a second picker play the fragmented
+    // firmware memory could not supply the next doubling, panicking
+    // mid audio-decode with the picker still on screen.
+    let estimated_frames =
+        (media.duration_us as u128 * u128::from(OUTPUT_SAMPLE_RATE) / 1_000_000) as usize;
+    let mut samples = Vec::with_capacity(estimated_frames * OUTPUT_CHANNELS);
     for packet in &packets {
         decoder.decode_packet(packet, &mut samples)?;
     }
     decoder.finish(&mut samples)?;
 
-    let mut output = convert_to_stereo_48k(&samples, decoder.sample_rate(), decoder.channels());
+    let mut output = convert_to_stereo_48k(samples, decoder.sample_rate(), decoder.channels());
     let first_pts_us = packets.first().map(|packet| packet.pts_us).unwrap_or(0);
     if first_pts_us > 0 {
         let silence_frames =
@@ -547,7 +554,7 @@ impl AudioDecoder for TrueHdAdapter {
         if native.is_empty() {
             return Err(String::from("TrueHD decode failed: no frames decoded"));
         }
-        output.extend(convert_to_stereo_48k(&native, rate, channels));
+        output.extend(convert_to_stereo_48k(native, rate, channels));
         Ok(())
     }
 }
@@ -736,8 +743,14 @@ where
 /// interleaved i16 at any channel count to stereo (mono duplicated,
 /// extra channels averaged into their side) and linearly resample
 /// to 48 kHz.
-fn convert_to_stereo_48k(samples: &[i16], sample_rate: u32, channels: usize) -> Vec<i16> {
+fn convert_to_stereo_48k(samples: Vec<i16>, sample_rate: u32, channels: usize) -> Vec<i16> {
     let channels = channels.max(1);
+    // Already in output format: hand the buffer back instead of
+    // allocating a second whole-track PCM buffer beside the first.
+    if sample_rate == OUTPUT_SAMPLE_RATE && channels == OUTPUT_CHANNELS {
+        return samples;
+    }
+    let samples = &samples[..];
     let input_frames = samples.len() / channels;
     if input_frames == 0 {
         return Vec::new();

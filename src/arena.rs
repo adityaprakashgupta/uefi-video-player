@@ -32,15 +32,18 @@ const CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const CHUNK_FALLBACKS: [usize; 3] = [CHUNK_BYTES, 4 * 1024 * 1024, 1024 * 1024];
 const BOOTSTRAP_BYTES: usize = 8 * 1024 * 1024;
 const BUCKETS: usize = 40; // size classes 16 .. 2^43
-/// Allocations at or above this go straight to UEFI pages on the BSP.
-/// The arena chunk is 64 MiB, so a 110 MiB file buffer (128 MiB size
-/// class) previously overflowed the chunk and corrupted memory.
-/// 32 MiB, not 8: frame buffers are allocated on AP decode workers,
-/// which must never call Boot Services, and a growing Vec on an AP
-/// (slice backup clone, packet store) can cross an 8 MiB class
-/// boundary mid-decode. Only the file, PCM and packet-store buffers
-/// reach 32 MiB, and those are allocated and freed on the BSP.
-const LARGE_THRESHOLD: usize = 32 * 1024 * 1024;
+/// Allocations larger than this go straight to UEFI pages on the BSP,
+/// at their exact page count. The old power-of-two classes rounded
+/// a 110 MiB file up to 128 MiB and a 33 MiB PCM buffer up to
+/// 64 MiB of contiguous firmware pages; after a first play had
+/// allocated and freed a 640 MiB arena reserve, fragmented memory
+/// could not supply that on the second play and the player
+/// panicked in audio decode with the picker still on screen
+/// (VP9 12-bit finished, reset reclaimed 768 MiB, then the 720p
+/// file froze at "audio decode start"). Frame planes allocated on
+/// AP decode workers stay at or below 4 MiB class, so only BSP
+/// buffers (file, PCM) take this path.
+const LARGE_THRESHOLD: usize = 8 * 1024 * 1024;
 /// Buddy coalescing merges freed blocks back up to this size. A
 /// low-resolution play splits the 4 MiB-class blocks a 1080p play
 /// freed into 1 MiB and smaller pieces; without coalescing the next
@@ -246,11 +249,16 @@ pub fn snapshot() -> Stats {
 /// next play's AP allocations had nowhere to go. Topping up only
 /// allocates the missing chunks, so repeated calls do not leak.
 pub fn prewarm(chunks: usize) -> Stats {
-    // Target is bytes, not chunk count: when a 64 MiB contiguous
-    // chunk allocation fails, allocate_chunk falls back to 16/4 MiB
-    // chunks, and a count-based target then reports a full reserve
-    // that holds a fraction of the expected memory.
-    let target_bytes = chunks * 64 * 1024 * 1024;
+    // Target is bytes, not chunk count: when a full chunk allocation
+    // fails, allocate_chunk falls back to smaller chunks, and a
+    // count-based target then reports a full reserve that holds a
+    // fraction of the expected memory. The target used to be
+    // chunks * 64 MiB from when chunks were 64 MiB; after chunks
+    // shrank to 16 MiB that silently quadrupled the reserve to
+    // 640 MiB, whose allocation and later freeing fragmented
+    // firmware memory until the next play's large contiguous
+    // allocation failed.
+    let target_bytes = chunks * CHUNK_BYTES;
     loop {
         lock();
         // SAFETY: lock held, STATE only touched under lock.
@@ -413,16 +421,38 @@ pub struct ArenaAllocator;
 unsafe impl GlobalAlloc for ArenaAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let size = class_size(&layout);
-        if size >= LARGE_THRESHOLD {
-            // Large buffers (video file, PCM, packet store) are allocated
-            // and freed on the BSP, so Boot Services pages are safe here.
-            // AP decode allocations stay below this threshold.
+        if layout.size() > LARGE_THRESHOLD {
+            // Large buffers (video file, PCM, pixels) are allocated
+            // and freed on the BSP, so Boot Services pages are safe
+            // here. Exact page count, not the power-of-two class:
+            // rounding 110 MiB up to 128 MiB of contiguous pages is
+            // what fragmented firmware memory refused on play two.
+            // AP decode allocations stay below this threshold; an AP
+            // reaching here gets null rather than a Boot Services
+            // call that hangs the machine.
+            if !on_bsp() {
+                return null_mut();
+            }
+            let extra = if layout.align() > 4096 { layout.align() / 4096 } else { 0 };
+            let pages = layout.size().div_ceil(4096) + extra;
             return match boot::allocate_pages(
                 AllocateType::AnyPages,
                 MemoryType::LOADER_DATA,
-                size / 4096,
+                pages,
             ) {
-                Ok(ptr) => ptr.as_ptr(),
+                Ok(ptr) => {
+                    let base = ptr.as_ptr() as usize;
+                    if extra == 0 {
+                        base as *mut u8
+                    } else {
+                        // Align up inside the extra pages and stash
+                        // the base just before the returned pointer
+                        // so dealloc can free the whole allocation.
+                        let aligned = (base + 8 + layout.align() - 1) & !(layout.align() - 1);
+                        unsafe { *((aligned - 8) as *mut usize) = base };
+                        aligned as *mut u8
+                    }
+                }
                 Err(_) => null_mut(),
             };
         }
@@ -505,11 +535,20 @@ unsafe impl GlobalAlloc for ArenaAllocator {
             return;
         }
         let size = class_size(&layout);
-        if size >= LARGE_THRESHOLD {
-            if let Some(ptr) = core::ptr::NonNull::new(ptr) {
-                // SAFETY: large allocations come from allocate_pages above
-                // with exactly size/4096 pages, freed on the BSP.
-                let _ = unsafe { boot::free_pages(ptr, size / 4096) };
+        if layout.size() > LARGE_THRESHOLD {
+            let extra = if layout.align() > 4096 { layout.align() / 4096 } else { 0 };
+            let base = if extra == 0 {
+                ptr
+            } else {
+                // SAFETY: alloc stashed the page base before ptr.
+                unsafe { *((ptr as usize - 8) as *const usize) as *mut u8 }
+            };
+            if let Some(ptr) = core::ptr::NonNull::new(base) {
+                // SAFETY: large allocations come from allocate_pages
+                // above with exactly this page count, freed on BSP.
+                let _ = unsafe {
+                    boot::free_pages(ptr, layout.size().div_ceil(4096) + extra)
+                };
             }
             return;
         }
