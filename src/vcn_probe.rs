@@ -1431,17 +1431,36 @@ fn stage5_log(
         decode[17] = 0xa1f;
         decode[18] = 128; // db_pitch
         decode[19] = 128; // db_aligned_height
-        decode[41] = if variant == 5 { 256 } else { 128 }; // db_pitch_uv, bytes
+        // Mesa rvcn_dec_message_decode: dt_uv_pitch = dt_pitch / 2
+        // (chroma row is 64 UV pairs = 128 bytes at pitch 256),
+        // db_pitch_uv is set for AV1 only, dt_array_mode is
+        // RDECODE_ARRAY_MODE_LINEAR, and dt_chroma_top_offset is the
+        // chroma surface offset (luma slice size). Log evidence at
+        // chroma offset 32768: y_match=16352/16384 but
+        // uv_match=1436/8192 with only ~4096 chroma bytes written,
+        // so variants move the chroma offset and the snapshot scan
+        // below pinpoints where firmware actually writes chroma.
+        decode[41] = 0; // db_pitch_uv, AV1 only in Mesa
         let dt_pitch: u32 = if variant == 2 { 128 } else { 256 };
-        let dt_uv_pitch: u32 = if variant == 3 { 128 } else { dt_pitch };
+        let dt_uv_pitch: u32 = match variant {
+            1 => 256,
+            5 => 64,
+            _ => dt_pitch / 2,
+        };
+        let chroma_off: u32 = match variant {
+            2 => 16_384,
+            3 => 24_576,
+            4 => 40_960,
+            _ => dt_pitch * 128,
+        };
         decode[25] = dt_pitch;
         decode[26] = dt_uv_pitch;
-        decode[28] = if variant == 4 { 1 } else { 0 }; // dt_swizzle_mode
-        decode[29] = if variant == 1 { 0 } else { 1 }; // dt_array_mode GFX9
+        decode[28] = 0; // dt_swizzle_mode linear
+        decode[29] = if variant == 1 { 1 } else { 0 }; // dt_array_mode
         decode[22] = decode[29]; // db_array_mode
-        decode[36] = dt_pitch * 128; // dt_chroma_top_offset
-        decode[37] = decode[36]; // dt_chroma_bottom_offset = top, progressive
-        decode[6] = dt_pitch * 128 + dt_uv_pitch * 64; // dt_size, pitched
+        decode[36] = chroma_off; // dt_chroma_top_offset
+        decode[37] = chroma_off; // dt_chroma_bottom_offset = top, progressive
+        decode[6] = chroma_off + dt_uv_pitch * 64; // dt_size
         for (i, v) in decode.iter().enumerate() {
             vram_write32(bar5, S5_EMB_OFF + 56 + (i as u64) * 4, *v);
         }
@@ -1474,8 +1493,8 @@ fn stage5_log(
         // Slice-data evidence: first bitstream dwords and the exact
         // decode params firmware will read, read back from VRAM.
         log_line!(
-            "vcn-probe stage5 variant={variant} params bsd_size={} flags={:#x} dt_pitch={} dt_uv_pitch={} dt_array={} dt_swizzle={} dt_size={} bs_first=[{:#010x},{:#010x}] avc_head=[{},{},{},{}]\n",
-            decode[4], decode[17], decode[25], decode[26], decode[29], decode[28], decode[6],
+            "vcn-probe stage5 variant={variant} params bsd_size={} flags={:#x} dt_pitch={} dt_uv_pitch={} dt_array={} dt_swizzle={} dt_size={} chroma_off={} bs_first=[{:#010x},{:#010x}] avc_head=[{},{},{},{}]\n",
+            decode[4], decode[17], decode[25], decode[26], decode[29], decode[28], decode[6], chroma_off,
             vram_read32(bar5, S5_BITSTREAM_OFF),
             vram_read32(bar5, S5_BITSTREAM_OFF + 4),
             avc_head[0], avc_head[1], avc_head[2], avc_head[3],
@@ -1587,6 +1606,68 @@ fn stage5_log(
                 }
             }
             log_line!("vcn-probe stage5 variant={variant} dpb_y_match={dpb_y_match}/16384\n");
+            // Snapshot the whole target allocation once (dword reads)
+            // and pinpoint the chroma layout from evidence: untouched
+            // bytes per 4 KiB block, Y mismatches per 16 rows, and the
+            // best UV match over candidate offsets/pitches/modes.
+            let mut snap = Vec::with_capacity(0xc000);
+            for off in (0..0xc000u64).step_by(4) {
+                snap.extend_from_slice(&vram_read32(bar5, S5_TARGET_OFF + off).to_le_bytes());
+            }
+            let mut blocks = [0u32; 12];
+            for (i, byte) in snap.iter().enumerate() {
+                if *byte == 0xa5 {
+                    blocks[i / 4096] += 1;
+                }
+            }
+            let mut y_bad = [0u32; 8];
+            let mut first_bad = u32::MAX;
+            for row in 0..128usize {
+                for col in 0..128usize {
+                    if snap[row * dt_pitch as usize + col] != frame.y[row * 128 + col] {
+                        y_bad[row / 16] += 1;
+                        if first_bad == u32::MAX {
+                            first_bad = (row * 128 + col) as u32;
+                        }
+                    }
+                }
+            }
+            let (mut best_match, mut best_off, mut best_pitch, mut best_mode) = (0u32, 0usize, 0usize, 0u32);
+            for cand_off in (0..=40_960usize).step_by(256) {
+                for cand_pitch in [128usize, 256] {
+                    if cand_off + cand_pitch * 64 > snap.len() {
+                        continue;
+                    }
+                    for mode in 0..2u32 {
+                        let mut matches = 0u32;
+                        for plane in 0..2usize {
+                            for i in 0..4096usize {
+                                let (crow, ccol) = (i / 64, i % 64);
+                                let idx = if mode == 0 {
+                                    cand_off + crow * cand_pitch + ccol * 2 + plane
+                                } else {
+                                    cand_off + plane * cand_pitch * 64 + crow * cand_pitch + ccol
+                                };
+                                if idx < snap.len() {
+                                    let cpu = if plane == 0 { frame.u[i] } else { frame.v[i] };
+                                    if snap[idx] == cpu {
+                                        matches += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if matches > best_match {
+                            best_match = matches;
+                            best_off = cand_off;
+                            best_pitch = cand_pitch;
+                            best_mode = mode;
+                        }
+                    }
+                }
+            }
+            log_line!(
+                "vcn-probe stage5 variant={variant} scan blocks_untouched={blocks:?} y_bad16={y_bad:?} first_bad={first_bad} best_uv match={best_match}/8192 off={best_off} pitch={best_pitch} mode={best_mode}\n"
+            );
             if gpu_hash == cpu_hash {
                 return;
             }
