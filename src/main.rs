@@ -1141,11 +1141,14 @@ fn play_video(
                         }
                     }
                     let cancelled = mp::quiesce_jobs();
+                    // Free queued frames before recreating the decoder
+                    // so their planes are reusable instead of forcing
+                    // fresh arena chunks on every seek.
+                    frame_queue.clear();
                     if let Err(error) = decoder.seek_reset() {
                         play_error = Some(error);
                         break 'playback;
                     }
-                    frame_queue.clear();
                     decoder_flushed = false;
                     packet_index = key_index;
                     let key_pts = video_packets[key_index].pts_us;
@@ -1197,11 +1200,11 @@ fn play_video(
                     break 'playback;
                 }
                 let _ = mp::quiesce_jobs();
+                frame_queue.clear();
                 if let Err(error) = decoder.seek_reset() {
                     play_error = Some(error);
                     break 'playback;
                 }
-                frame_queue.clear();
                 decoder_flushed = false;
                 packet_index = key_index;
                 let key_pts = video_packets[key_index].pts_us;
@@ -1238,11 +1241,11 @@ fn play_video(
                     break 'playback;
                 }
                 let _ = mp::quiesce_jobs();
+                frame_queue.clear();
                 if let Err(error) = decoder.seek_reset() {
                     play_error = Some(error);
                     break 'playback;
                 }
-                frame_queue.clear();
                 decoder_flushed = false;
                 packet_index = key_index;
                 let key_pts = video_packets[key_index].pts_us;
@@ -1348,11 +1351,11 @@ fn play_video(
             if now >= next_log_us {
                 let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_reserve_chunks={} arena_reserve_mib={} arena_bump_kib={} arena_alloc_failures={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_reserve_chunks={} arena_reserve_mib={} arena_bump_kib={} arena_alloc_failures={} arena_chunks={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
                     decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000,
-                    arena.reserve_chunks, arena.reserve_bytes / (1024 * 1024), arena.bump_remaining / 1024, arena.alloc_failures
+                    arena.reserve_chunks, arena.reserve_bytes / (1024 * 1024), arena.bump_remaining / 1024, arena.alloc_failures, arena.live_chunks
                 );
                 if append_audio_log(source, &line).is_none() {
                     log = None;

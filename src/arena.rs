@@ -53,6 +53,17 @@ const LARGE_THRESHOLD: usize = 4 * 1024 * 1024;
 /// Capped at the bootstrap buffer size so buddy arithmetic stays
 /// inside one aligned region.
 const COALESCE_MAX: usize = 4 * 1024 * 1024;
+/// Hard cap on arena chunks held from firmware at once. prewarm()
+/// used to top the reserve back to 160 MiB on every playback-loop
+/// iteration with no bound on total held memory: each seek's decoder
+/// recreation burned fresh bump chunks, prewarm allocated more, and
+/// after 17 seeks in the 720p file over a gigabyte of chunks was
+/// held, firmware allocation failed, the reserve stayed empty, and
+/// an AP allocation failure froze playback at the last seek
+/// (target 162.7 s, alloc_failures still 0 in the final log line).
+/// With the cap, prewarm reclaims empty chunks and reuses free
+/// blocks instead of growing without bound.
+const MAX_HELD_BYTES: usize = 448 * 1024 * 1024;
 
 struct State {
     bump: usize,
@@ -256,10 +267,20 @@ pub fn prewarm(chunks: usize) -> Stats {
     // chunks * 64 MiB from when chunks were 64 MiB; after chunks
     // shrank to 16 MiB that silently quadrupled the reserve to
     // 640 MiB, whose allocation and later freeing fragmented
-    // firmware memory until the next play's large contiguous
-    // allocation failed.
+    // firmware memory until the next play's large allocation failed.
     let target_bytes = chunks * CHUNK_BYTES;
     loop {
+        // First return empty non-reserve chunks to firmware. During a
+        // long play with many seeks, bump chunks whose allocations
+        // have all been freed otherwise stay held forever (reset only
+        // ran between plays), so total held memory grew seek by seek
+        // until firmware allocation failed and the reserve could not
+        // be refilled. A chunk with live count zero under the lock
+        // has no live allocation by construction, and its free blocks
+        // are dropped in the same critical section, so reclaiming it
+        // mid-play cannot hand out reclaimed pages.
+        let mut reclaim = [(0usize, 0usize); 64];
+        let mut reclaim_count = 0usize;
         lock();
         // SAFETY: lock held, STATE only touched under lock.
         let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
@@ -271,6 +292,68 @@ pub fn prewarm(chunks: usize) -> Stats {
             let out = stats(state);
             unlock();
             return out;
+        }
+        let held_bytes: usize = state.chunks[..state.chunk_count]
+            .iter()
+            .map(|&(_, bytes, _)| bytes)
+            .sum();
+        if held_bytes >= MAX_HELD_BYTES {
+            // Reclaim empty chunks (not in reserve, not the bump
+            // chunk) before giving up on the top-up.
+            let mut kept = 0usize;
+            for index in 0..state.chunk_count {
+                let (base, bytes, live) = state.chunks[index];
+                let in_reserve = state.reserve[..state.reserve_count]
+                    .iter()
+                    .any(|&(rbase, _)| rbase == base);
+                let is_bump = (base..base + bytes).contains(&state.bump);
+                if live == 0 && !in_reserve && !is_bump && reclaim_count < reclaim.len() {
+                    reclaim[reclaim_count] = (base, bytes);
+                    reclaim_count += 1;
+                } else {
+                    state.chunks[kept] = (base, bytes, live);
+                    kept += 1;
+                }
+            }
+            if reclaim_count > 0 {
+                state.chunk_count = kept;
+                state.chunk_hint = 0;
+                let in_reclaimed = |ptr: usize| {
+                    reclaim[..reclaim_count]
+                        .iter()
+                        .any(|&(base, bytes)| (base..base + bytes).contains(&ptr))
+                };
+                for bucket in state.free.iter_mut() {
+                    let mut link = bucket;
+                    while *link != 0 {
+                        // SAFETY: free block holds its next pointer.
+                        let next = unsafe { *(*link as *const usize) };
+                        if in_reclaimed(*link) {
+                            *link = next;
+                        } else {
+                            // SAFETY: free block holds its next pointer.
+                            link = unsafe { &mut *(*link as *mut usize) };
+                        }
+                    }
+                }
+            }
+            if reclaim_count == 0 {
+                // At the cap with nothing reclaimable: reuse of free
+                // blocks must serve AP allocations. Allocating more
+                // firmware chunks is what exhausted memory before.
+                let out = stats(state);
+                unlock();
+                return out;
+            }
+            unlock();
+            for &(base, bytes) in &reclaim[..reclaim_count] {
+                if let Some(ptr) = core::ptr::NonNull::new(base as *mut u8) {
+                    // SAFETY: chunk from allocate_pages, live count
+                    // zero, removed from allocator structures above.
+                    let _ = unsafe { boot::free_pages(ptr, bytes / 4096) };
+                }
+            }
+            continue;
         }
         // Allocate under the lock on the BSP, before workers decode;
         // AP allocations spin briefly instead of racing the count.
@@ -503,12 +586,17 @@ unsafe impl GlobalAlloc for ArenaAllocator {
         } else if split != 0 {
             split
         } else {
-            // Bump blocks are aligned to their size class so buddy
-            // coalescing on free can find the pair block by address
-            // (ptr ^ size). Chunk bases are only page-aligned, so
-            // without this a 4 MiB block could start at a 1 MiB
-            // offset and merging would overlap live blocks.
-            let align = size.min(COALESCE_MAX);
+            // Bump blocks are page-aligned at most. Aligning to the
+            // full size class wasted up to a whole class per block
+            // whenever small allocations interleaved with frame
+            // planes (720p luma is a 1 MiB class): a 16 MiB chunk
+            // burned in a handful of frames, every seek drained the
+            // reserve, and prewarm kept allocating fresh firmware
+            // chunks until memory ran out. Buddy coalescing now
+            // checks size alignment explicitly before merging, so
+            // packed bump blocks simply do not coalesce; exact-class
+            // free-list reuse is the main recycling path.
+            let align = size.min(4096);
             let mut aligned = (state.bump + align - 1) & !(align - 1);
             // A fallback chunk (16/4 MiB, page-aligned base) may be
             // too small once alignment is applied; keep refilling
@@ -577,7 +665,7 @@ unsafe impl GlobalAlloc for ArenaAllocator {
         // not buddy pairs; never coalesce them.
         let bootstrap_base = core::ptr::addr_of_mut!(BOOTSTRAP) as usize;
         let in_bootstrap = (bootstrap_base..bootstrap_base + BOOTSTRAP_BYTES).contains(&block);
-        while !in_bootstrap && block_size >= 4096 && block_size < COALESCE_MAX {
+        while !in_bootstrap && block_size >= 4096 && block_size < COALESCE_MAX && block % block_size == 0 {
             let buddy = block ^ block_size;
             // Never merge across a chunk boundary: reset_between_plays
             // reclaims whole chunks, and a merged block spanning two
