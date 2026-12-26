@@ -1343,19 +1343,31 @@ fn stage5_log(
     // 2 IB + status_report_feedback_number=1 (libdrm
     // vcn_dec_decode_msg header), 3 IB + bsd_size exact,
     // 4 IB + libdrm decode fields (db_* and flags zero),
-    // 5 IB + 256-aligned dt pitch (libdrm surface pitch).
+    // Surface-layout audit (Mesa ac_vcn_dec.h struct offsets and
+    // radeonsi rvcn_dec_message_decode): dt_pitch=25, dt_uv_pitch=26,
+    // dt_swizzle_mode=28, dt_array_mode=29, dt_chroma_top=36,
+    // dt_chroma_bottom=37, db_pitch_uv=41. Cezanne is GFX9, so
+    // dt_array_mode is ADDRLIB_SEL_GFX9=1, not GFX10=0. NV12 chroma
+    // pitch is in bytes (surf_pitch * bpe), so dt_uv_pitch equals
+    // dt_pitch, and dt_size covers the pitched surface. Variant 5
+    // (pitch 256, uv 128, dt_size 24576, array 0) wrote alternate
+    // rows and y_match=3320, proving pitch is honoured but the
+    // surface description was inconsistent. Variants: 0 Mesa GFX9
+    // linear pitch256, 1 array-mode 0 control, 2 pitch128 GFX9,
+    // 3 pitch256 uv128, 4 swizzle 256B_S, 5 pitch256 GFX9 with
+    // db_pitch_uv=256.
     for variant in 0..6u32 {
         for off in (S5_BASE_OFF..S5_FENCE_OFF + 0x1000).step_by(4) {
             vram_write32(bar5, off, 0);
         }
-        for off in (S5_TARGET_OFF..S5_TARGET_OFF + 0x6000).step_by(4) {
+        for off in (S5_TARGET_OFF..S5_TARGET_OFF + 0xc000).step_by(4) {
             vram_write32(bar5, off, 0xa5a5_a5a5);
         }
         for off in (S5_DPB_OFF..S5_DPB_OFF + 0x6000).step_by(4) {
             vram_write32(bar5, off, 0xa5a5_a5a5);
         }
         let bitstream: &[u8] = slice;
-        let use_ib = variant != 1;
+        let use_ib = true;
         vram_write_bytes(bar5, S5_BITSTREAM_OFF, bitstream);
         for off in (S5_EMB_OFF + S5_IT_OFFSET..S5_EMB_OFF + S5_IT_OFFSET + 224).step_by(4) {
             vram_write32(bar5, off, 0x1010_1010);
@@ -1416,21 +1428,20 @@ fn stage5_log(
         // it_scaling|context = 0xa1f (Mesa send_cmd accumulation).
         // Variant 4 uses the libdrm message fields: flags and db_*
         // all zero.
-        decode[17] = if variant == 4 { 0 } else { 0xa1f };
-        if variant != 4 {
-            decode[18] = 128; // db_pitch
-            decode[19] = 128; // db_aligned_height
-            decode[41] = 64; // db_pitch_uv
-        }
-        if variant == 5 {
-            decode[25] = 256; // dt_pitch, 256-aligned surface
-            decode[26] = 128; // dt_uv_pitch
-            decode[36] = 256 * 128; // dt_chroma_top_offset
-        } else {
-            decode[25] = 128;
-            decode[26] = 64;
-            decode[36] = 16_384;
-        }
+        decode[17] = 0xa1f;
+        decode[18] = 128; // db_pitch
+        decode[19] = 128; // db_aligned_height
+        decode[41] = if variant == 5 { 256 } else { 128 }; // db_pitch_uv, bytes
+        let dt_pitch: u32 = if variant == 2 { 128 } else { 256 };
+        let dt_uv_pitch: u32 = if variant == 3 { 128 } else { dt_pitch };
+        decode[25] = dt_pitch;
+        decode[26] = dt_uv_pitch;
+        decode[28] = if variant == 4 { 1 } else { 0 }; // dt_swizzle_mode
+        decode[29] = if variant == 1 { 0 } else { 1 }; // dt_array_mode GFX9
+        decode[22] = decode[29]; // db_array_mode
+        decode[36] = dt_pitch * 128; // dt_chroma_top_offset
+        decode[37] = decode[36]; // dt_chroma_bottom_offset = top, progressive
+        decode[6] = dt_pitch * 128 + dt_uv_pitch * 64; // dt_size, pitched
         for (i, v) in decode.iter().enumerate() {
             vram_write32(bar5, S5_EMB_OFF + 56 + (i as u64) * 4, *v);
         }
@@ -1463,8 +1474,8 @@ fn stage5_log(
         // Slice-data evidence: first bitstream dwords and the exact
         // decode params firmware will read, read back from VRAM.
         log_line!(
-            "vcn-probe stage5 variant={variant} params bsd_size={} flags={:#x} bs_first=[{:#010x},{:#010x}] avc_head=[{},{},{},{}]\n",
-            decode[4], decode[17],
+            "vcn-probe stage5 variant={variant} params bsd_size={} flags={:#x} dt_pitch={} dt_uv_pitch={} dt_array={} dt_swizzle={} dt_size={} bs_first=[{:#010x},{:#010x}] avc_head=[{},{},{},{}]\n",
+            decode[4], decode[17], decode[25], decode[26], decode[29], decode[28], decode[6],
             vram_read32(bar5, S5_BITSTREAM_OFF),
             vram_read32(bar5, S5_BITSTREAM_OFF + 4),
             avc_head[0], avc_head[1], avc_head[2], avc_head[3],
@@ -1487,7 +1498,7 @@ fn stage5_log(
         };
         ring_dw = next_dw;
         let mut untouched = 0u32;
-        for i in 0..16_384u64 {
+        for i in 0..decode[6] as u64 {
             if vram_read_byte(bar5, S5_TARGET_OFF + i) == 0xa5 {
                 untouched += 1;
             }
@@ -1525,14 +1536,14 @@ fn stage5_log(
         if !ok {
             continue;
         }
-        if untouched < 16_384 {
+        if untouched < decode[6] {
             // Layout evidence: untouched bytes per 128-byte row over
             // the whole target allocation, so a pitched/tiled write
             // pattern is visible instead of only the first plane.
             let mut rows = [0u32; 24];
             for (r, row) in rows.iter_mut().enumerate() {
                 for i in 0..128u64 {
-                    if vram_read_byte(bar5, S5_TARGET_OFF + (r as u64) * 128 + i) == 0xa5 {
+                    if vram_read_byte(bar5, S5_TARGET_OFF + (r as u64) * dt_pitch as u64 + i) == 0xa5 {
                         *row += 1;
                     }
                 }
@@ -1541,16 +1552,23 @@ fn stage5_log(
             let frame = cpu_frame.as_ref().unwrap();
             let mut gpu_hash = 0xcbf2_9ce4_8422_2325u64;
             let (mut y_match, mut uv_match) = (0u32, 0u32);
-            for i in 0..16_384u64 {
-                let byte = vram_read_byte(bar5, S5_TARGET_OFF + i);
-                gpu_hash = fnv1a(&[byte], gpu_hash);
-                if byte == frame.y[i as usize] {
-                    y_match += 1;
+            for row in 0..128u64 {
+                for col in 0..128u64 {
+                    let byte = vram_read_byte(bar5, S5_TARGET_OFF + row * dt_pitch as u64 + col);
+                    gpu_hash = fnv1a(&[byte], gpu_hash);
+                    if byte == frame.y[(row * 128 + col) as usize] {
+                        y_match += 1;
+                    }
                 }
             }
             for plane in 0..2u64 {
                 for i in 0..4096u64 {
-                    let byte = vram_read_byte(bar5, S5_TARGET_OFF + 16_384 + i * 2 + plane);
+                    let crow = i / 64;
+                    let ccol = i % 64;
+                    let byte = vram_read_byte(
+                        bar5,
+                        S5_TARGET_OFF + decode[36] as u64 + crow * dt_uv_pitch as u64 + ccol * 2 + plane,
+                    );
                     gpu_hash = fnv1a(&[byte], gpu_hash);
                     let cpu = if plane == 0 { frame.u[i as usize] } else { frame.v[i as usize] };
                     if byte == cpu {
@@ -1562,6 +1580,13 @@ fn stage5_log(
                 "vcn-probe stage5 result variant={variant} gpu_hash={gpu_hash:#018x} cpu_hash={cpu_hash:#018x} hash_match={} y_match={y_match}/16384 uv_match={uv_match}/8192 untouched_y={untouched}\n",
                 gpu_hash == cpu_hash,
             );
+            let mut dpb_y_match = 0u32;
+            for i in 0..16_384u64 {
+                if vram_read_byte(bar5, S5_DPB_OFF + i) == frame.y[i as usize] {
+                    dpb_y_match += 1;
+                }
+            }
+            log_line!("vcn-probe stage5 variant={variant} dpb_y_match={dpb_y_match}/16384\n");
             if gpu_hash == cpu_hash {
                 return;
             }
