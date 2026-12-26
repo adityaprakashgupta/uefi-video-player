@@ -1085,27 +1085,46 @@ impl Renderer {
         }
     }
 
-    /// Snapshot the clean backbuffer before OSD compositing.
-    /// Parallel band copy at 720p and up: a single-threaded
-    /// 8 MiB memcpy on every OSD-visible frame would itself
-    /// eat the frame slot the double buffer is saving.
+    /// Snapshot the clean backbuffer regions the OSD can
+    /// touch (stats panel at the top, control bar at the
+    /// bottom) before compositing. The OSD never draws
+    /// outside the top 192 rows (12 stats lines) or the
+    /// bottom 96 rows (full bar), so copying the whole
+    /// 8 MiB frame every OSD-visible frame was pure waste;
+    /// the region copy is ~2.2 MiB at 1080p on the BSP.
+    /// Small frames where the regions would overlap keep
+    /// the full-frame copy.
     fn snapshot_clean(&mut self) {
         if self.clean_pixels.len() != self.pixels.len() {
             self.clean_pixels = vec![BltPixel::new(0, 0, 0); self.pixels.len()];
         }
-        if self.workers.count > 0 && self.target_width * self.target_height >= 1280 * 720 {
-            self.workers.present_copy(
-                self.pixels.as_ptr().cast::<u32>(),
-                self.clean_pixels.as_mut_ptr().cast::<u32>(),
-                self.target_width,
-                self.target_width,
-                self.target_width,
-                self.target_height,
-            );
-        } else {
-            self.clean_pixels.copy_from_slice(&self.pixels);
-        }
+        let (top, bottom) = Self::osd_regions(self.target_height);
+        let width = self.target_width;
+        self.clean_pixels[..top * width].copy_from_slice(&self.pixels[..top * width]);
+        let bar_start = (self.target_height - bottom) * width;
+        self.clean_pixels[bar_start..].copy_from_slice(&self.pixels[bar_start..]);
         self.clean_valid = true;
+    }
+
+    /// Restore the snapshotted OSD regions into the
+    /// backbuffer (paused redraw / panel toggle).
+    fn restore_clean(&mut self) {
+        let (top, bottom) = Self::osd_regions(self.target_height);
+        let width = self.target_width;
+        self.pixels[..top * width].copy_from_slice(&self.clean_pixels[..top * width]);
+        let bar_start = (self.target_height - bottom) * width;
+        self.pixels[bar_start..].copy_from_slice(&self.clean_pixels[bar_start..]);
+    }
+
+    /// (top rows, bottom rows) the OSD can touch. When the
+    /// frame is too short for disjoint regions, the top
+    /// region covers the whole frame and the bottom is 0.
+    fn osd_regions(height: usize) -> (usize, usize) {
+        if height > 192 + 96 {
+            (192, 96)
+        } else {
+            (height, 0)
+        }
     }
 
     /// Copy the composited backbuffer to the framebuffer.
@@ -1329,16 +1348,20 @@ impl Renderer {
             color_matrix: frame.color_matrix,
             full_range: frame.full_range,
         };
-        // Parallel conversion at 720p and up in 64-row bands;
-        // small frames do not amortise waking every AP, so
-        // those stay on the BSP.
-        if self.workers.count > 0
-            && self.target_width * self.target_height >= 1280 * 720
-        {
-            self.workers.run(&job);
-        } else {
-            self.workers.run_local(&job);
-        }
+        // Conversion into the RAM backbuffer stays on the
+        // BSP. Parallel conversion was measured slower in
+        // v28 (9.4ms vs 6ms) and catastrophically slower at
+        // 1080p60 duty cycle in the 2026-12-29 double-buffer
+        // boot log: 28.0ms/frame with every AP converting,
+        // vs 4.0ms/frame BSP-only in the GOP-Blt era log
+        // (convert_ms=15607 over 3948 rendered). The APs
+        // spin on the generation/done atomics between jobs,
+        // so waking all of them per frame thrashes the
+        // shared cache line and memory bandwidth instead of
+        // helping. The parallel step that does pay is the
+        // present copy to the framebuffer (8.5ms/frame in
+        // the same log, vs 20.1ms firmware Blt).
+        self.workers.run_local(&job);
         let t1 = rdtsc();
         self.convert_us += t1.saturating_sub(t0).saturating_mul(1_000_000) / self.ticks_per_second;
         // Composite the OSD into the backbuffer before anything
@@ -1348,8 +1371,16 @@ impl Renderer {
         // only) so a paused toggle restores it exactly.
         if let Some(osd) = osd {
             if osd.visible() {
+                // Snapshot + composite count as presentation
+                // time so the log/stats PRESENT number stays
+                // honest about the OSD cost.
+                let t_osd = rdtsc();
                 self.snapshot_clean();
                 draw_osd(&mut self.pixels, self.target_width, self.target_height, self.target_width, bgr, osd);
+                self.present_us += rdtsc()
+                    .saturating_sub(t_osd)
+                    .saturating_mul(1_000_000)
+                    / self.ticks_per_second;
             } else {
                 self.clean_valid = false;
             }
@@ -1569,14 +1600,11 @@ impl Renderer {
         // refresh visibly redrew over scanout.
         if !self.clean_valid || self.clean_pixels.len() != self.pixels.len() {
             // Backbuffer currently holds a clean frame (no OSD
-            // was composited into it); snapshot it now.
-            if self.clean_pixels.len() != self.pixels.len() {
-                self.clean_pixels = vec![BltPixel::new(0, 0, 0); self.pixels.len()];
-            }
-            self.clean_pixels.copy_from_slice(&self.pixels);
-            self.clean_valid = true;
+            // was composited into it); snapshot its OSD
+            // regions now.
+            self.snapshot_clean();
         }
-        self.pixels.copy_from_slice(&self.clean_pixels);
+        self.restore_clean();
         if osd.visible() {
             let bgr = self.fb_bgr.unwrap_or(true);
             draw_osd(&mut self.pixels, self.target_width, self.target_height, self.target_width, bgr, osd);

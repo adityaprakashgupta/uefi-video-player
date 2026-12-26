@@ -714,12 +714,13 @@ impl Workers {
         }
     }
 
-    /// Convert on the BSP only. v28 measured parallel conversion to a
-    /// RAM buffer slower than v27 single-core (9.4ms vs 6ms/frame):
-    /// 15 APs spinning on the generation counter and job lock thrash
-    /// cache/memory bandwidth. Direct framebuffer writes are the
-    /// opposite case: uncacheable device memory serialises on
-    /// per-core write latency, so parallel writers scale.
+    /// Convert on the BSP only. Parallel conversion to a RAM
+    /// buffer measured slower in v28 (9.4ms vs 6ms/frame) and
+    /// 28.0ms vs 4.0ms/frame at 1080p60 on 2026-12-29: APs
+    /// spinning on the generation/done atomics thrash the
+    /// shared cache line and memory bandwidth. The present
+    /// copy to the framebuffer is the parallel step that
+    /// pays (8.5ms vs 20.1ms firmware Blt).
     pub fn run_local(&self, job: &Job) {
         Self::publish(job);
         process_rows();
