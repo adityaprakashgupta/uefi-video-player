@@ -76,6 +76,61 @@ mod no_std {
             unsafe { &*ptr }
         }
     }
+
+    impl<T> Drop for OnceLock<T> {
+        fn drop(&mut self) {
+            // Without this the boxed value leaked for the life of
+            // the process. That is harmless for the static lookup
+            // tables, but DecodedPicture stores each picture's
+            // motion data in a OnceLock, so a long H.264 stream
+            // leaked megabytes per second until the player's
+            // memory pool ran dry and the picture froze while
+            // audio kept playing.
+            if *self.state.get_mut() == READY {
+                let ptr = *self.ptr.get_mut();
+                if !ptr.is_null() {
+                    // SAFETY: READY means ptr came from
+                    // Box::into_raw in get_or_init, and &mut self
+                    // means no reference handed out by get or
+                    // get_or_init can still be alive.
+                    drop(unsafe { Box::from_raw(ptr) });
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::OnceLock;
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counted(Arc<AtomicUsize>);
+
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[test]
+        fn dropping_the_lock_drops_the_value() {
+            let drops = Arc::new(AtomicUsize::new(0));
+            {
+                let lock = OnceLock::new();
+                let counter = Arc::clone(&drops);
+                lock.get_or_init(|| Counted(counter));
+                assert_eq!(drops.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn dropping_an_uninitialised_lock_is_a_no_op() {
+            let lock: OnceLock<Counted> = OnceLock::new();
+            drop(lock);
+        }
+    }
 }
 
 #[cfg(not(feature = "std"))]
