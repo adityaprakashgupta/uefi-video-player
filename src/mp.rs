@@ -167,23 +167,24 @@ fn run_on_slot_stack(job: Box<dyn FnOnce() + Send>, stack: alloc::vec::Vec<u8>) 
     let saved: usize;
     // SAFETY: top is inside the live stack allocation; run_rav1d_job
     // returns normally, after which the firmware stack is restored
-    // before anything touches it again. Callee-saved registers are
-    // preserved by the called function per the SysV ABI, and the
-    // compiler is told rax/rcx/rdx/rsi/rdi/r8-r11 are clobbered.
+    // before anything touches it again. The UEFI target uses the
+    // Microsoft x64 ABI: the first argument goes in rcx (not SysV
+    // rdi, which handed the worker a garbage job pointer and hung
+    // prefill on a blank screen), the caller reserves 32 bytes of
+    // shadow space, and rax/rdx/r8-r11 are caller-saved.
     unsafe {
         core::arch::asm!(
             "mov {saved}, rsp",
             "mov rsp, {top}",
+            "sub rsp, 32",
             "call {func}",
             "mov rsp, {saved}",
             saved = out(reg) saved,
             top = in(reg) top,
             func = in(reg) run_rav1d_job as usize,
-            in("rdi") job,
+            in("rcx") job,
             lateout("rax") _,
-            lateout("rcx") _,
             lateout("rdx") _,
-            lateout("rsi") _,
             lateout("r8") _,
             lateout("r9") _,
             lateout("r10") _,
@@ -192,6 +193,16 @@ fn run_on_slot_stack(job: Box<dyn FnOnce() + Send>, stack: alloc::vec::Vec<u8>) 
     }
     let _ = saved;
     drop(stack);
+}
+
+/// How many rav1d slots are currently claimed by an AP. Logged by
+/// the BSP after decoder creation so a worker-claim hang is visible
+/// in the log instead of a silent blank screen.
+pub fn rav1d_claimed_count() -> usize {
+    RAV1D_SLOT_LIST
+        .iter()
+        .filter(|slot| slot.state.load(Ordering::Acquire) == 3)
+        .count()
 }
 
 fn release_rav1d_slot(index: usize) {
