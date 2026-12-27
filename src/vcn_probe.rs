@@ -17,6 +17,13 @@
 use alloc::{format, string::String, vec::Vec};
 use core::arch::asm;
 
+mod gmc_addr;
+use gmc_addr::{
+    default_addr_regs, default_regs_need_fix, gart_pt_base, gtt_pte, select_vram_base_offset,
+    vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
+    GC_MC_VM_FB_OFFSET,
+};
+
 // Bootstrap register dword indices used by amdgpu's IP-discovery code.
 // They are described there as consistent across SoCs. Byte offsets are
 // index * 4 in the MMIO BAR (BAR5 on AMD GPUs).
@@ -843,6 +850,61 @@ const S4_FENCE_OFF: u64 = S4_RING_OFF + 0x1_0000;
 // every stage 3/4/5 buffer and of the discovery TMR at VRAM top.
 const MMHUB_SCRATCH_OFF: u64 = 504 << 20;
 
+/// Read `vram_base_offset` (MC_VM_FB_OFFSET << 24, the physical
+/// address of the APU VRAM carveout) from the GC block. Kernel
+/// gfxhub_v1_0_get_mc_fb_offset reads it through the GC register
+/// base, but which discovery base index that is must not be
+/// guessed: read FB_LOCATION_BASE/TOP and FB_OFFSET from every GC
+/// base and only trust a base whose FB_LOCATION fields reproduce
+/// the MMHub framebuffer range. Returns None (GTT stays off,
+/// playback stays on CPU) when no base verifies or matching bases
+/// disagree.
+fn read_vram_base_offset(
+    bar5: u64,
+    blocks: &[IpBlock],
+    fb_base: u64,
+    sink: &mut dyn FnMut(&str),
+) -> Option<u64> {
+    let (Some(gc), Some(mmhub)) = (
+        find_block(blocks, HW_ID_GC),
+        find_block(blocks, HW_ID_MMHUB),
+    ) else {
+        sink("vcn-probe gmc fb-offset skipped reason=gc-or-mmhub-missing\n");
+        return None;
+    };
+    let expected_base = ((fb_base >> 24) as u32) & FB_LOCATION_MASK;
+    let expected_top = mmio_read32(bar5, mmhub.bases[0] + 0x82d) & FB_LOCATION_MASK;
+    let mut candidates = Vec::new();
+    for index in 0..gc.num_bases.min(gc.bases.len()) {
+        let base = gc.bases[index];
+        // Discovery lists some bases far outside the BAR5 register
+        // window (VCN base 2 is 0x2403000); never read those.
+        if base >= 0x4_0000 {
+            sink(&format!(
+                "vcn-probe gmc gc-candidate index={index} base={base:#x} skipped=outside-bar5-window\n"
+            ));
+            continue;
+        }
+        let loc_base = mmio_read32(bar5, base + GC_MC_VM_FB_LOCATION_BASE);
+        let loc_top = mmio_read32(bar5, base + GC_MC_VM_FB_LOCATION_TOP);
+        let fb_offset = mmio_read32(bar5, base + GC_MC_VM_FB_OFFSET);
+        sink(&format!(
+            "vcn-probe gmc gc-candidate index={index} base={base:#x} fb_location_base={loc_base:#010x} fb_location_top={loc_top:#010x} fb_offset_raw={fb_offset:#010x} location_match={}\n",
+            loc_base & FB_LOCATION_MASK == expected_base
+                && loc_top & FB_LOCATION_MASK == expected_top
+        ));
+        candidates.push((loc_base, loc_top, fb_offset));
+    }
+    let vram_base_offset = select_vram_base_offset(&candidates, expected_base, expected_top);
+    sink(&format!(
+        "vcn-probe gmc vram_base_offset={} expected_fb_base={expected_base:#x} expected_fb_top={expected_top:#x}\n",
+        vram_base_offset
+            .map(|value| format!("{value:#x}"))
+            .unwrap_or_else(|| "unverified".into())
+    ));
+    vram_base_offset
+}
+
 /// GMC/MMHub audit and minimal kernel-subset fix (mmhub_v1_0.c,
 /// mmhub_1_0_offset.h, base index 0). Six decode variants left the
 /// frame, DPB and feedback untouched while create and both fences
@@ -862,7 +924,13 @@ const MMHUB_SCRATCH_OFF: u64 = 504 << 20;
 /// are logged but not written: firmware may rely on them for
 /// scanout, and kernel-exact values there need the mask header.
 /// Returns the MMHub base for fault-register logging in stage 5.
-fn mmhub_audit_fix(bar5: u64, blocks: &[IpBlock], fb_base: u64, sink: &mut dyn FnMut(&str)) -> u32 {
+fn mmhub_audit_fix(
+    bar5: u64,
+    blocks: &[IpBlock],
+    fb_base: u64,
+    vram_base_offset: Option<u64>,
+    sink: &mut dyn FnMut(&str),
+) -> u32 {
     let Some(mmhub) = find_block(blocks, HW_ID_MMHUB) else {
         sink("vcn-probe mmhub skipped reason=block-missing\n");
         return 0;
@@ -907,15 +975,24 @@ fn mmhub_audit_fix(bar5: u64, blocks: &[IpBlock], fb_base: u64, sink: &mut dyn F
     // +1: Renoir/Cezanne system-aperture-high workaround, see
     // setup_gtt. Never shrink below the firmware value.
     w(0x832, ((high >> 18) as u32 + 1).max(r(0x832)));
-    // Default addresses only when firmware left them zero.
+    // Default addresses take a physical page address, not an MC
+    // address: kernel mmhub_v1_0_init_system_aperture_regs writes
+    // scratch_gpu_addr - vram_start + vram_base_offset, shifted.
+    // Rewrite only a zero pair or the old MC encoding this probe
+    // used; any other firmware value is left alone. Without a
+    // verified vram_base_offset nothing is written here.
     let scratch_mc = fb_base + MMHUB_SCRATCH_OFF;
-    if r(0x818) == 0 && r(0x819) == 0 {
-        w(0x818, (scratch_mc >> 12) as u32);
-        w(0x819, (scratch_mc >> 44) as u32);
-    }
-    if r(0x68e) == 0 && r(0x68f) == 0 {
-        w(0x68e, (scratch_mc >> 12) as u32);
-        w(0x68f, (scratch_mc >> 44) as u32);
+    let scratch_pa = vram_base_offset.map(|offset| vram_mc2pa(scratch_mc, fb_base, offset));
+    if let Some(scratch_pa) = scratch_pa {
+        let (lo, hi) = default_addr_regs(scratch_pa);
+        if default_regs_need_fix((r(0x818), r(0x819)), scratch_mc) {
+            w(0x818, lo);
+            w(0x819, hi);
+        }
+        if default_regs_need_fix((r(0x68e), r(0x68f)), scratch_mc) {
+            w(0x68e, lo);
+            w(0x68f, hi);
+        }
     }
     // Enable bits, preserving all other firmware state.
     w(0x833, r(0x833) | 1); // ENABLE_L1_TLB
@@ -929,10 +1006,13 @@ fn mmhub_audit_fix(bar5: u64, blocks: &[IpBlock], fb_base: u64, sink: &mut dyn F
     // Invalidate stale L1/L2 translations last.
     w(0x681, r(0x681) | 0b11);
     sink(&format!(
-        "vcn-probe mmhub after sys_low={:#010x} sys_high={:#010x} sys_default={:#010x}_{:08x} l1_tlb_cntl={:#010x} l2_cntl={:#010x} l2_cntl2={:#010x} l2_status={:#010x} ctx0_cntl={:#010x} fault_default={:#010x}_{:08x} fault_status={:#010x} fault_addr={:#010x}_{:08x} inval_eng0_range={:#010x}_{:08x} scratch_mc={scratch_mc:#x}\n",
+        "vcn-probe mmhub after sys_low={:#010x} sys_high={:#010x} sys_default={:#010x}_{:08x} l1_tlb_cntl={:#010x} l2_cntl={:#010x} l2_cntl2={:#010x} l2_status={:#010x} ctx0_cntl={:#010x} fault_default={:#010x}_{:08x} fault_status={:#010x} fault_addr={:#010x}_{:08x} inval_eng0_range={:#010x}_{:08x} scratch_mc={scratch_mc:#x} scratch_pa={}\n",
         r(0x831), r(0x832), r(0x819), r(0x818), r(0x833), r(0x680), r(0x681),
         r(0x683), r(0x6c0), r(0x68f), r(0x68e), r(0x68b), r(0x68d), r(0x68c),
-        r(0x708), r(0x707)
+        r(0x708), r(0x707),
+        scratch_pa
+            .map(|value| format!("{value:#x}"))
+            .unwrap_or_else(|| "unverified".into())
     ));
     sink("vcn-probe heartbeat mmhub-fix done\n");
     m
@@ -947,15 +1027,18 @@ fn mmhub_audit_fix(bar5: u64, blocks: &[IpBlock], fb_base: u64, sink: &mut dyn F
 // GART page table to paged system memory, while FB addresses
 // stay identity MC addresses. gart_location places the aperture
 // at 0 when the space below FB fits it, which it does here
-// (fb_base 0xf400000000). The page table lives in VRAM, its base
-// register takes the MC address with the valid bit
-// (init_gart_pt_regs), and PTEs are physical page | VALID |
-// SYSTEM | SNOOPED | EXECUTABLE | READABLE | WRITEABLE |
-// MTYPE_UC<<57: gmc_v9_0_gart_init sets gart_pte_flags to
+// (fb_base 0xf400000000). The page table lives in VRAM, but its
+// base register takes the physical address, not the MC address:
+// table_addr - vram_start + vram_base_offset, page-masked, with
+// the valid bit (gfxhub_v1_0_init_gart_pt_regs, amdgpu_gmc_pd_addr
+// via get_vm_pde). Writing the MC address here left the stage-5
+// GTT decode fence timing out with the target untouched and no
+// MMHub fault, because the walker read a physical address that
+// does not exist. PTEs are physical page | VALID | SYSTEM |
+// SNOOPED | EXECUTABLE | READABLE | WRITEABLE | MTYPE_UC<<57:
+// gmc_v9_0_gart_init sets gart_pte_flags to
 // AMDGPU_PTE_MTYPE_VG10(MTYPE_UC) | AMDGPU_PTE_EXECUTABLE and
-// the bind path adds the rest (amdgpu_vm.h). MTYPE_NC (0) here
-// left the stage-5 GTT decode fence timing out with the target
-// untouched and no MMHub fault.
+// the bind path adds the rest (amdgpu_vm.h).
 // The decode target then lands in page-aligned system RAM and
 // the CPU reads it with memcpy. Stage 5 proves the path with a
 // hash match before playback trusts it; on any mismatch the
@@ -1017,11 +1100,24 @@ fn gtt_mark_proven() {
     }
 }
 
-fn setup_gtt(bar5: u64, mmhub_base: u32, fb_base: u64, sink: &mut dyn FnMut(&str)) {
+fn setup_gtt(
+    bar5: u64,
+    mmhub_base: u32,
+    fb_base: u64,
+    vram_base_offset: Option<u64>,
+    sink: &mut dyn FnMut(&str),
+) {
     if mmhub_base == 0 || fb_base == 0 {
         sink("vcn-probe gtt skipped reason=mmhub-or-fb-missing\n");
         return;
     }
+    // Without a verified carveout physical base the page-table
+    // base register cannot be programmed correctly; leave GTT
+    // off entirely instead of pointing the walker at a guess.
+    let Some(vram_base_offset) = vram_base_offset else {
+        sink("vcn-probe gtt skipped reason=vram-base-offset-unverified\n");
+        return;
+    };
     let buf = alloc::vec![0xa5u8; GTT_BUF_SIZE + 4096];
     // UEFI identity-maps conventional RAM, so the allocation
     // address is its physical address for the PTEs.
@@ -1030,7 +1126,7 @@ fn setup_gtt(bar5: u64, mmhub_base: u32, fb_base: u64, sink: &mut dyn FnMut(&str
     vram_zero_block(bar5, GTT_PT_OFF, (GTT_SIZE / 4096) * 8);
     let first_page = (GTT_TARGET_VA / 4096) as usize;
     for i in 0..GTT_BUF_SIZE / 4096 {
-        let pte = (phys + (i as u64) * 4096) | 0x77 | (3u64 << 57);
+        let pte = gtt_pte(phys + (i as u64) * 4096);
         let off = GTT_PT_OFF + ((first_page + i) as u64) * 8;
         vram_write32(bar5, off, pte as u32);
         vram_write32(bar5, off + 4, (pte >> 32) as u32);
@@ -1042,8 +1138,9 @@ fn setup_gtt(bar5: u64, mmhub_base: u32, fb_base: u64, sink: &mut dyn FnMut(&str
     // base index 0): base lo 0x72b hi 0x72c, start lo 0x74b hi
     // 0x74c, end lo 0x76b hi 0x76c. Start/end are page numbers.
     let pt_mc = fb_base + GTT_PT_OFF;
-    w(0x72b, (pt_mc | 1) as u32);
-    w(0x72c, (pt_mc >> 32) as u32);
+    let pt_base = gart_pt_base(pt_mc, fb_base, vram_base_offset);
+    w(0x72b, pt_base as u32);
+    w(0x72c, (pt_base >> 32) as u32);
     w(0x74b, 0);
     w(0x74c, 0);
     w(0x76b, ((GTT_SIZE - 1) >> 12) as u32);
@@ -1087,8 +1184,9 @@ fn setup_gtt(bar5: u64, mmhub_base: u32, fb_base: u64, sink: &mut dyn FnMut(&str
     }
     w(0x681, r(0x681) | 0b11);
     sink(&format!(
-        "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} pt_base={:#010x}_{:08x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x} sys_low={:#010x} sys_high={:#010x}\n",
-        r(0x72c), r(0x72b), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b), r(0x831), r(0x832)
+        "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} vram_base_offset={vram_base_offset:#x} pt_pa={:#x} pt_base={:#010x}_{:08x} first_pte={:#x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x} sys_low={:#010x} sys_high={:#010x}\n",
+        pt_base & !1,
+        r(0x72c), r(0x72b), gtt_pte(phys), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b), r(0x831), r(0x832)
     ));
     // SAFETY: BSP-only boot path.
     unsafe {
@@ -1112,8 +1210,9 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     vram_write32(bar5, S4_FW_SHARED_OFF, 1 << 8);
     // GMC/MMHub translation setup before VCN start, like the kernel
     // gart_enable ordering ahead of IP block init.
-    let mmhub_base = mmhub_audit_fix(bar5, blocks, fb_base, sink);
-    setup_gtt(bar5, mmhub_base, fb_base, sink);
+    let vram_base_offset = read_vram_base_offset(bar5, blocks, fb_base, sink);
+    let mmhub_base = mmhub_audit_fix(bar5, blocks, fb_base, vram_base_offset, sink);
+    setup_gtt(bar5, mmhub_base, fb_base, vram_base_offset, sink);
     sink("vcn-probe heartbeat stage4 zero-buffers done powerup start\n");
     let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_UP_VCN, 0);
     log_line!("vcn-probe stage4 powerup resp={resp:#x} polls={polls} status={:#010x}\n", r(0x026f));

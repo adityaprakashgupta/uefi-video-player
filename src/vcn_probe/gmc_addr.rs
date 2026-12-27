@@ -1,0 +1,212 @@
+//! Pure GMC address helpers for the GTT system-memory target.
+//!
+//! Kernel model (amdgpu_gmc.c, gfxhub_v1_0.c, mmhub_v1_0.c): the
+//! VM_CONTEXT0 page-table base register does not take the page
+//! table's MC address. It takes the physical address
+//! `table_addr - vram_start + vram_base_offset`, masked to page
+//! alignment, with the valid bit set. `vram_base_offset` is
+//! `MC_VM_FB_OFFSET << 24` from the GC block (the physical address
+//! of the APU VRAM carveout); on this laptop the MC framebuffer
+//! base is 0xf400000000, so writing the MC address put the walker
+//! at a physical address that does not exist and the stage-5 GTT
+//! decode fence timed out with the target untouched and no MMHub
+//! fault. The MMHub system-aperture default address uses the same
+//! MC-to-PA conversion. These helpers are pure so they can be
+//! host-tested before any boot test:
+//! `rustc --edition 2021 --test src/vcn_probe/gmc_addr.rs`.
+
+/// GC register offsets (gc_9_0_offset.h, dword indices). The base
+/// index they belong to is not assumed: the caller reads them from
+/// every GC discovery base and only trusts a base whose
+/// FB_LOCATION registers reproduce the MMHub framebuffer range.
+pub const GC_MC_VM_FB_OFFSET: u32 = 0x096b;
+pub const GC_MC_VM_FB_LOCATION_BASE: u32 = 0x0980;
+pub const GC_MC_VM_FB_LOCATION_TOP: u32 = 0x0981;
+
+/// FB_LOCATION base/top fields are 24 bits wide, in 16 MiB units.
+pub const FB_LOCATION_MASK: u32 = 0x00ff_ffff;
+
+/// amdgpu_gmc_vram_mc2pa: MC address to physical address.
+pub fn vram_mc2pa(mc_addr: u64, vram_start: u64, vram_base_offset: u64) -> u64 {
+    mc_addr
+        .wrapping_sub(vram_start)
+        .wrapping_add(vram_base_offset)
+}
+
+/// Page-table base register value for a VRAM-resident GART table:
+/// physical address, page-aligned, valid bit set. This matches
+/// gfxhub_v1_0_init_gart_pt_regs; amdgpu_gmc_pd_addr reaches the
+/// same value through get_vm_pde for a VRAM page-directory BO.
+pub fn gart_pt_base(table_mc: u64, vram_start: u64, vram_base_offset: u64) -> u64 {
+    (vram_mc2pa(table_mc, vram_start, vram_base_offset) & 0x0000_ffff_ffff_f000) | 1
+}
+
+/// MMHub default-address register pair (LSB, MSB) for a physical
+/// page address, as mmhub_v1_0_init_system_aperture_regs writes
+/// them: value >> 12 and value >> 44.
+pub fn default_addr_regs(phys_addr: u64) -> (u32, u32) {
+    ((phys_addr >> 12) as u32, (phys_addr >> 44) as u32)
+}
+
+/// Whether a default-address register pair should be rewritten:
+/// firmware left it zero, or it still holds the old MC-address
+/// encoding this probe used before the PA conversion.
+pub fn default_regs_need_fix(current: (u32, u32), scratch_mc: u64) -> bool {
+    current == (0, 0) || current == default_addr_regs(scratch_mc)
+}
+
+/// One GART PTE for a system-memory page: physical page | VALID |
+/// SYSTEM | SNOOPED | EXECUTABLE | READABLE | WRITEABLE |
+/// MTYPE_UC << 57. gmc_v9_0_gart_init sets gart_pte_flags to
+/// AMDGPU_PTE_MTYPE_VG10(MTYPE_UC) | AMDGPU_PTE_EXECUTABLE
+/// (MTYPE_UC is 3) and the bind path adds the rest.
+pub fn gtt_pte(phys_page: u64) -> u64 {
+    (phys_page & !0xfff) | 0x77 | (3u64 << 57)
+}
+
+/// Pick `vram_base_offset` from GC candidate reads. Each candidate
+/// is (fb_location_base_raw, fb_location_top_raw, fb_offset_raw)
+/// read from one discovery base. A candidate only counts when its
+/// FB_LOCATION fields reproduce the expected MMHub range, which
+/// proves the base index instead of guessing it. All matching
+/// candidates must agree on the offset, and the offset must be a
+/// plausible APU carveout physical address: nonzero (zero is the
+/// discrete-card value and would point the walker into low RAM)
+/// and below 1 TiB.
+pub fn select_vram_base_offset(
+    candidates: &[(u32, u32, u32)],
+    expected_fb_base: u32,
+    expected_fb_top: u32,
+) -> Option<u64> {
+    let mut selected: Option<u32> = None;
+    for &(loc_base, loc_top, fb_offset) in candidates {
+        if loc_base & FB_LOCATION_MASK != expected_fb_base & FB_LOCATION_MASK
+            || loc_top & FB_LOCATION_MASK != expected_fb_top & FB_LOCATION_MASK
+        {
+            continue;
+        }
+        match selected {
+            None => selected = Some(fb_offset),
+            Some(prev) if prev == fb_offset => {}
+            Some(_) => return None,
+        }
+    }
+    let vram_base_offset = (selected? as u64) << 24;
+    if vram_base_offset == 0 || vram_base_offset >= (1u64 << 40) {
+        return None;
+    }
+    Some(vram_base_offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Laptop values: MC framebuffer base and the GTT page table at
+    // VRAM offset 502 MiB. The carveout physical base used here is
+    // representative only; the real one is read from hardware.
+    const FB_BASE: u64 = 0xf400_0000_00;
+    const PT_OFF: u64 = 502 << 20;
+    const VRAM_BASE_OFFSET: u64 = 0x3e0000000;
+
+    #[test]
+    fn pt_base_is_physical_not_mc() {
+        let pt_mc = FB_BASE + PT_OFF;
+        assert_eq!(pt_mc, 0xf41f_6000_00);
+        assert_eq!(vram_mc2pa(pt_mc, FB_BASE, VRAM_BASE_OFFSET), 0x3ff6_00000);
+        assert_eq!(gart_pt_base(pt_mc, FB_BASE, VRAM_BASE_OFFSET), 0x3ff6_00001);
+        // The old encoding wrote the MC address with the valid bit.
+        assert_ne!(gart_pt_base(pt_mc, FB_BASE, VRAM_BASE_OFFSET), pt_mc | 1);
+    }
+
+    #[test]
+    fn pt_base_masks_to_page_alignment() {
+        let pt_mc = FB_BASE + PT_OFF + 0x123;
+        assert_eq!(gart_pt_base(pt_mc, FB_BASE, VRAM_BASE_OFFSET), 0x3ff6_00001);
+    }
+
+    #[test]
+    fn scratch_default_uses_physical_address() {
+        let scratch_mc = FB_BASE + (504 << 20);
+        let scratch_pa = vram_mc2pa(scratch_mc, FB_BASE, VRAM_BASE_OFFSET);
+        assert_eq!(scratch_pa, 0x3ff8_00000);
+        assert_eq!(default_addr_regs(scratch_pa), (0x3ff800, 0));
+        assert_ne!(default_addr_regs(scratch_pa), default_addr_regs(scratch_mc));
+    }
+
+    #[test]
+    fn default_regs_split_at_44_bits() {
+        assert_eq!(default_addr_regs(0x1234_5678_9a000), (0x3456_789a, 0x12));
+    }
+
+    #[test]
+    fn default_regs_fix_zero_and_old_mc_encoding() {
+        let scratch_mc = FB_BASE + (504 << 20);
+        assert!(default_regs_need_fix((0, 0), scratch_mc));
+        assert!(default_regs_need_fix(
+            default_addr_regs(scratch_mc),
+            scratch_mc
+        ));
+        let scratch_pa = vram_mc2pa(scratch_mc, FB_BASE, VRAM_BASE_OFFSET);
+        assert!(!default_regs_need_fix(
+            default_addr_regs(scratch_pa),
+            scratch_mc
+        ));
+    }
+
+    #[test]
+    fn pte_encoding_matches_kernel_gart_flags() {
+        assert_eq!(gtt_pte(0x1234_5000), 0x0600_0000_1234_5077);
+        assert_eq!(gtt_pte(0x1234_5abc), 0x0600_0000_1234_5077);
+    }
+
+    #[test]
+    fn select_requires_fb_location_match() {
+        // fb_base 0xf400000000 >> 24, fb_top for 512 MiB above it.
+        let expected_base = 0xf4000;
+        let expected_top = 0xf41ff;
+        let candidates = [
+            (0, 0, 0x3e0),
+            (expected_base, expected_top, 0x3e0),
+            (expected_base, expected_top, 0x3e0),
+        ];
+        assert_eq!(
+            select_vram_base_offset(&candidates, expected_base, expected_top),
+            Some(VRAM_BASE_OFFSET)
+        );
+        assert_eq!(
+            select_vram_base_offset(&[(0, 0, 0x3e0)], expected_base, expected_top),
+            None
+        );
+    }
+
+    #[test]
+    fn select_rejects_ambiguous_zero_and_implausible() {
+        let expected_base = 0xf4000;
+        let expected_top = 0xf41ff;
+        let ambiguous = [
+            (expected_base, expected_top, 0x3e0),
+            (expected_base, expected_top, 0x3d0),
+        ];
+        assert_eq!(
+            select_vram_base_offset(&ambiguous, expected_base, expected_top),
+            None
+        );
+        assert_eq!(
+            select_vram_base_offset(
+                &[(expected_base, expected_top, 0)],
+                expected_base,
+                expected_top
+            ),
+            None
+        );
+        assert_eq!(
+            select_vram_base_offset(
+                &[(expected_base, expected_top, u32::MAX)],
+                expected_base,
+                expected_top
+            ),
+            None
+        );
+    }
+}
