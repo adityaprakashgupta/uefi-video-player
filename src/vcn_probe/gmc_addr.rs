@@ -84,6 +84,36 @@ pub fn l1_tlb_cntl_kernel(current: u32) -> u32 {
     (current & !((0b11 << 3) | (1 << 5))) | 1 | (3 << 3) | (1 << 6)
 }
 
+/// VM_CONTEXT0_CNTL with the mmhub_v1_7_enable_system_domain
+/// fields (mmhub_1_7_sh_mask.h): ENABLE_CONTEXT bit 0 set,
+/// PAGE_TABLE_DEPTH bits 1-2 and PAGE_TABLE_BLOCK_SIZE bits 3-6
+/// zero (vmid0 depth/block size are 0 for non-XGMI gmc_v9_0), and
+/// RETRY_PERMISSION_OR_INVALID_PAGE_FAULT bit 7 cleared. Firmware
+/// leaves the retry bit set (0x007ffe81 on this laptop); with it
+/// set, a permission/invalid-page fault is retried instead of
+/// completing, which matches the stage-5 GTT decode fence timing
+/// out while the MMHub fault registers show the VCN write faulting
+/// on the target page. The fault interrupt/default enable bits
+/// above bit 8 are firmware state and are preserved.
+pub fn ctx0_cntl_kernel(current: u32) -> u32 {
+    (current & !0xfe) | 1
+}
+
+/// VM_INVALIDATE_ENG17_REQ value for a VMID, as
+/// gmc_v9_0_get_invalidate_req builds it with the
+/// mmhub_1_7_sh_mask.h field positions: PER_VMID_INVALIDATE_REQ
+/// bits 0-15 (1 << vmid), FLUSH_TYPE bits 16-17 (0, legacy),
+/// INVALIDATE_L2_PTES bit 18, INVALIDATE_L2_PDE0 bit 19,
+/// INVALIDATE_L2_PDE1 bit 20, INVALIDATE_L2_PDE2 bit 21,
+/// INVALIDATE_L1_PTES bit 22, CLEAR_PROTECTION_FAULT_STATUS_ADDR
+/// bit 23 clear, LOG_REQUEST bit 24 clear. The firmware value
+/// logged on this laptop before any flush, 0x017c0000, is the
+/// same invalidate bits plus LOG_REQUEST with the per-VMID bits
+/// already cleared by hardware, which confirms the layout.
+pub fn eng17_invalidate_req(vmid: u32) -> u32 {
+    (1u32 << vmid) | (0b11111 << 18)
+}
+
 /// Pick `vram_base_offset` from GC candidate reads. Each candidate
 /// is (fb_location_base_raw, fb_location_top_raw, fb_offset_raw)
 /// read from one discovery base. A candidate only counts when its
@@ -188,6 +218,24 @@ mod tests {
         assert_eq!(l1_tlb_cntl_kernel(0x0000_2559), 0x0000_2559);
         assert_eq!(l1_tlb_cntl_kernel(0xffff_ffff), 0xffff_ffdf);
         assert_eq!(l1_tlb_cntl_kernel(0), 0x59);
+    }
+
+    #[test]
+    fn ctx0_cntl_clears_retry_depth_and_block_size() {
+        // Firmware value logged on the laptop, before and after.
+        assert_eq!(ctx0_cntl_kernel(0x007f_fe81), 0x007f_fe01);
+        assert_eq!(ctx0_cntl_kernel(0x007f_fe01), 0x007f_fe01);
+        assert_eq!(ctx0_cntl_kernel(0xffff_ffff), 0xffff_ff01);
+        assert_eq!(ctx0_cntl_kernel(0), 1);
+    }
+
+    #[test]
+    fn eng17_req_matches_kernel_fields() {
+        assert_eq!(eng17_invalidate_req(0), 0x007c_0001);
+        assert_eq!(eng17_invalidate_req(3), 0x007c_0008);
+        // Firmware's logged value is these invalidate bits plus
+        // LOG_REQUEST, per-VMID bits cleared after completion.
+        assert_eq!(eng17_invalidate_req(0) & !1 | (1 << 24), 0x017c_0000);
     }
 
     #[test]

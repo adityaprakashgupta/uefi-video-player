@@ -19,8 +19,8 @@ use core::arch::asm;
 
 mod gmc_addr;
 use gmc_addr::{
-    default_addr_regs, default_regs_need_fix, gart_pt_base, gtt_pte, l1_tlb_cntl_kernel,
-    select_vram_base_offset,
+    ctx0_cntl_kernel, default_addr_regs, default_regs_need_fix, eng17_invalidate_req,
+    gart_pt_base, gtt_pte, l1_tlb_cntl_kernel, select_vram_base_offset,
     vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
     GC_MC_VM_FB_OFFSET,
 };
@@ -1003,7 +1003,9 @@ fn mmhub_audit_fix(
     // l1_tlb_cntl_kernel).
     w(0x833, l1_tlb_cntl_kernel(r(0x833)));
     w(0x680, r(0x680) | 0b11); // ENABLE_L2_CACHE | FRAGMENT
-    w(0x6c0, (r(0x6c0) | 1) & !0b110); // ENABLE_CONTEXT, depth 0
+    // ENABLE_CONTEXT, depth/block-size 0, retry-on-fault cleared
+    // (mmhub_v1_7_enable_system_domain; see ctx0_cntl_kernel).
+    w(0x6c0, ctx0_cntl_kernel(r(0x6c0)));
     // Kernel program_invalidation: full range on all 18 engines.
     for i in 0..18u32 {
         w(0x707 + 2 * i, 0xffff_ffff);
@@ -1151,10 +1153,12 @@ fn setup_gtt(
     w(0x74c, 0);
     w(0x76b, ((GTT_SIZE - 1) >> 12) as u32);
     w(0x76c, 0);
-    // Context 0 enabled, single-level table (depth 0), the same
-    // state mmhub_audit_fix leaves and kernel gart_enable uses
-    // for VMID 0.
-    w(0x6c0, (r(0x6c0) | 1) & !0b110);
+    // Context 0 enabled, single-level table (depth/block-size
+    // 0), retry-on-fault cleared: the state
+    // mmhub_v1_7_enable_system_domain leaves for VMID 0. Firmware
+    // leaves RETRY_PERMISSION_OR_INVALID_PAGE_FAULT set, which
+    // retries a faulting translation instead of completing it.
+    w(0x6c0, ctx0_cntl_kernel(r(0x6c0)));
     // System aperture, kernel-exact for the AGP-disabled layout
     // (mmhub_v1_0_init_system_aperture_regs): AGP base 0, top 0,
     // bot 0xffffff disables the AGP aperture; low is
@@ -1189,10 +1193,36 @@ fn setup_gtt(
         w(0x708 + 2 * i, 0x1f);
     }
     w(0x681, r(0x681) | 0b11);
+    // Kernel GART TLB flush (gmc_v9_0_flush_gpu_tlb, engine 17,
+    // semaphore form gmc_v9_0_use_invalidate_semaphore selects
+    // for MMHub on Cezanne): acquire the ENG17 semaphore, write
+    // the invalidate request for VMID 0, poll the ack bit, then
+    // release the semaphore. Register offsets are the
+    // mmhub_1_7_offset.h values (SEM 0xbe2, REQ 0xbf4, ACK
+    // 0xc06) minus the 0x500 segment delta this base uses, the
+    // same delta that maps VM_CONTEXT0_CNTL 0xbc0 to 0x6c0 and
+    // the ENG0 range 0xc07 to 0x707 above. Polls are bounded and
+    // logged; on timeout the flush is skipped and stage 5 still
+    // gates playback, so a stuck semaphore cannot hang the boot.
+    let mut sem_polls = 0u32;
+    while r(0x6e2) & 1 == 0 && sem_polls < 100_000 {
+        sem_polls += 1;
+        core::hint::spin_loop();
+    }
+    let sem_ok = r(0x6e2) & 1 != 0;
+    let mut ack_polls = 0u32;
+    if sem_ok {
+        w(0x6f4, eng17_invalidate_req(0));
+        while r(0x706) & 1 == 0 && ack_polls < 100_000 {
+            ack_polls += 1;
+            core::hint::spin_loop();
+        }
+        w(0x6e2, 0);
+    }
     sink(&format!(
-        "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} vram_base_offset={vram_base_offset:#x} pt_pa={:#x} pt_base={:#010x}_{:08x} first_pte={:#x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x} sys_low={:#010x} sys_high={:#010x} l1_tlb_cntl={:#010x} inval_eng17_req={:#010x} inval_eng17_ack={:#010x}\n",
+        "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} vram_base_offset={vram_base_offset:#x} pt_pa={:#x} pt_base={:#010x}_{:08x} first_pte={:#x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x} sys_low={:#010x} sys_high={:#010x} l1_tlb_cntl={:#010x} inval_eng17_sem={:#010x} sem_polls={sem_polls} inval_eng17_req={:#010x} inval_eng17_ack={:#010x} ack_polls={ack_polls}\n",
         pt_base & !1,
-        r(0x72c), r(0x72b), gtt_pte(phys), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b), r(0x831), r(0x832), r(0x833), r(0x6f4), r(0x706)
+        r(0x72c), r(0x72b), gtt_pte(phys), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b), r(0x831), r(0x832), r(0x833), r(0x6e2), r(0x6f4), r(0x706)
     ));
     // SAFETY: BSP-only boot path.
     unsafe {
