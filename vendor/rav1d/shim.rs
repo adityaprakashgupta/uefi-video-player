@@ -235,16 +235,18 @@ pub mod parking_lot {
         }
     }
 
-    /// Ticket condvar with a timeout backstop. `wait` takes a
-    /// ticket while still holding the mutex, releases it, and spins
-    /// until its ticket is served or a deadline passes; the timeout
-    /// makes a lost wakeup self-healing because every rav1d wait
-    /// site rechecks its predicate. `notify_one` serves the oldest
-    /// waiting ticket only, so waiters do not thundering-herd the
-    /// task lock; `notify_all` serves every registered ticket.
+    /// Generation condvar. `wait` snapshots the generation while
+    /// still holding the mutex, releases it, and spins until any
+    /// notify bumps the generation; every rav1d wait site rechecks
+    /// its predicate, so broadcast wakeups are correct. The old
+    /// ticket scheme stranded waiters: timed-out waiters left
+    /// stale tickets behind, notify_one served those instead of
+    /// live waiters, and eight workers spinning through 2M-spin
+    /// timeouts starved the main thread of the task lock (host
+    /// 8-thread AV1 decode timed out at 60s). A long timeout
+    /// backstop remains so a lost notify self-heals.
     pub struct Condvar {
-        next_ticket: AtomicU32,
-        served: AtomicU32,
+        generation: AtomicU32,
     }
 
     impl Default for Condvar {
@@ -256,21 +258,18 @@ pub mod parking_lot {
     impl Condvar {
         pub const fn new() -> Self {
             Self {
-                next_ticket: AtomicU32::new(0),
-                served: AtomicU32::new(0),
+                generation: AtomicU32::new(0),
             }
         }
 
         pub fn wait<T>(&self, guard: &mut MutexGuard<'_, T>) {
-            let ticket = self.next_ticket.fetch_add(1, Ordering::AcqRel);
+            let generation = self.generation.load(Ordering::Acquire);
             let mutex = guard.mutex;
             mutex.locked.store(false, Ordering::Release);
-            // Deadline backstop (~2M spins): a notify that raced the
-            // ticket registration cannot strand this waiter forever.
             let mut spins = 0u32;
-            while self.served.load(Ordering::Acquire) <= ticket {
+            while self.generation.load(Ordering::Acquire) == generation {
                 spins = spins.wrapping_add(1);
-                if spins > 2_000_000 {
+                if spins > 50_000_000 {
                     break;
                 }
                 core::hint::spin_loop();
@@ -288,39 +287,11 @@ pub mod parking_lot {
         }
 
         pub fn notify_one(&self) {
-            // Serve one more ticket, but never run ahead of the
-            // tickets actually taken: a notify with no waiter must
-            // not pre-serve a future waiter.
-            loop {
-                let served = self.served.load(Ordering::Acquire);
-                if served >= self.next_ticket.load(Ordering::Acquire) {
-                    return;
-                }
-                if self
-                    .served
-                    .compare_exchange(served, served + 1, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return;
-                }
-            }
+            self.generation.fetch_add(1, Ordering::AcqRel);
         }
 
         pub fn notify_all(&self) {
-            let next = self.next_ticket.load(Ordering::Acquire);
-            loop {
-                let served = self.served.load(Ordering::Acquire);
-                if served >= next {
-                    return;
-                }
-                if self
-                    .served
-                    .compare_exchange(served, next, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return;
-                }
-            }
+            self.generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
