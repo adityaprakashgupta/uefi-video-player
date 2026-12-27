@@ -19,8 +19,8 @@ use core::arch::asm;
 
 mod gmc_addr;
 use gmc_addr::{
-    ctx0_cntl_kernel, default_addr_regs, default_regs_need_fix, eng17_invalidate_req,
-    gart_pt_base, gtt_pte, l1_tlb_cntl_kernel, select_vram_base_offset,
+    ctx0_cntl_kernel, default_addr_regs, default_regs_need_fix, eng17_invalidate_req_all,
+    gart_pt_base, gtt_pte, join_lo_hi, l1_tlb_cntl_kernel, select_vram_base_offset,
     vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
     GC_MC_VM_FB_OFFSET,
 };
@@ -1196,14 +1196,21 @@ fn setup_gtt(
     // Kernel GART TLB flush (gmc_v9_0_flush_gpu_tlb, engine 17,
     // semaphore form gmc_v9_0_use_invalidate_semaphore selects
     // for MMHub on Cezanne): acquire the ENG17 semaphore, write
-    // the invalidate request for VMID 0, poll the ack bit, then
-    // release the semaphore. Register offsets are the
+    // the invalidate request, poll the ack bits, then release
+    // the semaphore. Register offsets are the
     // mmhub_1_7_offset.h values (SEM 0xbe2, REQ 0xbf4, ACK
     // 0xc06) minus the 0x500 segment delta this base uses, the
     // same delta that maps VM_CONTEXT0_CNTL 0xbc0 to 0x6c0 and
-    // the ENG0 range 0xc07 to 0x707 above. Polls are bounded and
-    // logged; on timeout the flush is skipped and stage 5 still
-    // gates playback, so a stuck semaphore cannot hang the boot.
+    // the ENG0 range 0xc07 to 0x707 above. The request covers
+    // every VMID, not only VMID 0: setup runs before the VCN
+    // firmware starts, so no VMID holds a live translation, and
+    // the 2026-12-29 boot still faulted on the target page with
+    // a VMID-0-only flush, which leaves a stale entry under any
+    // other VMID the engine might present as a suspect. Polls
+    // are bounded and logged; on timeout the flush is skipped
+    // and stage 5 still gates playback, so a stuck semaphore
+    // cannot hang the boot.
+    let eng17_before = (r(0x6e2), r(0x6f4), r(0x706));
     let mut sem_polls = 0u32;
     while r(0x6e2) & 1 == 0 && sem_polls < 100_000 {
         sem_polls += 1;
@@ -1212,8 +1219,8 @@ fn setup_gtt(
     let sem_ok = r(0x6e2) & 1 != 0;
     let mut ack_polls = 0u32;
     if sem_ok {
-        w(0x6f4, eng17_invalidate_req(0));
-        while r(0x706) & 1 == 0 && ack_polls < 100_000 {
+        w(0x6f4, eng17_invalidate_req_all());
+        while r(0x706) & 0xffff != 0xffff && ack_polls < 100_000 {
             ack_polls += 1;
             core::hint::spin_loop();
         }
@@ -1223,6 +1230,28 @@ fn setup_gtt(
         "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} vram_base_offset={vram_base_offset:#x} pt_pa={:#x} pt_base={:#010x}_{:08x} first_pte={:#x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x} sys_low={:#010x} sys_high={:#010x} l1_tlb_cntl={:#010x} inval_eng17_sem={:#010x} sem_polls={sem_polls} inval_eng17_req={:#010x} inval_eng17_ack={:#010x} ack_polls={ack_polls}\n",
         pt_base & !1,
         r(0x72c), r(0x72b), gtt_pte(phys), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b), r(0x831), r(0x832), r(0x833), r(0x6e2), r(0x6f4), r(0x706)
+    ));
+    // Readback evidence, not computed values: the first and last
+    // mapped PTEs as they actually landed in VRAM, the entry
+    // below the target (must stay zero), and the MMHub state a
+    // kernel-exact audit still has open (L2 CNTL3/CNTL4, AGP and
+    // identity apertures, context 1, ENG17 before the flush).
+    // Context 1 registers sit two dwords past context 0
+    // (ctx_addr_distance in mmhub_v1_7_init). If the stage-5
+    // fault repeats with these readbacks correct, the walker is
+    // not reading this table under VMID 0; if a PTE readback is
+    // wrong, the table write itself is the fault.
+    let pte_first_off = GTT_PT_OFF + (first_page as u64) * 8;
+    let pte_last_off = pte_first_off + ((GTT_BUF_SIZE / 4096 - 1) as u64) * 8;
+    sink(&format!(
+        "vcn-probe gtt readback pte_first={:#x} pte_last={:#x} pte_below={:#x} l2_cntl={:#010x} l2_cntl3={:#010x} l2_cntl4={:#010x} agp_base={:#010x} agp_bot={:#010x} agp_top={:#010x} identity_low={:#010x}_{:08x} identity_high={:#010x}_{:08x} ctx1_cntl={:#010x} ctx1_pt_base={:#010x}_{:08x} ctx1_pt_start={:#010x}_{:08x} ctx1_pt_end={:#010x}_{:08x} eng17_before_sem={:#010x} eng17_before_req={:#010x} eng17_before_ack={:#010x}\n",
+        join_lo_hi(vram_read32(bar5, pte_first_off), vram_read32(bar5, pte_first_off + 4)),
+        join_lo_hi(vram_read32(bar5, pte_last_off), vram_read32(bar5, pte_last_off + 4)),
+        join_lo_hi(vram_read32(bar5, pte_first_off - 8), vram_read32(bar5, pte_first_off - 4)),
+        r(0x680), r(0x682), r(0x697), r(0x830), r(0x82f), r(0x82e),
+        r(0x692), r(0x691), r(0x694), r(0x693),
+        r(0x6c1), r(0x72e), r(0x72d), r(0x74e), r(0x74d), r(0x76e), r(0x76d),
+        eng17_before.0, eng17_before.1, eng17_before.2
     ));
     // SAFETY: BSP-only boot path.
     unsafe {
@@ -1952,6 +1981,18 @@ fn stage5_log(
             log_line!(
                 "vcn-probe stage5 variant={variant} mmhub fault_status={:#010x} fault_addr={:#010x}_{:08x} l2_status={:#010x} ctx0_cntl={:#010x} sys_low={:#010x} sys_high={:#010x}\n",
                 mr(0x68b), mr(0x68d), mr(0x68c), mr(0x683), mr(0x6c0), mr(0x831), mr(0x832)
+            );
+            // Post-decode readback: page-table registers and the
+            // first target PTE as VRAM still holds them, so a
+            // fault with a correct table is distinguishable from
+            // a table that never landed or was overwritten.
+            let pte_off = GTT_PT_OFF + (GTT_TARGET_VA / 4096) * 8;
+            log_line!(
+                "vcn-probe stage5 variant={variant} gtt_readback pte_first={:#x} pt_base={:#010x}_{:08x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} l1_tlb_cntl={:#010x} l2_cntl3={:#010x} l2_cntl4={:#010x} ctx1_cntl={:#010x} ctx1_pt_base={:#010x}_{:08x} eng17_sem={:#010x} eng17_req={:#010x} eng17_ack={:#010x}\n",
+                join_lo_hi(vram_read32(bar5, pte_off), vram_read32(bar5, pte_off + 4)),
+                mr(0x72c), mr(0x72b), mr(0x74c), mr(0x74b), mr(0x76c), mr(0x76b),
+                mr(0x833), mr(0x682), mr(0x697), mr(0x6c1), mr(0x72e), mr(0x72d),
+                mr(0x6e2), mr(0x6f4), mr(0x706)
             );
         }
         if !ok {

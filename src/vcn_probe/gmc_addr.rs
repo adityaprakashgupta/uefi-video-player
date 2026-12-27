@@ -114,6 +114,22 @@ pub fn eng17_invalidate_req(vmid: u32) -> u32 {
     (1u32 << vmid) | (0b11111 << 18)
 }
 
+/// ENG17 request invalidating every VMID at once: all sixteen
+/// PER_VMID_INVALIDATE_REQ bits plus the same L1/L2 invalidate
+/// bits. The GART setup runs before the VCN firmware starts, so
+/// no VMID can hold a live translation yet; flushing all of them
+/// removes any stale firmware-era entry regardless of which VMID
+/// the decode engine later presents, instead of assuming VMID 0.
+pub fn eng17_invalidate_req_all() -> u32 {
+    0xffff | (0b11111 << 18)
+}
+
+/// Reassemble a 64-bit register or PTE value read back as two
+/// 32-bit halves, low half first.
+pub fn join_lo_hi(lo: u32, hi: u32) -> u64 {
+    (lo as u64) | ((hi as u64) << 32)
+}
+
 /// Pick `vram_base_offset` from GC candidate reads. Each candidate
 /// is (fb_location_base_raw, fb_location_top_raw, fb_offset_raw)
 /// read from one discovery base. A candidate only counts when its
@@ -236,6 +252,31 @@ mod tests {
         // Firmware's logged value is these invalidate bits plus
         // LOG_REQUEST, per-VMID bits cleared after completion.
         assert_eq!(eng17_invalidate_req(0) & !1 | (1 << 24), 0x017c_0000);
+    }
+
+    #[test]
+    fn eng17_req_all_covers_every_vmid() {
+        assert_eq!(eng17_invalidate_req_all(), 0x007c_ffff);
+        for vmid in 0..16 {
+            assert_eq!(
+                eng17_invalidate_req_all() & eng17_invalidate_req(vmid),
+                eng17_invalidate_req(vmid)
+            );
+        }
+        // LOG_REQUEST and CLEAR_PROTECTION_FAULT_STATUS_ADDR stay
+        // clear, matching the single-VMID kernel request.
+        assert_eq!(eng17_invalidate_req_all() & (0b11 << 23), 0);
+    }
+
+    #[test]
+    fn join_lo_hi_reassembles_pte_readback() {
+        // First target PTE from the 2026-12-29 boot log.
+        assert_eq!(
+            join_lo_hi(0x607e_c077, 0x0600_0001),
+            0x0600_0001_607e_c077
+        );
+        assert_eq!(join_lo_hi(0, 0), 0);
+        assert_eq!(join_lo_hi(u32::MAX, u32::MAX), u64::MAX);
     }
 
     #[test]
