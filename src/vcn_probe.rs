@@ -904,7 +904,9 @@ fn mmhub_audit_fix(bar5: u64, blocks: &[IpBlock], fb_base: u64, sink: &mut dyn F
         high = high.max(agp_top | 0xff_ffff);
     }
     w(0x831, (low >> 18) as u32);
-    w(0x832, (high >> 18) as u32);
+    // +1: Renoir/Cezanne system-aperture-high workaround, see
+    // setup_gtt. Never shrink below the firmware value.
+    w(0x832, ((high >> 18) as u32 + 1).max(r(0x832)));
     // Default addresses only when firmware left them zero.
     let scratch_mc = fb_base + MMHUB_SCRATCH_OFF;
     if r(0x818) == 0 && r(0x819) == 0 {
@@ -948,7 +950,12 @@ fn mmhub_audit_fix(bar5: u64, blocks: &[IpBlock], fb_base: u64, sink: &mut dyn F
 // (fb_base 0xf400000000). The page table lives in VRAM, its base
 // register takes the MC address with the valid bit
 // (init_gart_pt_regs), and PTEs are physical page | VALID |
-// SYSTEM | SNOOPED | READABLE | WRITEABLE (amdgpu_vm.h).
+// SYSTEM | SNOOPED | EXECUTABLE | READABLE | WRITEABLE |
+// MTYPE_UC<<57: gmc_v9_0_gart_init sets gart_pte_flags to
+// AMDGPU_PTE_MTYPE_VG10(MTYPE_UC) | AMDGPU_PTE_EXECUTABLE and
+// the bind path adds the rest (amdgpu_vm.h). MTYPE_NC (0) here
+// left the stage-5 GTT decode fence timing out with the target
+// untouched and no MMHub fault.
 // The decode target then lands in page-aligned system RAM and
 // the CPU reads it with memcpy. Stage 5 proves the path with a
 // hash match before playback trusts it; on any mismatch the
@@ -1023,7 +1030,7 @@ fn setup_gtt(bar5: u64, mmhub_base: u32, fb_base: u64, sink: &mut dyn FnMut(&str
     vram_zero_block(bar5, GTT_PT_OFF, (GTT_SIZE / 4096) * 8);
     let first_page = (GTT_TARGET_VA / 4096) as usize;
     for i in 0..GTT_BUF_SIZE / 4096 {
-        let pte = (phys + (i as u64) * 4096) | 0x67;
+        let pte = (phys + (i as u64) * 4096) | 0x77 | (3u64 << 57);
         let off = GTT_PT_OFF + ((first_page + i) as u64) * 8;
         vram_write32(bar5, off, pte as u32);
         vram_write32(bar5, off + 4, (pte >> 32) as u32);
@@ -1045,22 +1052,33 @@ fn setup_gtt(bar5: u64, mmhub_base: u32, fb_base: u64, sink: &mut dyn FnMut(&str
     // state mmhub_audit_fix leaves and kernel gart_enable uses
     // for VMID 0.
     w(0x6c0, (r(0x6c0) | 1) & !0b110);
-    // System aperture must cover the GART aperture at 0: kernel
-    // mmhub_v1_0_init_system_aperture_regs programs low as
-    // min(fb_start, agp_start) >> 18 and agp_start is 0 when the
-    // GART sits below FB (amdgpu_gmc_agp_location), so low is 0.
-    // mmhub_audit_fix left low at fb_start >> 18, putting the
-    // GART target VA outside the system aperture; translation
-    // then depended on stale firmware TLB state and the stage-5
-    // GTT decode fence timed out on most boots. High gets the
-    // Renoir-family +1 the kernel applies (Cezanne included):
-    // firmware had fb_end >> 18 + 1 and the audit shrank it,
-    // which the kernel comment says faults/hangs on VRAM near
-    // the top, where our page table lives.
+    // System aperture, kernel-exact for the AGP-disabled layout
+    // (mmhub_v1_0_init_system_aperture_regs): AGP base 0, top 0,
+    // bot 0xffffff disables the AGP aperture; low is
+    // min(fb_start, agp_start) >> 18 = fb_start >> 18 because
+    // the kernel AGP hole sits above FB here, never at 0; high
+    // is fb_end >> 18 + 1, the Renoir/Cezanne workaround for
+    // VRAM near the top, where our page table lives. The GART
+    // aperture at VA 0 stays below the system aperture so its
+    // addresses go through the page table instead of being
+    // treated as system physical addresses.
     let fb_top = ((r(0x82d) & 0x00ff_ffff) as u64) << 24;
     let fb_end = fb_top | 0xff_ffff;
-    w(0x831, 0);
-    w(0x832, ((fb_end >> 18) as u32 + 1).max(r(0x832)));
+    w(0x830, 0); // MC_VM_AGP_BASE
+    w(0x82e, 0); // MC_VM_AGP_TOP
+    w(0x82f, 0x00ff_ffff); // MC_VM_AGP_BOT: bot > top disables AGP
+    w(0x831, (fb_base >> 18) as u32);
+    w(0x832, (fb_end >> 18) as u32 + 1);
+    // Identity aperture disabled, kernel values
+    // (mmhub_v1_0_disable_identity_aperture): low all-ones,
+    // high and physical offset zero. Firmware left all zero,
+    // which is a live identity range at VA 0.
+    w(0x691, 0xffff_ffff);
+    w(0x692, 0xf);
+    w(0x693, 0);
+    w(0x694, 0);
+    w(0x695, 0);
+    w(0x696, 0);
     // Invalidate stale translations: full range on all engines,
     // then the L2 invalidate bits.
     for i in 0..18u32 {
