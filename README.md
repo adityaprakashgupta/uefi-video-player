@@ -7,7 +7,7 @@ A Rust UEFI application that plays video with sound before any operating system 
 - H.264/AVC decoding with SSSE3 SIMD kernels and frame-threaded decoding across CPU cores through the UEFI MP Services Protocol
 - VP9 decoding with tile-column parallelism across CPU cores
 - VP8 decoding for WebM files
-- AV1 decoding (8/10-bit) with scalar kernels, single-threaded for now
+- AV1 decoding (8/10-bit) with scalar kernels and tile threading across CPU cores
 - MPEG-1/MPEG-2 and MPEG-4 Part 2 (Xvid/DivX) decoding for legacy files
 - 10/12-bit rendering with BT.601, BT.709 and BT.2020 colour matrices, limited and full range
 - MP4, MKV/WebM and AVI containers
@@ -74,7 +74,13 @@ cargo build --release
 
 `.cargo/config.toml` selects the UEFI target and enables SSE through SSE4.1. The player enables SSE in CR0/CR4 at startup and detects SSSE3 with CPUID before using SIMD decode kernels.
 
-`vendor/rust_h264` is rust_h264 0.6.1 (MIT/Apache-2.0, licenses included) with changes for this environment: SIMD kernels enabled on the UEFI target with runtime CPU detection, and the frame-threaded decoder ported to `no_std` on top of an MP Services worker pool. The Symphonia AAC, Vorbis and ALAC decoders (MPL-2.0), the oxideav-ac3 AC-3 decoder (MIT), the vp9-mt VP9 decoder (Apache-2.0) and the oximedia-codec VP8 decoder (Apache-2.0, vendored as `vendor/oximedia-vp8`), the rav1d AV1 decoder (BSD-2-Clause, vendored as `vendor/rav1d`) and the oxideav MPEG-1/2 and MPEG-4 Part 2 decoders (MIT, vendored as `vendor/oxideav-mpeg12video` and `vendor/oxideav-mpeg4video`, decoder-only with serialised slice/assembly work), the oxideav-dts DTS Core decoder (MIT), the oxideav-wma WMA v1/v2 decoder (MIT), the amr-nb and amr-wb AMR decoders (Apache-2.0) and the truehd TrueHD decoder (Apache-2.0, without its Atmos object-metadata parser) are likewise vendored under `vendor/` and patched for `no_std`; only the decoders are used, demuxing is done by the player. vp9-mt tile-column jobs run on the same MP Services worker pool instead of std threads, and its AVX2 kernels are disabled on the UEFI target in favour of the scalar paths. rav1d runs single-threaded with scalar kernels and spin-lock shims in place of parking_lot, since its worker threads need an OS thread implementation.
+`vendor/rust_h264` is rust_h264 0.6.1 (MIT/Apache-2.0, licenses included) with changes for this environment: SIMD kernels enabled on the UEFI target with runtime CPU detection, and the frame-threaded decoder ported to `no_std` on top of an MP Services worker pool. The Symphonia AAC, Vorbis and ALAC decoders (MPL-2.0), the oxideav-ac3 AC-3 decoder (MIT), the vp9-mt VP9 decoder (Apache-2.0) and the oximedia-codec VP8 decoder (Apache-2.0, vendored as `vendor/oximedia-vp8`), the rav1d AV1 decoder (BSD-2-Clause, vendored as `vendor/rav1d`) and the oxideav MPEG-1/2 and MPEG-4 Part 2 decoders (MIT, vendored as `vendor/oxideav-mpeg12video` and `vendor/oxideav-mpeg4video`, decoder-only with serialised slice/assembly work), the oxideav-dts DTS Core decoder (MIT), the oxideav-wma WMA v1/v2 decoder (MIT), the amr-nb and amr-wb AMR decoders (Apache-2.0) and the truehd TrueHD decoder (Apache-2.0, without its Atmos object-metadata parser) are likewise vendored under `vendor/` and patched for `no_std`; only the decoders are used, demuxing is done by the player. vp9-mt tile-column jobs run on the same MP Services worker pool instead of std threads, and its AVX2 kernels are disabled on the UEFI target in favour of the scalar paths. rav1d runs with scalar kernels, spin-lock shims in place of parking_lot, and tile workers on dedicated application-processor slots with large stacks.
+
+## Memory model
+
+The player behaves like a small operating system for memory. At entry it reads the UEFI memory map and claims most conventional RAM as its own pool: 8-12 GiB when available, always leaving firmware a reserve for file-system, graphics, MP Services, DMA and stack allocations. Every Rust allocation is then served by the player's own allocator, so application-processor decode workers never call Boot Services to allocate or free memory. Audio DMA buffers still come from firmware PCI mapping, which is what the reserve is for.
+
+The pool has a permanent region for the file picker and session data, and a playback epoch region for the file, PCM, packets, decoder state and frames. Within a play, free lists recycle blocks across seeks. Between plays the epoch resets, so fragmentation from one codec cannot starve the next file. Allocations still live at reset, such as codec lookup tables, are survivor-reserved at 1 MiB segment granularity instead of being reused underneath their owners.
 
 ## How it works
 
