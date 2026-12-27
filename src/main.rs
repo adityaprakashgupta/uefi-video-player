@@ -38,9 +38,13 @@ fn main() -> Status {
     if uefi::helpers::init().is_err() {
         return Status::ABORTED;
     }
-    // Record the BSP and fill the arena reserve before any AP can
-    // allocate: AP cores must never call Boot Services.
-    arena::prewarm(16);
+    // Record the BSP and take a 2 GiB arena pool upfront, before the
+    // picker or any file load fragments firmware memory: AP cores
+    // must never call Boot Services, and late 64 MiB contiguous
+    // allocations fail after many plays (reserve drained 1024 -> 64
+    // MiB in the last play, then video froze while audio played).
+    // The laptop has 16 GiB; holding 2 GiB for the session is fine.
+    arena::prewarm(32);
     // Firmware arms a 5-minute watchdog before starting a boot option.
     // A picker session plus a long video exceeds it, and expiry resets
     // the machine mid-playback (video freezes, audio loops in the DMA
@@ -740,7 +744,7 @@ impl Renderer {
         .map_err(|error| format!("could not clear display: {error:?}"))?;
         // Pre-picker behaviour: prewarm four 64 MiB chunks on the BSP
         // before AP workers start, after file and PCM are in RAM.
-        arena::prewarm(16);
+        arena::prewarm(32);
         let workers = mp::Workers::start();
         if workers.count > 0 {
             rust_h264::threading::set_executor(mp::submit);
@@ -1199,6 +1203,9 @@ fn play_video(
                     let text = if muted { String::from("MUTED") } else { format!("VOL {volume}%") };
                     renderer.show_overlay(&text);
                     overlay = Some((text, clock.elapsed_us() + 2_000_000));
+                    if let Some(source) = log {
+                        let _ = append_audio_log(source, &format!("control mute={muted}\n"));
+                    }
                 }
                 Control::Seek(first_delta) => {
                     // Coalesce rapid seeks: drain queued keys and apply
@@ -1459,7 +1466,7 @@ fn play_video(
                 // BSP top-up: AP workers must never find the reserve
                 // empty, their allocation would fail and freeze video
                 // while audio keeps playing.
-                arena::prewarm(16);
+                arena::prewarm(32);
                 let arena = arena::snapshot();
                 let line = format!(
                     "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_reserve_chunks={} arena_reserve_mib={} arena_bump_kib={} arena_alloc_failures={} arena_chunks={}\n",

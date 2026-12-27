@@ -19,7 +19,7 @@ const BUCKETS: usize = 40; // size classes 16 .. 2^43
 /// The arena chunk is 64 MiB, so a 110 MiB file buffer (128 MiB size
 /// class) previously overflowed the chunk and corrupted memory.
 const LARGE_THRESHOLD: usize = 32 * 1024 * 1024;
-const RESERVE_SLOTS: usize = 24;
+const RESERVE_SLOTS: usize = 40; // 40 x 64 MiB = 2.5 GiB max reserve
 
 struct State {
     bump: usize,
