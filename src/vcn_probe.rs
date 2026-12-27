@@ -19,7 +19,8 @@ use core::arch::asm;
 
 mod gmc_addr;
 use gmc_addr::{
-    default_addr_regs, default_regs_need_fix, gart_pt_base, gtt_pte, select_vram_base_offset,
+    default_addr_regs, default_regs_need_fix, gart_pt_base, gtt_pte, l1_tlb_cntl_kernel,
+    select_vram_base_offset,
     vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
     GC_MC_VM_FB_OFFSET,
 };
@@ -994,8 +995,13 @@ fn mmhub_audit_fix(
             w(0x68f, hi);
         }
     }
-    // Enable bits, preserving all other firmware state.
-    w(0x833, r(0x833) | 1); // ENABLE_L1_TLB
+    // Enable bits, preserving all other firmware state. The L1
+    // TLB control also needs the kernel's SYSTEM_ACCESS_MODE=3
+    // and ENABLE_ADVANCED_DRIVER_MODEL fields: firmware leaves
+    // both zero, and without them a GART address below the
+    // system aperture never reaches the page-table walker (see
+    // l1_tlb_cntl_kernel).
+    w(0x833, l1_tlb_cntl_kernel(r(0x833)));
     w(0x680, r(0x680) | 0b11); // ENABLE_L2_CACHE | FRAGMENT
     w(0x6c0, (r(0x6c0) | 1) & !0b110); // ENABLE_CONTEXT, depth 0
     // Kernel program_invalidation: full range on all 18 engines.
@@ -1184,9 +1190,9 @@ fn setup_gtt(
     }
     w(0x681, r(0x681) | 0b11);
     sink(&format!(
-        "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} vram_base_offset={vram_base_offset:#x} pt_pa={:#x} pt_base={:#010x}_{:08x} first_pte={:#x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x} sys_low={:#010x} sys_high={:#010x}\n",
+        "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} vram_base_offset={vram_base_offset:#x} pt_pa={:#x} pt_base={:#010x}_{:08x} first_pte={:#x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x} sys_low={:#010x} sys_high={:#010x} l1_tlb_cntl={:#010x} inval_eng17_req={:#010x} inval_eng17_ack={:#010x}\n",
         pt_base & !1,
-        r(0x72c), r(0x72b), gtt_pte(phys), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b), r(0x831), r(0x832)
+        r(0x72c), r(0x72b), gtt_pte(phys), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b), r(0x831), r(0x832), r(0x833), r(0x6f4), r(0x706)
     ));
     // SAFETY: BSP-only boot path.
     unsafe {

@@ -64,6 +64,26 @@ pub fn gtt_pte(phys_page: u64) -> u64 {
     (phys_page & !0xfff) | 0x77 | (3u64 << 57)
 }
 
+/// MC_VM_MX_L1_TLB_CNTL with the mmhub_v1_7_init_tlb_regs fields
+/// whose bit positions are documented in the kernel's sid.h
+/// register definitions (the same register, unchanged layout):
+/// ENABLE_L1_TLB bit 0, SYSTEM_ACCESS_MODE bits 3-4,
+/// SYSTEM_APERTURE_UNMAPPED_ACCESS bit 5,
+/// ENABLE_ADVANCED_DRIVER_MODEL bit 6. The kernel sets
+/// SYSTEM_ACCESS_MODE to 3 (NOT_IN_SYS: addresses outside the
+/// system aperture go through the page table) and enables the
+/// advanced driver model. Firmware on this laptop leaves both at
+/// zero (0x00002501: PA_ONLY, no advanced model), so a GART
+/// address below the system aperture never reaches the page-table
+/// walker: the stage-5 GTT decode fence timed out with the RAM
+/// target untouched, the DPB written, and no MMHub fault, while
+/// every VRAM-addressed buffer worked. MTYPE and ATC_EN positions
+/// are not documented in sid.h, so those firmware bits are
+/// preserved untouched rather than guessed.
+pub fn l1_tlb_cntl_kernel(current: u32) -> u32 {
+    (current & !((0b11 << 3) | (1 << 5))) | 1 | (3 << 3) | (1 << 6)
+}
+
 /// Pick `vram_base_offset` from GC candidate reads. Each candidate
 /// is (fb_location_base_raw, fb_location_top_raw, fb_offset_raw)
 /// read from one discovery base. A candidate only counts when its
@@ -158,6 +178,16 @@ mod tests {
     fn pte_encoding_matches_kernel_gart_flags() {
         assert_eq!(gtt_pte(0x1234_5000), 0x0600_0000_1234_5077);
         assert_eq!(gtt_pte(0x1234_5abc), 0x0600_0000_1234_5077);
+    }
+
+    #[test]
+    fn l1_tlb_cntl_sets_system_access_and_advanced_model() {
+        // Firmware value logged on the laptop, before and after.
+        assert_eq!(l1_tlb_cntl_kernel(0x0000_2501), 0x0000_2559);
+        // Idempotent, and unrelated firmware bits survive.
+        assert_eq!(l1_tlb_cntl_kernel(0x0000_2559), 0x0000_2559);
+        assert_eq!(l1_tlb_cntl_kernel(0xffff_ffff), 0xffff_ffdf);
+        assert_eq!(l1_tlb_cntl_kernel(0), 0x59);
     }
 
     #[test]
