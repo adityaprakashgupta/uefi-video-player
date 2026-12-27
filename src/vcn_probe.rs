@@ -1045,6 +1045,22 @@ fn setup_gtt(bar5: u64, mmhub_base: u32, fb_base: u64, sink: &mut dyn FnMut(&str
     // state mmhub_audit_fix leaves and kernel gart_enable uses
     // for VMID 0.
     w(0x6c0, (r(0x6c0) | 1) & !0b110);
+    // System aperture must cover the GART aperture at 0: kernel
+    // mmhub_v1_0_init_system_aperture_regs programs low as
+    // min(fb_start, agp_start) >> 18 and agp_start is 0 when the
+    // GART sits below FB (amdgpu_gmc_agp_location), so low is 0.
+    // mmhub_audit_fix left low at fb_start >> 18, putting the
+    // GART target VA outside the system aperture; translation
+    // then depended on stale firmware TLB state and the stage-5
+    // GTT decode fence timed out on most boots. High gets the
+    // Renoir-family +1 the kernel applies (Cezanne included):
+    // firmware had fb_end >> 18 + 1 and the audit shrank it,
+    // which the kernel comment says faults/hangs on VRAM near
+    // the top, where our page table lives.
+    let fb_top = ((r(0x82d) & 0x00ff_ffff) as u64) << 24;
+    let fb_end = fb_top | 0xff_ffff;
+    w(0x831, 0);
+    w(0x832, ((fb_end >> 18) as u32 + 1).max(r(0x832)));
     // Invalidate stale translations: full range on all engines,
     // then the L2 invalidate bits.
     for i in 0..18u32 {
@@ -1053,8 +1069,8 @@ fn setup_gtt(bar5: u64, mmhub_base: u32, fb_base: u64, sink: &mut dyn FnMut(&str
     }
     w(0x681, r(0x681) | 0b11);
     sink(&format!(
-        "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} pt_base={:#010x}_{:08x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x}\n",
-        r(0x72c), r(0x72b), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b)
+        "vcn-probe gtt setup phys={phys:#x} target_va={GTT_TARGET_VA:#x} pt_mc={pt_mc:#x} pt_base={:#010x}_{:08x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} ctx0_cntl={:#010x} fault_status={:#010x} sys_low={:#010x} sys_high={:#010x}\n",
+        r(0x72c), r(0x72b), r(0x74c), r(0x74b), r(0x76c), r(0x76b), r(0x6c0), r(0x68b), r(0x831), r(0x832)
     ));
     // SAFETY: BSP-only boot path.
     unsafe {
