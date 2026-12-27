@@ -64,24 +64,67 @@ pub fn gtt_pte(phys_page: u64) -> u64 {
     (phys_page & !0xfff) | 0x77 | (3u64 << 57)
 }
 
-/// MC_VM_MX_L1_TLB_CNTL with the mmhub_v1_7_init_tlb_regs fields
-/// whose bit positions are documented in the kernel's sid.h
-/// register definitions (the same register, unchanged layout):
-/// ENABLE_L1_TLB bit 0, SYSTEM_ACCESS_MODE bits 3-4,
-/// SYSTEM_APERTURE_UNMAPPED_ACCESS bit 5,
-/// ENABLE_ADVANCED_DRIVER_MODEL bit 6. The kernel sets
-/// SYSTEM_ACCESS_MODE to 3 (NOT_IN_SYS: addresses outside the
-/// system aperture go through the page table) and enables the
-/// advanced driver model. Firmware on this laptop leaves both at
-/// zero (0x00002501: PA_ONLY, no advanced model), so a GART
-/// address below the system aperture never reaches the page-table
-/// walker: the stage-5 GTT decode fence timed out with the RAM
-/// target untouched, the DPB written, and no MMHub fault, while
-/// every VRAM-addressed buffer worked. MTYPE and ATC_EN positions
-/// are not documented in sid.h, so those firmware bits are
-/// preserved untouched rather than guessed.
+/// MC_VM_MX_L1_TLB_CNTL exactly as mmhub_v1_7_init_tlb_regs
+/// leaves it (mmhub_1_7_sh_mask.h): ENABLE_L1_TLB bit 0,
+/// SYSTEM_ACCESS_MODE bits 3-4 set to 3 (NOT_IN_SYS: addresses
+/// outside the system aperture go through the page table),
+/// SYSTEM_APERTURE_UNMAPPED_ACCESS bit 5 cleared,
+/// ENABLE_ADVANCED_DRIVER_MODEL bit 6, MTYPE bits 11-12 set to
+/// MTYPE_UC (3, vega10_enum.h), ATC_EN bit 13. Firmware on this
+/// laptop leaves SYSTEM_ACCESS_MODE, the advanced model and
+/// MTYPE at zero (0x00002501), so the kernel value is 0x00003d59;
+/// the ECO_BITS field (bits 7-10) is firmware state the kernel
+/// preserves, and so does this helper.
 pub fn l1_tlb_cntl_kernel(current: u32) -> u32 {
-    (current & !((0b11 << 3) | (1 << 5))) | 1 | (3 << 3) | (1 << 6)
+    (current & !((0b11 << 3) | (1 << 5) | (0b11 << 11)))
+        | 1
+        | (3 << 3)
+        | (1 << 6)
+        | (3 << 11)
+        | (1 << 13)
+}
+
+/// VM_L2_CNTL exactly as mmhub_v1_7_init_cache_regs leaves it
+/// (mmhub_1_7_sh_mask.h): ENABLE_L2_CACHE bit 0 and
+/// ENABLE_L2_FRAGMENT_PROCESSING bit 1 set,
+/// L2_PDE0_CACHE_TAG_GENERATION_MODE bit 8 and
+/// PDE_FAULT_CLASSIFICATION bit 18 cleared,
+/// CONTEXT1_IDENTITY_ACCESS_MODE bits 19-20 set to 1,
+/// IDENTITY_MODE_FRAGMENT_SIZE bits 21-25 cleared. Firmware
+/// 0x00080602 becomes 0x00080603; every other bit is preserved.
+pub fn l2_cntl_kernel(current: u32) -> u32 {
+    (current & !((1 << 8) | (1 << 18) | (0b11 << 19) | (0b11111 << 21)))
+        | 0b11
+        | (1 << 19)
+}
+
+/// VM_L2_CNTL3 exactly as mmhub_v1_7_init_cache_regs leaves it
+/// for the non-translate-further case (this APU): the kernel
+/// starts from regVM_L2_CNTL3_DEFAULT 0x80100007, sets
+/// BANK_SELECT (bits 0-5) to 9 and L2_CACHE_BIGK_FRAGMENT_SIZE
+/// (bits 15-19) to 6. Firmware leaves the bare default, whose
+/// bank select 7 and fragment size 0 do not match the L2 cache
+/// geometry the walker was built for.
+pub fn l2_cntl3_kernel() -> u32 {
+    (0x8010_0007 & !0x3f & !(0b11111 << 15)) | 9 | (6 << 15)
+}
+
+/// VM_L2_CNTL4 exactly as mmhub_v1_7_init_cache_regs leaves it
+/// when XGMI is not connected to the CPU (this APU): start from
+/// regVM_L2_CNTL4_DEFAULT 0x000000c1 and clear
+/// VMC_TAP_PDE_REQUEST_PHYSICAL bit 6 and
+/// VMC_TAP_PTE_REQUEST_PHYSICAL bit 7, so page-table requests
+/// are not forced physical. Firmware leaves both bits set.
+pub fn l2_cntl4_kernel() -> u32 {
+    0x0000_00c1 & !(1 << 6) & !(1 << 7)
+}
+
+/// VM_L2_PROTECTION_FAULT_CNTL2 with the one field
+/// mmhub_v1_7_init_system_aperture_regs sets:
+/// ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY bit 18
+/// (mmhub_1_7_sh_mask.h). All other bits are preserved.
+pub fn fault_cntl2_kernel(current: u32) -> u32 {
+    current | (1 << 18)
 }
 
 /// VM_CONTEXT0_CNTL with the mmhub_v1_7_enable_system_domain
@@ -229,11 +272,43 @@ mod tests {
     #[test]
     fn l1_tlb_cntl_sets_system_access_and_advanced_model() {
         // Firmware value logged on the laptop, before and after.
-        assert_eq!(l1_tlb_cntl_kernel(0x0000_2501), 0x0000_2559);
+        // MTYPE_UC (3 << 11) and ATC_EN (1 << 13) included; the
+        // firmware ECO_BITS 0x500 survive.
+        assert_eq!(l1_tlb_cntl_kernel(0x0000_2501), 0x0000_3d59);
         // Idempotent, and unrelated firmware bits survive.
-        assert_eq!(l1_tlb_cntl_kernel(0x0000_2559), 0x0000_2559);
+        assert_eq!(l1_tlb_cntl_kernel(0x0000_3d59), 0x0000_3d59);
         assert_eq!(l1_tlb_cntl_kernel(0xffff_ffff), 0xffff_ffdf);
-        assert_eq!(l1_tlb_cntl_kernel(0), 0x59);
+        assert_eq!(l1_tlb_cntl_kernel(0), 0x3859);
+    }
+
+    #[test]
+    fn l2_cntl_matches_kernel_cache_init() {
+        // Firmware value logged on the laptop, before and after.
+        assert_eq!(l2_cntl_kernel(0x0008_0602), 0x0008_0603);
+        assert_eq!(l2_cntl_kernel(0x0008_0603), 0x0008_0603);
+        assert_eq!(l2_cntl_kernel(0), 0x0008_0003);
+        // Fields the kernel clears do not survive.
+        assert_eq!(
+            l2_cntl_kernel((1 << 8) | (1 << 18) | (0b11 << 19) | (0b11111 << 21)),
+            0x0008_0003
+        );
+    }
+
+    #[test]
+    fn l2_cntl3_and_cntl4_match_kernel_defaults() {
+        // regVM_L2_CNTL3_DEFAULT with BANK_SELECT 9 and
+        // L2_CACHE_BIGK_FRAGMENT_SIZE 6 (non-translate-further).
+        assert_eq!(l2_cntl3_kernel(), 0x8013_0009);
+        // regVM_L2_CNTL4_DEFAULT with both VMC_TAP physical
+        // request bits cleared (no XGMI-to-CPU on this APU).
+        assert_eq!(l2_cntl4_kernel(), 0x0000_0001);
+    }
+
+    #[test]
+    fn fault_cntl2_sets_migration_read_retry() {
+        assert_eq!(fault_cntl2_kernel(0), 1 << 18);
+        assert_eq!(fault_cntl2_kernel(0xffff_ffff), 0xffff_ffff);
+        assert_eq!(fault_cntl2_kernel(0x1234), 0x1234 | (1 << 18));
     }
 
     #[test]
