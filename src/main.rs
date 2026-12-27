@@ -141,8 +141,55 @@ pub(crate) fn enable_sse_avx() -> &'static str {
 /// Panic handler that never touches stdout. The uefi crate handler
 /// prints through the console and itself panicked with "Failed to
 /// write to stdout" once GOP had taken over the display.
+static PANIC_FILE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PANIC_FILE_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PANIC_LINE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static HEARTBEAT_SOURCE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static HEARTBEAT_BSP_APIC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+fn condvar_heartbeat() {
+    use core::sync::atomic::Ordering;
+    // SAFETY: CPUID leaf 1 is available on every x86_64.
+    let apic = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 };
+    if apic != HEARTBEAT_BSP_APIC.load(Ordering::Acquire) {
+        return;
+    }
+    let source = HEARTBEAT_SOURCE.load(Ordering::Acquire);
+    if source == 0 {
+        return;
+    }
+    // SAFETY: registered from a live log Handle in play_video.
+    let source: Handle = unsafe { core::mem::transmute(source) };
+    let panic_file = PANIC_FILE.load(Ordering::Acquire);
+    let panic_text = if panic_file == 0 {
+        String::from("none")
+    } else {
+        // SAFETY: panic handler stores a &'static str pointer+len packed below.
+        let len = PANIC_FILE_LEN.load(Ordering::Acquire);
+        let ptr = panic_file as *const u8;
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+        format!("{}:{}", String::from_utf8_lossy(bytes), PANIC_LINE.load(Ordering::Acquire))
+    };
+    let snap = arena::snapshot();
+    let _ = append_audio_log(source, &format!(
+        "heartbeat claimed={} cond_waits={} cond_notifies={} arena_reserve_chunks={} panic={}\n",
+        mp::rav1d_claimed_count(),
+        rav1d::shim::parking_lot::COND_WAITS.load(Ordering::Relaxed),
+        rav1d::shim::parking_lot::COND_NOTIFIES.load(Ordering::Relaxed),
+        snap.reserve_chunks,
+        panic_text,
+    ));
+}
+
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    use core::sync::atomic::Ordering;
+    if let Some(location) = info.location() {
+        let file = location.file();
+        PANIC_FILE_LEN.store(file.len(), Ordering::Release);
+        PANIC_FILE.store(file.as_ptr() as usize, Ordering::Release);
+        PANIC_LINE.store(location.line(), Ordering::Release);
+    }
     loop {
         // SAFETY: halt until interrupt; nothing else is safe here.
         unsafe { asm!("hlt", options(nomem, nostack)) };
@@ -1010,6 +1057,14 @@ fn play_video(
     }
     if let Some(source) = log {
         let _ = append_audio_log(source, &format!("decoder create threads={decode_threads}\n"));
+    }
+    if let Some(source) = log {
+        use core::sync::atomic::Ordering;
+        // SAFETY: Handle is a pointer-sized opaque value.
+        HEARTBEAT_SOURCE.store(unsafe { core::mem::transmute::<Handle, usize>(source) }, Ordering::Release);
+        // SAFETY: CPUID leaf 1 is available on every x86_64.
+        HEARTBEAT_BSP_APIC.store(unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 }, Ordering::Release);
+        rav1d::shim::parking_lot::set_timeout_hook(condvar_heartbeat);
     }
     let mut decoder = video::make_decoder(&media.video_codec, decode_threads)?;
     if let Some(source) = log {

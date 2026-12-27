@@ -128,7 +128,13 @@ pub mod parking_lot {
             loop {
                 let state = self.state.load(Ordering::Acquire);
                 if state == usize::MAX {
-                    return None;
+                    // rav1d unwraps try_read (frame_hdr() from a
+                    // tile worker while the BSP holds the frame
+                    // data write guard); returning None panics
+                    // the AP into the silent hlt handler and
+                    // prefill hangs blank. Spin for the writer.
+                    core::hint::spin_loop();
+                    continue;
                 }
                 if self
                     .state
@@ -235,18 +241,44 @@ pub mod parking_lot {
         }
     }
 
-    /// Generation condvar. `wait` snapshots the generation while
-    /// still holding the mutex, releases it, and spins until any
-    /// notify bumps the generation; every rav1d wait site rechecks
-    /// its predicate, so broadcast wakeups are correct. The old
-    /// ticket scheme stranded waiters: timed-out waiters left
-    /// stale tickets behind, notify_one served those instead of
-    /// live waiters, and eight workers spinning through 2M-spin
-    /// timeouts starved the main thread of the task lock (host
-    /// 8-thread AV1 decode timed out at 60s). A long timeout
-    /// backstop remains so a lost notify self-heals.
+    /// Ticket condvar: notify_one wakes exactly one waiter.
+    ///
+    /// The previous generation scheme woke every waiter on every
+    /// notify (broadcast in disguise): eight tile workers plus
+    /// the BSP all spun for the task lock after each task
+    /// completion. On the host that made 8-thread AV1 decode
+    /// 6x slower than single-thread; on the laptop the herd
+    /// starved prefill entirely and the screen stayed blank.
+    /// Waiters take a ticket while still holding the mutex;
+    /// notify_one advances the served counter by one, capped at
+    /// the number of waiters so a notify with nobody waiting is
+    /// dropped (every rav1d wait site rechecks its predicate
+    /// under the mutex before waiting, so no wakeup is lost).
+    /// A long spin timeout remains as a backstop: a timed-out
+    /// waiter self-serves its ticket so later waiters are not
+    /// stranded behind it.
+    static TIMEOUT_HOOK: AtomicUsize = AtomicUsize::new(0);
+    pub static COND_WAITS: AtomicU32 = AtomicU32::new(0);
+    pub static COND_NOTIFIES: AtomicU32 = AtomicU32::new(0);
+
+    /// Called on the waiting core when a condvar wait times out.
+    /// The player registers a BSP-only heartbeat logger so a
+    /// prefill hang leaves evidence in the log file instead of
+    /// a silent blank screen.
+    pub fn set_timeout_hook(hook: fn()) {
+        TIMEOUT_HOOK.store(hook as usize, Ordering::Release);
+    }
+
     pub struct Condvar {
-        generation: AtomicU32,
+        next_ticket: AtomicU32,
+        served: AtomicU32,
+        // One notify that arrived with no waiter registered.
+        // rav1d notifies fc.cond without holding the task lock,
+        // so a completion can land between the BSP checking
+        // `done` and registering its ticket; dropping that
+        // notify deadlocks prefill. The pending token makes the
+        // next wait return immediately to recheck instead.
+        pending: AtomicBool,
     }
 
     impl Default for Condvar {
@@ -258,18 +290,34 @@ pub mod parking_lot {
     impl Condvar {
         pub const fn new() -> Self {
             Self {
-                generation: AtomicU32::new(0),
+                next_ticket: AtomicU32::new(0),
+                served: AtomicU32::new(0),
+                pending: AtomicBool::new(false),
             }
         }
 
         pub fn wait<T>(&self, guard: &mut MutexGuard<'_, T>) {
-            let generation = self.generation.load(Ordering::Acquire);
+            COND_WAITS.fetch_add(1, Ordering::Relaxed);
+            let ticket = self.next_ticket.fetch_add(1, Ordering::AcqRel) + 1;
+            if self.pending.swap(false, Ordering::AcqRel) {
+                self.served.fetch_max(ticket, Ordering::AcqRel);
+                return;
+            }
             let mutex = guard.mutex;
             mutex.locked.store(false, Ordering::Release);
             let mut spins = 0u32;
-            while self.generation.load(Ordering::Acquire) == generation {
+            while self.served.load(Ordering::Acquire) < ticket {
                 spins = spins.wrapping_add(1);
-                if spins > 50_000_000 {
+                if spins > 5_000_000 {
+                    // Backstop: self-serve so this waiter and any
+                    // earlier stranded waiters wake and recheck.
+                    self.served.fetch_max(ticket, Ordering::AcqRel);
+                    let hook = TIMEOUT_HOOK.load(Ordering::Acquire);
+                    if hook != 0 {
+                        // SAFETY: set_timeout_hook stores a fn pointer.
+                        let hook: fn() = unsafe { core::mem::transmute(hook) };
+                        hook();
+                    }
                     break;
                 }
                 core::hint::spin_loop();
@@ -287,11 +335,30 @@ pub mod parking_lot {
         }
 
         pub fn notify_one(&self) {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            COND_NOTIFIES.fetch_add(1, Ordering::Relaxed);
+            // Advance served by one, but never past the waiters
+            // that exist: a notify with no waiter must not make
+            // the next wait return instantly in a busy loop.
+            loop {
+                let served = self.served.load(Ordering::Acquire);
+                if served >= self.next_ticket.load(Ordering::Acquire) {
+                    self.pending.store(true, Ordering::Release);
+                    return;
+                }
+                if self
+                    .served
+                    .compare_exchange(served, served + 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return;
+                }
+                core::hint::spin_loop();
+            }
         }
 
         pub fn notify_all(&self) {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.served
+                .fetch_max(self.next_ticket.load(Ordering::Acquire), Ordering::AcqRel);
         }
     }
 }
