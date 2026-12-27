@@ -176,6 +176,20 @@ pub fn copy_row_pixels(src: &[u32], dst: &mut [u32]) {
         // inside the checked width.
         unsafe {
             use core::arch::x86_64::*;
+            // Two vectors per iteration with the source
+            // prefetched 512 bytes ahead: the backbuffer was
+            // written by the BSP convert, so other cores read
+            // it from L3/DRAM while framebuffer stores drain.
+            while x + 8 <= width {
+                if x + 128 < width {
+                    _mm_prefetch(src.as_ptr().add(x + 128).cast::<i8>(), _MM_HINT_T0);
+                }
+                let v0 = _mm_loadu_si128(src.as_ptr().add(x).cast::<__m128i>());
+                let v1 = _mm_loadu_si128(src.as_ptr().add(x + 4).cast::<__m128i>());
+                _mm_storeu_si128(dst.as_mut_ptr().add(x).cast::<__m128i>(), v0);
+                _mm_storeu_si128(dst.as_mut_ptr().add(x + 4).cast::<__m128i>(), v1);
+                x += 8;
+            }
             while x + 4 <= width {
                 let v = _mm_loadu_si128(src.as_ptr().add(x).cast::<__m128i>());
                 _mm_storeu_si128(dst.as_mut_ptr().add(x).cast::<__m128i>(), v);

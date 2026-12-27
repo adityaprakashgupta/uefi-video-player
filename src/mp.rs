@@ -262,6 +262,22 @@ static COPY_DST_STRIDE: AtomicUsize = AtomicUsize::new(0);
 static COPY_WIDTH: AtomicUsize = AtomicUsize::new(0);
 static COPY_HEIGHT: AtomicUsize = AtomicUsize::new(0);
 static COPY_CHUNK_ROWS: AtomicUsize = AtomicUsize::new(64);
+// Present-copy completion is tracked per chunk, not per AP.
+// The BSP must not wait for every AP to report DONE: an AP
+// busy in a long decode picture job cannot see the new
+// generation until that job ends, so waiting for its DONE
+// made present take 29.5ms/frame in the 2026-12-29 boot log
+// (present_ms=28605 over 969 rendered) even though the copy
+// itself measured 8.5ms/frame when the APs were free. The
+// BSP now waits only until every copy chunk is done; APs
+// join whenever they free up and claim remaining chunks.
+// COPY_SEQ (even = published, odd = BSP republishing) plus
+// COPY_REFS keep a late AP from reading torn parameters or
+// claiming a chunk of a job that is being replaced.
+static COPY_SEQ: AtomicU32 = AtomicU32::new(0);
+static COPY_REFS: AtomicUsize = AtomicUsize::new(0);
+static COPY_CHUNKS_DONE: AtomicUsize = AtomicUsize::new(0);
+static COPY_TOTAL_CHUNKS: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Job {
     pub y: *const u8,
@@ -434,10 +450,10 @@ fn process_rows() {
 }
 
 /// Copy the composited backbuffer to the framebuffer in
-/// large contiguous row bands. About eight bands at 1080p:
-/// framebuffer write bandwidth saturates well before every
-/// AP is writing, and extra writers only add contention and
-/// package power draw at 60fps duty cycle.
+/// 16-row chunks claimed through NEXT_ROW. Small chunks let
+/// APs that free up mid-present (decode picture jobs end
+/// staggered) join and take remaining work instead of the
+/// BSP copying whole 135-row bands alone while they finish.
 fn process_copy_rows() {
     let src = COPY_SRC.load(Ordering::Acquire) as *const u32;
     let dst = COPY_DST.load(Ordering::Acquire) as *mut u32;
@@ -466,7 +482,26 @@ fn process_copy_rows() {
                 crate::presentation::copy_row_pixels(s, d);
             }
         }
+        COPY_CHUNKS_DONE.fetch_add(1, Ordering::AcqRel);
     }
+}
+
+/// Join the currently published present-copy job from an AP.
+/// Returns without touching the job if the BSP is in the
+/// middle of republishing it; the generation bump that ends
+/// the republish wakes this AP again for the new job.
+fn join_copy_job() {
+    let seq = COPY_SEQ.load(Ordering::Acquire);
+    if seq % 2 != 0 {
+        return;
+    }
+    COPY_REFS.fetch_add(1, Ordering::AcqRel);
+    if COPY_SEQ.load(Ordering::Acquire) != seq {
+        COPY_REFS.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    process_copy_rows();
+    COPY_REFS.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// Streaming stores are weakly ordered: SFENCE makes this
@@ -547,11 +582,15 @@ fn worker_loop() {
             return;
         }
         if JOB_KIND.load(Ordering::Acquire) == 1 {
-            process_copy_rows();
+            // Present copy: completion is per chunk (see
+            // COPY_SEQ), so no DONE report. A late DONE from
+            // a copy could otherwise inflate the count a
+            // later conversion job waits on.
+            join_copy_job();
         } else {
             process_rows();
+            DONE.fetch_add(1, Ordering::AcqRel);
         }
-        DONE.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -681,10 +720,14 @@ impl Workers {
     }
 
     /// Present the RAM backbuffer to the framebuffer: publish
-    /// a copy job, help copy bands on the BSP, wait for APs.
-    /// The OSD is already composited into the backbuffer, so
-    /// the framebuffer only ever receives complete frames and
-    /// the overlay cannot flicker between convert and draw.
+    /// a copy job, help copy chunks on the BSP, and wait only
+    /// until every chunk is done. APs busy in decode picture
+    /// jobs join when they free up; they never gate present
+    /// (waiting for every AP's DONE cost ~21ms/frame on top
+    /// of the 8.5ms copy in the 2026-12-29 boot log). The OSD
+    /// is already composited into the backbuffer, so the
+    /// framebuffer only ever receives complete frames and the
+    /// overlay cannot flicker between convert and draw.
     pub fn present_copy(
         &self,
         src: *const u32,
@@ -694,22 +737,31 @@ impl Workers {
         width: usize,
         height: usize,
     ) {
+        // Invalidate the previous job, then wait only for APs
+        // actively copying it (a decode-busy AP holds no ref
+        // and does not block republication).
+        COPY_SEQ.fetch_add(1, Ordering::AcqRel);
+        while COPY_REFS.load(Ordering::Acquire) > 0 {
+            core::hint::spin_loop();
+        }
+        let chunk_rows = 16usize;
+        let total_chunks = height.div_ceil(chunk_rows);
         COPY_SRC.store(src as usize, Ordering::Release);
         COPY_DST.store(dst as usize, Ordering::Release);
         COPY_SRC_STRIDE.store(src_stride, Ordering::Release);
         COPY_DST_STRIDE.store(dst_stride, Ordering::Release);
         COPY_WIDTH.store(width, Ordering::Release);
         COPY_HEIGHT.store(height, Ordering::Release);
-        COPY_CHUNK_ROWS.store((height / 8).max(32), Ordering::Release);
+        COPY_CHUNK_ROWS.store(chunk_rows, Ordering::Release);
+        COPY_TOTAL_CHUNKS.store(total_chunks, Ordering::Release);
+        COPY_CHUNKS_DONE.store(0, Ordering::Release);
         JOB_KIND.store(1, Ordering::Release);
         NEXT_ROW.store(0, Ordering::Release);
-        DONE.store(0, Ordering::Release);
+        // Publish (even sequence), then wake the APs.
+        COPY_SEQ.fetch_add(1, Ordering::AcqRel);
         GENERATION.fetch_add(1, Ordering::AcqRel);
         process_copy_rows();
-        let expected = self
-            .count
-            .saturating_sub(usize::from(AUDIO_ACTIVE.load(Ordering::Acquire)));
-        while (DONE.load(Ordering::Acquire) as usize) < expected {
+        while COPY_CHUNKS_DONE.load(Ordering::Acquire) < total_chunks {
             core::hint::spin_loop();
         }
     }

@@ -1068,6 +1068,8 @@ struct Renderer {
     ticks_per_second: u64,
     convert_us: u64,
     present_us: u64,
+    osd_us: u64,
+    copy_us: u64,
     blit_us: u64,
     gop_modes: String,
 }
@@ -1137,7 +1139,7 @@ impl Renderer {
         let t0 = rdtsc();
         // SAFETY: fb_base/stride from GOP mode info; offset and
         // target dims are within the screen by construction,
-        // and present_copy waits for every AP before returning.
+        // and present_copy returns once every copy chunk is done.
         let dst = unsafe {
             self.fb_base
                 .add((self.offset_y * self.fb_stride + self.offset_x) * 4)
@@ -1169,8 +1171,10 @@ impl Renderer {
             }
         }
         let t1 = rdtsc();
-        self.present_us +=
+        let copy_us =
             t1.saturating_sub(t0).saturating_mul(1_000_000) / self.ticks_per_second;
+        self.copy_us += copy_us;
+        self.present_us += copy_us;
     }
 }
 
@@ -1261,6 +1265,8 @@ impl Renderer {
             ticks_per_second,
             convert_us: 0,
             present_us: 0,
+            osd_us: 0,
+            copy_us: 0,
             blit_us: 0,
             gop_modes,
         })
@@ -1377,10 +1383,12 @@ impl Renderer {
                 let t_osd = rdtsc();
                 self.snapshot_clean();
                 draw_osd(&mut self.pixels, self.target_width, self.target_height, self.target_width, bgr, osd);
-                self.present_us += rdtsc()
+                let osd_us = rdtsc()
                     .saturating_sub(t_osd)
                     .saturating_mul(1_000_000)
                     / self.ticks_per_second;
+                self.osd_us += osd_us;
+                self.present_us += osd_us;
             } else {
                 self.clean_valid = false;
             }
@@ -2457,10 +2465,10 @@ fn play_video(
             if now >= next_log_us {
                 let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} osd_ms={} copy_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
-                    decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.blit_us / 1000,
+                    decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.osd_us / 1000, renderer.copy_us / 1000, renderer.blit_us / 1000,
                     arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch, media.packets.len(), index_is_done(indexer)
                 );
                 if append_audio_log(source, &line).is_none() {
@@ -2480,11 +2488,11 @@ fn play_video(
         let _ = append_audio_log(
             source,
             &format!(
-                "{outcome} elapsed_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} blit_ms={}\n",
+                "{outcome} elapsed_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} osd_ms={} copy_ms={} blit_ms={}\n",
                 clock.elapsed_us() / 1000,
                 max_late_us / 1000,
                 renderer.workers.total_cores, renderer.workers.count,
-                decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.blit_us / 1000
+                decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.osd_us / 1000, renderer.copy_us / 1000, renderer.blit_us / 1000
             ),
         );
     }
