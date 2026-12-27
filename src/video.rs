@@ -195,7 +195,15 @@ impl H264Decoder {
             threads,
             inner,
             ready: VecDeque::new(),
-            hw_mode: HwMode::TryHw,
+            // Playback stays on the CPU decoder, which is proven at
+            // steady native 60 FPS for 1080p (2026-12-29). The GPU
+            // proof is separate: stage-5 hash-matches a VCN-decoded
+            // frame, but reading a 1080p frame back through the
+            // BAR0 aperture measured ~500 ms/frame (uncacheable
+            // mapping), which collapsed playback to ~2 FPS. Do not
+            // re-enable hardware presentation until a fast frame
+            // path (GTT or display-plane flip) is proven at speed.
+            hw_mode: HwMode::Cpu,
             reorder: Vec::new(),
             reorder_depth: 4,
             hw_frames: 0,
@@ -365,9 +373,10 @@ impl VideoDecoder for H264Decoder {
         self.inner = inner;
         self.ready.clear();
         self.reorder.clear();
-        self.hw_mode = HwMode::TryHw;
+        // CPU presentation only; see the note in `new`. Seeks must
+        // not re-arm the slow BAR0 hardware path either.
+        self.hw_mode = HwMode::Cpu;
         self.hw_frames = 0;
-        crate::vcn_probe::hw_reset_session();
         Ok(())
     }
 
