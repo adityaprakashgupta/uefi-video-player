@@ -351,10 +351,11 @@ fn clear_screen_gop() {
         )
     } {
         let (w, h) = gop.current_mode_info().resolution();
-        let black = vec![BltPixel::new(0, 0, 0); w * h];
-        let _ = gop.blt(BltOp::BufferToVideo {
-            buffer: &black,
-            src: BltRegion::Full,
+        // VideoFill, not a full-screen Vec: allocating ~8 MiB here
+        // after an AV1 play hung the picker on return (second AV1
+        // play finished, arena reset logged, then screen stuck).
+        let _ = gop.blt(BltOp::VideoFill {
+            color: BltPixel::new(0, 0, 0),
             dest: (0, 0),
             dims: (w, h),
         });
@@ -364,7 +365,11 @@ fn clear_screen_gop() {
 fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>) -> Option<usize> {
     // Drain keys queued during playback (including the Esc that stopped
     // it) so they cannot immediately exit the picker.
-    while read_key().is_some() {}
+    for _ in 0..64 {
+        if read_key().is_none() {
+            break;
+        }
+    }
     const PAGE: usize = 18;
     const LIST_ROW: usize = 3;
     // Fixed-row rendering: every line is written at an absolute cursor
@@ -1488,6 +1493,23 @@ fn play_video(
     // live in dedicated AP slots and only exit when the decoder
     // tells them to die, so they must be gone before STOP is set.
     drop(decoder);
+    // rav1d_close tells tile workers to die, but the AP slot is
+    // only released when the closure actually returns. Wait for
+    // every slot to free before stopping the pool / returning to
+    // the picker, otherwise a still-running worker can touch
+    // freed decoder state while the picker redraws.
+    for _ in 0..500 {
+        if mp::rav1d_claimed_count() == 0 {
+            break;
+        }
+        boot::stall(Duration::from_millis(10));
+    }
+    if let Some(source) = log {
+        let _ = append_audio_log(
+            source,
+            &format!("rav1d slots free, claimed={}\n", mp::rav1d_claimed_count()),
+        );
+    }
     renderer.workers.stop();
     // Errors return to the picker (with a notice), never exit the app.
     match play_error {
