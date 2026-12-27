@@ -438,10 +438,10 @@ impl VideoDecoder for Vp8Decoder {
 }
 
 /// AV1 through the vendored `rav1d` decoder (dav1d Rust port),
-/// scalar kernels, single-threaded. Tile threading on dedicated
-/// MP AP slots produced a blank screen on the laptop boot test
-/// (prefill never returned a frame), so the player stays on the
-/// known-working single-thread path until that is root-caused.
+/// scalar kernels, tile/sbrow threading on dedicated MP AP slots
+/// with their own large stacks (firmware AP stacks are far too
+/// small for rav1d's worker call depth, which hung prefill with a
+/// blank screen). `max_frame_delay = 1` keeps decode synchronous.
 /// Packets are whole temporal
 /// units as stored in MKV/WebM/MP4; the sequence header from the
 /// container configuration is fed on init and on every seek reset.
@@ -452,10 +452,10 @@ struct Av1Decoder {
 }
 
 impl Av1Decoder {
-    fn new(config_obus: Vec<u8>, _threads: usize) -> Result<Self, String> {
+    fn new(config_obus: Vec<u8>, threads: usize) -> Result<Self, String> {
         let mut decoder = Self {
             config_obus,
-            inner: rav1d::safe_api::Decoder::with_threads(1)?,
+            inner: rav1d::safe_api::Decoder::with_threads(threads)?,
             ready: VecDeque::new(),
         };
         decoder.feed_config()?;
@@ -537,8 +537,11 @@ impl VideoDecoder for Av1Decoder {
     }
 
     fn seek_reset(&mut self) -> Result<(), String> {
-        // Fresh single-thread decoder, the known-working path.
-        self.inner = rav1d::safe_api::Decoder::with_threads(1)?;
+        // Flush in place: tile workers stay alive across seeks, so
+        // no respawn and no transient double worker set. Decode is
+        // synchronous (max_frame_delay = 1), so no frame is in
+        // flight at a seek point.
+        self.inner.flush();
         self.ready.clear();
         self.feed_config()
     }
