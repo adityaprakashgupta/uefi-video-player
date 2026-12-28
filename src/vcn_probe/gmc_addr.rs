@@ -64,6 +64,30 @@ pub fn gtt_pte(phys_page: u64) -> u64 {
     (phys_page & !0xfff) | 0x77 | (3u64 << 57)
 }
 
+/// One PTE for a VRAM carveout page in a userspace VM: physical
+/// page | VALID | EXECUTABLE | READABLE | WRITEABLE |
+/// MTYPE_UC<<57. The SYSTEM and SNOOPED bits of gtt_pte are for
+/// system-memory pages only (amdgpu_vm.h flag definitions); a
+/// VRAM BO mapping carries neither. MTYPE_UC keeps the VCN
+/// firmware, which writes DPB/target through this mapping, out
+/// of any L2-cached view the CPU MM_INDEX writes would miss.
+pub fn vram_pte(phys_page: u64) -> u64 {
+    (phys_page & !0xfff) | 0x71 | (3u64 << 57)
+}
+
+/// VM_CONTEXT1_CNTL for the single-level VMID1 table: ENABLE
+/// set, PAGE_TABLE_DEPTH and PAGE_TABLE_BLOCK_SIZE zero,
+/// RETRY_PERMISSION_OR_INVALID_PAGE_FAULT cleared, fault-enable
+/// defaults above bit 8 preserved from firmware. The kernel
+/// mmhub_v1_0_setup_vmid_config programs contexts 1-15 with
+/// depth=num_level and block_size-9 for its multi-level user
+/// VMs; this probe's VMID1 table is the same single-level
+/// format as the VMID0 GART table (depth 0), with every buffer
+/// VA inside the 16 MiB window, so depth/block stay zero.
+pub fn ctx1_cntl_kernel(current: u32) -> u32 {
+    (current & !0xfe) | 1
+}
+
 /// MC_VM_MX_L1_TLB_CNTL exactly as mmhub_v1_0_init_tlb_regs
 /// leaves it (mmhub_1_0_sh_mask.h): ENABLE_L1_TLB bit 0,
 /// SYSTEM_ACCESS_MODE bits 3-4 set to 3 (NOT_IN_SYS: addresses
@@ -335,6 +359,21 @@ mod tests {
     }
 
     #[test]
+    fn vram_pte_has_no_system_or_snooped_bits() {
+        assert_eq!(vram_pte(0x4300_0000), 0x0600_0000_4300_0071);
+        assert_eq!(vram_pte(0x4300_0abc), 0x0600_0000_4300_0071);
+        assert_eq!(vram_pte(0x4300_0000) & 0b110, 0);
+    }
+
+    #[test]
+    fn ctx1_cntl_enables_single_level_no_retry() {
+        // Firmware ctx1 value logged on the laptop.
+        assert_eq!(ctx1_cntl_kernel(0x007f_fe80), 0x007f_fe01);
+        assert_eq!(ctx1_cntl_kernel(0x007f_fe01), 0x007f_fe01);
+        assert_eq!(ctx1_cntl_kernel(0), 1);
+    }
+
+    #[test]
     fn l1_tlb_cntl_sets_system_access_and_advanced_model() {
         // Firmware value logged on the laptop, before and after.
         // MTYPE_UC (3 << 11) and ATC_EN (1 << 13) included; the
@@ -388,6 +427,7 @@ mod tests {
     #[test]
     fn eng17_req_matches_kernel_fields() {
         assert_eq!(eng17_invalidate_req(0), 0x007c_0001);
+        assert_eq!(eng17_invalidate_req(1), 0x007c_0002);
         assert_eq!(eng17_invalidate_req(3), 0x007c_0008);
         // Firmware's logged value is these invalidate bits plus
         // LOG_REQUEST, per-VMID bits cleared after completion.
