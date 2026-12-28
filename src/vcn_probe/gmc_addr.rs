@@ -561,6 +561,15 @@ pub fn sdma_wptr_bytes(wptr_dw: u32) -> u32 {
     wptr_dw << 2
 }
 
+/// True when the half-open byte ranges [a_off, a_off+a_len) and
+/// [b_off, b_off+b_len) share any byte. Used to refuse staging a
+/// second PSP firmware payload over the first: the green_sardine
+/// VCN ucode is 406,976 bytes, so staging SDMA 384 KiB after it
+/// silently overwrote its tail and PSP rejected the load.
+pub fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
+    a_len > 0 && b_len > 0 && a_off < b_off + b_len && b_off < a_off + a_len
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,5 +995,18 @@ mod tests {
             1 | (3 << 24) | (14 << 1) | (1 << 12)
         );
         assert_eq!(sdma_wptr_bytes(16), 64);
+    }
+
+    #[test]
+    fn firmware_staging_ranges_must_not_overlap() {
+        // Exact laptop payloads and stage-3 offsets (relative):
+        // VCN ucode 406,976 B at +0x2_0000 ends at +0x8_35c0.
+        assert!(ranges_overlap(0x2_0000, 406_976, 0x8_0000, 17_152));
+        assert!(!ranges_overlap(0x2_0000, 406_976, 0x9_0000, 17_152));
+        // SDMA staging must also stay clear of the PSP TMR.
+        assert!(!ranges_overlap(0x9_0000, 17_152, 0x10_0000, 0x40_0000));
+        // Touching ranges and empty ranges do not overlap.
+        assert!(!ranges_overlap(0, 16, 16, 16));
+        assert!(!ranges_overlap(0, 0, 0, 16));
     }
 }

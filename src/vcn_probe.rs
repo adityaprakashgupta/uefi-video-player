@@ -27,7 +27,7 @@ use gmc_addr::{
     GC_MC_VM_FB_OFFSET, page_walk_indices, pat_entry, pat_msr_with_wc, pte_cache_index,
     pte_set_wc, golden_rmw, sdma_copy_linear_packet, sdma_doorbell_range_value,
     sdma_fence_packet, sdma_gfx_doorbell_offset_value, sdma_rb_cntl, sdma_trap_packet,
-    sdma_write_linear_packet, sdma_wptr_bytes, SDMA_OP_NOP,
+    ranges_overlap, sdma_write_linear_packet, sdma_wptr_bytes, SDMA_OP_NOP,
 };
 
 // Bootstrap register dword indices used by amdgpu's IP-discovery code.
@@ -651,9 +651,13 @@ const PSP_RING_SIZE: u32 = 0x1000;
 const PSP_CMD_OFF: u64 = VRAM_STAGE3_OFF + 0x1_0000;
 const PSP_FENCE_OFF: u64 = VRAM_STAGE3_OFF + 0x1_1000;
 const VCN_FW_OFF: u64 = VRAM_STAGE3_OFF + 0x2_0000;
-// SDMA firmware staging between the VCN payload (under 512 KiB)
-// and the PSP TMR at +1 MiB.
-const SDMA_FW_OFF: u64 = VRAM_STAGE3_OFF + 0x8_0000;
+// SDMA firmware staging between the VCN payload and the PSP TMR
+// at +1 MiB. The green_sardine VCN ucode is 406,976 bytes staged
+// at +0x2_0000, ending at +0x8_35c0; staging SDMA at +0x8_0000
+// overwrote its tail and PSP rejected LOAD_IP_FW (resp
+// 0xffff3072). +0x9_0000 leaves both payloads and the TMR clear,
+// and the copy below is overlap-guarded regardless.
+const SDMA_FW_OFF: u64 = VRAM_STAGE3_OFF + 0x9_0000;
 const PSP_TMR_OFF: u64 = VRAM_STAGE3_OFF + 0x10_0000;
 const PSP_TMR_SIZE: u32 = 0x40_0000;
 const MP0_C2PMSG_64: u32 = 0x80;
@@ -773,7 +777,10 @@ fn stage3_log(
     if let Some(fw) = fw_payload {
         vram_write_bytes(bar5, VCN_FW_OFF, fw);
         let check = vram_read32(bar5, VCN_FW_OFF);
-        log.push_str(&format!("vcn-probe stage3 fw_copied first_word={check:#010x}\n"));
+        log.push_str(&format!(
+            "vcn-probe stage3 fw_copied bytes={} first_word={check:#010x}\n",
+            fw.len()
+        ));
     }
     // Same common firmware header derivation as the VCN payload:
     // ucode size at +20, ucode array offset at +24.
@@ -781,8 +788,16 @@ fn stage3_log(
         if f.len() < 32 { return None; }
         let off = rd32(f, 24) as usize;
         let size = rd32(f, 20) as usize;
-        if size > 0x8_0000 { return None; }
-        f.get(off..off + size)
+        let payload = f.get(off..off + size)?;
+        // Never let SDMA staging corrupt the proven VCN payload or
+        // the PSP TMR; skip the SDMA proof instead.
+        let vcn_len = fw_payload.map(|fw| fw.len() as u64).unwrap_or(0);
+        if ranges_overlap(VCN_FW_OFF, vcn_len, SDMA_FW_OFF, size as u64)
+            || ranges_overlap(SDMA_FW_OFF, size as u64, PSP_TMR_OFF, PSP_TMR_SIZE as u64)
+        {
+            return None;
+        }
+        Some(payload)
     });
     if let Some(fw) = sdma_payload {
         vram_write_bytes(bar5, SDMA_FW_OFF, fw);
