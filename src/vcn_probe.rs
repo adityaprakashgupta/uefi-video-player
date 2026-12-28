@@ -20,7 +20,7 @@ use core::arch::asm;
 mod gmc_addr;
 use gmc_addr::{
     ctx0_cntl_kernel, ctx1_cntl_kernel, default_addr_regs, default_regs_need_fix, eng17_invalidate_req_all,
-    fault_cntl2_kernel, gart_pt_base, gtt_pte, vram_pte, join_lo_hi, l1_tlb_cntl_kernel, l2_cntl3_kernel,
+    agp_location, fault_cntl2_kernel, gart_pt_base, gtt_pte, user_vm_system_pte, vram_pte, join_lo_hi, l1_tlb_cntl_kernel, l2_cntl3_kernel,
     l2_cntl4_kernel, l2_cntl_kernel, select_vram_base_offset, vcn_vm_flush_dwords, vm_leaf_pte_offset,
     vm_pde, VM_PDE_CLEARED, VM_PTE_CLEARED,
     vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
@@ -1068,7 +1068,10 @@ fn mmhub_audit_fix(
 // hash match before playback trusts it; on any mismatch the
 // VRAM target and CPU fallback stay in charge.
 const GTT_SIZE: u64 = 16 << 20;
-const GTT_TARGET_VA: u64 = 1 << 20;
+// Above AMDGPU_VA_RESERVED_SIZE (2 MiB): Linux reserves the
+// bottom 2 MiB of every user VA space, and the 1 MiB target
+// VA used until 2026-12-29 sat inside that reserved range.
+const GTT_TARGET_VA: u64 = 2 << 20;
 const GTT_BUF_SIZE: usize = 4 << 20;
 const GTT_PT_OFF: u64 = 502 << 20;
 // Packed 4-level user-VM tables for context 1 (see
@@ -1238,7 +1241,7 @@ fn setup_gtt(
         let va = GTT_TARGET_VA + (i as u64) * 4096;
         write64(
             VM_PT_OFF + vm_leaf_pte_offset(va),
-            gtt_pte(phys + (i as u64) * 4096),
+            user_vm_system_pte(phys + (i as u64) * 4096),
         );
     }
     for (va, off, size) in [
@@ -1297,23 +1300,24 @@ fn setup_gtt(
     w(0x76e, 0xf);
     w(0x6c1, ctx1_cntl_kernel(r(0x6c1)));
     w(0x6d0, r(0x6d0) & !0b10);
-    // System aperture, kernel-exact for the AGP-disabled layout
-    // (mmhub_v1_0_init_system_aperture_regs): AGP base 0, top 0,
-    // bot 0xffffff disables the AGP aperture; low is
-    // min(fb_start, agp_start) >> 18 = fb_start >> 18 because
-    // the kernel AGP hole sits above FB here, never at 0; high
-    // is fb_end >> 18 + 1, the Renoir/Cezanne workaround for
-    // VRAM near the top, where our page table lives. The GART
-    // aperture at VA 0 stays below the system aperture so its
-    // addresses go through the page table instead of being
-    // treated as system physical addresses.
+    // AGP and system apertures, kernel-exact
+    // (amdgpu_gmc_agp_location +
+    // mmhub_v1_0_init_system_aperture_regs): Linux enables the
+    // AGP aperture on Cezanne in the hole between the GART
+    // aperture and FB, BOT=agp_start>>24, TOP=agp_end>>24,
+    // system low=min(fb_start, agp_start)>>18, high=
+    // max((fb_end>>18)+1, agp_end>>18), the +1 being the
+    // Renoir/Green Sardine workaround. Disabling AGP and
+    // starting the system aperture at FB (the shape used
+    // until 2026-12-29) is not a state Linux programs.
     let fb_top = ((r(0x82d) & 0x00ff_ffff) as u64) << 24;
     let fb_end = fb_top | 0xff_ffff;
+    let (agp_start, agp_end) = agp_location(fb_base, fb_end, GTT_SIZE - 1);
     w(0x830, 0); // MC_VM_AGP_BASE
-    w(0x82e, 0); // MC_VM_AGP_TOP
-    w(0x82f, 0x00ff_ffff); // MC_VM_AGP_BOT: bot > top disables AGP
-    w(0x831, (fb_base >> 18) as u32);
-    w(0x832, (fb_end >> 18) as u32 + 1);
+    w(0x82f, (agp_start >> 24) as u32); // MC_VM_AGP_BOT
+    w(0x82e, (agp_end >> 24) as u32); // MC_VM_AGP_TOP
+    w(0x831, (fb_base.min(agp_start) >> 18) as u32);
+    w(0x832, ((fb_end >> 18) as u32 + 1).max((agp_end >> 18) as u32));
     // Identity aperture disabled, kernel values
     // (mmhub_v1_0_disable_identity_aperture): low all-ones,
     // high and physical offset zero. Firmware left all zero,
@@ -1929,9 +1933,13 @@ fn stage5_log(
     // hashes it from RAM; variant 1 is the proven VRAM target,
     // run only if the GTT hash mismatches, so one boot both
     // proves GTT and keeps the old proof as control.
+    let mut gtt_timed_out = false;
     for variant in 0..2u32 {
         let use_gtt = variant == 0 && gtt_present();
-        if variant == 1 && !gtt_present() {
+        // A timed-out GTT decode wedges the firmware; running
+        // the VRAM control on the dead ring afterwards proves
+        // nothing and only delays the picker.
+        if variant == 1 && (!gtt_present() || gtt_timed_out) {
             break;
         }
         let tread = |off: u64| -> u8 {
@@ -2152,6 +2160,9 @@ fn stage5_log(
             submit_ring_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a70 + variant, fence_addr, sink)
         };
         ring_dw = next_dw;
+        if use_gtt && !ok {
+            gtt_timed_out = true;
+        }
         let mut untouched = 0u32;
         for i in 0..decode[6] as u64 {
             if tread(i) == 0xa5 {

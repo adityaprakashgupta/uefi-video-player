@@ -64,6 +64,45 @@ pub fn gtt_pte(phys_page: u64) -> u64 {
     (phys_page & !0xfff) | 0x77 | (3u64 << 57)
 }
 
+/// One user-VM PTE for a system-memory page, the encoding a
+/// normal Linux/Mesa BO gets on Cezanne: physical page | VALID |
+/// SYSTEM | SNOOPED | EXECUTABLE | READABLE | WRITEABLE, with
+/// the MTYPE field left clear. gmc_v9_0_get_coherence_flags
+/// (GC 9.3 default branch) picks MTYPE_NC (0) and snoop=true
+/// for a non-VRAM BO unless coherent/uncached GEM flags were
+/// requested; MTYPE_UC is only the GART-table encoding above.
+/// The 2026-12-29 VMID1 boots hung on the decode target, the
+/// first and only SYSTEM-bit PTE accessed, with UC copied from
+/// the GART style, while every UC VRAM PTE worked.
+pub fn user_vm_system_pte(phys_page: u64) -> u64 {
+    (phys_page & !0xfff) | 0x77
+}
+
+/// AGP aperture placement, amdgpu_gmc_agp_location for the
+/// fb-after-gart layout: the hole before FB (16 GiB aligned)
+/// against the hole after FB up to the 40-bit MC mask. Returns
+/// (agp_start, agp_end). mmhub_v1_0_init_system_aperture_regs
+/// then programs AGP_BOT=agp_start>>24, AGP_TOP=agp_end>>24,
+/// SYSTEM_APERTURE_LOW=min(fb_start, agp_start)>>18 and, on
+/// Renoir/Green Sardine, HIGH=max((fb_end>>18)+1, agp_end>>18).
+/// Linux enables this aperture on Cezanne (gmc_v9_0 calls
+/// amdgpu_gmc_agp_location unless amdgpu_agp=0); disabling it
+/// and starting the system aperture at FB was a deviation.
+pub fn agp_location(fb_start: u64, fb_end: u64, gart_end: u64) -> (u64, u64) {
+    const SIXTEEN_GB: u64 = 16 << 30;
+    const MC_MASK: u64 = (1 << 40) - 1;
+    let align16 = |v: u64| (v + SIXTEEN_GB - 1) & !(SIXTEEN_GB - 1);
+    let size_bf = (fb_start & !(SIXTEEN_GB - 1)).saturating_sub(align16(gart_end + 1));
+    let size_af = (MC_MASK + 1).saturating_sub(align16(fb_end + 1));
+    if size_bf > size_af {
+        let start = gart_end + 1;
+        (start, start + size_bf - 1)
+    } else {
+        let start = fb_end + 1;
+        (start, start + size_af - 1)
+    }
+}
+
 /// One PTE for a VRAM carveout page in a userspace VM: physical
 /// page | VALID | EXECUTABLE | READABLE | WRITEABLE |
 /// MTYPE_UC<<57. The SYSTEM and SNOOPED bits of gtt_pte are for
@@ -85,13 +124,16 @@ pub fn vram_pte(phys_page: u64) -> u64 {
 /// PAGE_TABLE_DEPTH=3, PAGE_TABLE_BLOCK_SIZE=9-9=0 and every
 /// *_PROTECTION_FAULT_ENABLE_DEFAULT=1 (mmhub_1_0_sh_mask.h:
 /// depth bits 1-2, block size bits 3-6, fault defaults at
-/// bits 10, 12, 14, 16, 18, 20, 22). The retry field takes
-/// !gmc.noretry; current kernels keep noretry=0 on GC 9.3
-/// (retry faults on, because noretry=1 hung the device on
-/// page faults), so the field is 1, matching the firmware
-/// value 0x007ffe80. It is preserved rather than cleared;
-/// the earlier single-level table cleared it and still
-/// timed out. The single-level depth-0 VMID1 table
+/// bits 10, 12, 14, 16, 18, 20, 22). The retry field is
+/// cleared here even though Linux keeps it set on GC 9.3:
+/// Linux pairs retry with an IH fault handler, this probe
+/// has none, and the 2026-12-29 boots hung silently with
+/// fault_status=0 and the scratch page untouched, exactly
+/// what an infinitely retried target fault looks like.
+/// Clearing it (as ctx0 already does) makes a faulting
+/// access latch fault_status/fault_addr and complete
+/// through the default page instead of wedging firmware.
+/// The single-level depth-0 VMID1 table
 /// is not a shape Linux ever programs for a user VM, and the
 /// 2026-12-29 boot with it created a session and wrote the
 /// DPB but hung on the system-RAM decode target with no
@@ -104,7 +146,7 @@ pub fn ctx1_cntl_kernel(current: u32) -> u32 {
         | (1 << 18)
         | (1 << 20)
         | (1 << 22);
-    (current & !(0b11 << 1) & !(0b1111 << 3)) | 1 | (3 << 1) | FAULT_DEFAULTS
+    (current & !(0b11 << 1) & !(0b1111 << 3) & !(1 << 7)) | 1 | (3 << 1) | FAULT_DEFAULTS
 }
 
 /// One page-directory entry pointing at a VRAM-resident child
@@ -420,6 +462,25 @@ mod tests {
     }
 
     #[test]
+    fn user_vm_system_pte_is_nc_not_uc() {
+        // Linux user BO on GC 9.3: MTYPE_NC, field left clear.
+        assert_eq!(user_vm_system_pte(0x1234_5000), 0x1234_5077);
+        assert_eq!(user_vm_system_pte(0x1234_5abc), 0x1234_5077);
+    }
+
+    #[test]
+    fn agp_location_matches_kernel_hole_choice() {
+        // Laptop layout: FB 0xf400000000..0xf41fffffff, GART
+        // 16 MiB at 0. Hole before FB wins.
+        let (start, end) = agp_location(0xf400_0000_00, 0xf41f_ffff_ff, (16 << 20) - 1);
+        assert_eq!(start, 16 << 20);
+        assert_eq!(end, 0xf000_ffff_ff);
+        assert_eq!(start >> 24, 1);
+        assert_eq!(end >> 24, 0xf000);
+        assert_eq!(start >> 18, 0x40);
+    }
+
+    #[test]
     fn vram_pte_has_no_system_or_snooped_bits() {
         assert_eq!(vram_pte(0x4300_0000), 0x0600_0000_4300_0071);
         assert_eq!(vram_pte(0x4300_0abc), 0x0600_0000_4300_0071);
@@ -430,9 +491,10 @@ mod tests {
     fn ctx1_cntl_is_kernel_four_level() {
         // Firmware ctx1 value logged on the laptop: retry set,
         // fault interrupt/default pairs set, depth/block zero.
-        // Kernel shape keeps those, sets enable and depth 3.
-        assert_eq!(ctx1_cntl_kernel(0x007f_fe80), 0x007f_fe87);
-        assert_eq!(ctx1_cntl_kernel(0x007f_fe87), 0x007f_fe87);
+        // Enable and depth 3 are set, retry is cleared so a
+        // fault latches instead of retrying forever.
+        assert_eq!(ctx1_cntl_kernel(0x007f_fe80), 0x007f_fe07);
+        assert_eq!(ctx1_cntl_kernel(0x007f_fe87), 0x007f_fe07);
         // From zero: enable, depth 3, fault defaults only.
         assert_eq!(ctx1_cntl_kernel(0), 0x0055_5407);
         // A stale block-size field does not survive.
