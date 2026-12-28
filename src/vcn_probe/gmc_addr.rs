@@ -529,7 +529,7 @@ pub fn golden_rmw(current: u32, mask: u32, value: u32) -> u32 {
 /// proven MMSCH0 range programming uses: OFFSET (doorbell
 /// dword index) at shift 2 mask 0x0ffc, SIZE at shift 16
 /// mask 0x001f_0000. Kernel: OFFSET = ring doorbell_index
-/// (0x1c0 for SDMA engine 0), SIZE = sdma_doorbell_range (4
+/// (0x1e0 for SDMA engine 0), SIZE = sdma_doorbell_range (4
 /// dwords on the Vega10/Renoir assignment).
 pub fn sdma_doorbell_range_value(current: u32, index_dw: u32, size_dw: u32) -> u32 {
     (current & !0x001f_0ffc) | ((index_dw & 0x3ff) << 2) | ((size_dw & 0x1f) << 16)
@@ -542,14 +542,14 @@ pub fn sdma_gfx_doorbell_offset_value(current: u32, index_dw: u32) -> u32 {
 }
 
 /// SDMA0_GFX_RB_CNTL for a ring of `ring_bytes`: RB_SIZE field
-/// (shift 1, mask 0x7e) takes order_base_2(ring_bytes / 4),
+/// (shift 1, mask 0x3e) takes order_base_2(ring_bytes / 4),
 /// RPTR_WRITEBACK_ENABLE (bit 12) set, RB_ENABLE (bit 0) and
 /// RB_VMID (bits 27:24) left for the caller, swap bits clear
 /// on little-endian. Mirrors sdma_v4_0_gfx_resume.
 pub fn sdma_rb_cntl(current: u32, ring_bytes: u32) -> u32 {
     let rb_size = (ring_bytes / 4).trailing_zeros();
-    let mut cntl = current & !0x7e;
-    cntl |= (rb_size << 1) & 0x7e;
+    let mut cntl = current & !0x3e;
+    cntl |= (rb_size << 1) & 0x3e;
     cntl |= 1 << 12;
     cntl
 }
@@ -960,17 +960,17 @@ mod tests {
 
     #[test]
     fn sdma_doorbell_range_fields() {
-        // Engine 0: dword index 0x1c0, range 4 dwords.
-        assert_eq!(sdma_doorbell_range_value(0, 0x1c0, 4), (0x1c0 << 2) | (4 << 16));
+        // Engine 0: dword index 0x1e0, range 4 dwords.
+        assert_eq!(sdma_doorbell_range_value(0, 0x1e0, 4), (0x1e0 << 2) | (4 << 16));
         // Unrelated bits survive; stale OFFSET/SIZE do not.
         let stale = 0x8000_0000 | (0x1f0 << 2) | (8 << 16);
         assert_eq!(
-            sdma_doorbell_range_value(stale, 0x1c0, 4),
-            0x8000_0000 | (0x1c0 << 2) | (4 << 16)
+            sdma_doorbell_range_value(stale, 0x1e0, 4),
+            0x8000_0000 | (0x1e0 << 2) | (4 << 16)
         );
         assert_eq!(
-            sdma_gfx_doorbell_offset_value(0xffff_ffff, 0x1c0),
-            0xf000_0003 | (0x1c0 << 2)
+            sdma_gfx_doorbell_offset_value(0xffff_ffff, 0x1e0),
+            0xf000_0003 | (0x1e0 << 2)
         );
     }
 

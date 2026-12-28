@@ -1785,16 +1785,19 @@ fn sdma_proof_log(
         return;
     }
     // Golden registers for IP 4.1.2 (golden_settings_sdma_4_3),
-    // GFX-ring entries only: the two RLC WPTR-poll entries are
-    // for RLC rings this proof never starts.
+    // the full SDMA0 table including the RLC WPTR-poll entries.
+    // The discovery version on this laptop reads 4.1.2, which
+    // is what selects this table in the kernel.
     sink("sdma-proof heartbeat golden start\n");
-    let golden: [(u32, u32, u32, &str); 8] = [
+    let golden: [(u32, u32, u32, &str); 10] = [
         (0x001d, 0xfe93_1f07, 0x0283_1f07, "chicken_bits"),
         (0x001b, 0xffff_ffff, 0x3f00_0100, "clk_ctrl"),
         (0x001e, 0x0018_773f, 0x0000_0002, "gb_addr_config"),
         (0x001f, 0x0018_773f, 0x0000_0002, "gb_addr_config_read"),
         (0x0087, 0xffff_fff7, 0x0040_3000, "gfx_rb_wptr_poll_cntl"),
         (0x001a, 0x003f_ff07, 0x4000_0051, "power_cntl"),
+        (0x0147, 0xffff_fff7, 0x0040_3000, "rlc0_rb_wptr_poll_cntl"),
+        (0x01a7, 0xffff_fff7, 0x0040_3000, "rlc1_rb_wptr_poll_cntl"),
         (0x0048, 0x0000_03ff, 0x0000_03e0, "utcl1_page"),
         (0x003d, 0xfc00_0000, 0x03fb_e1fe, "utcl1_watermk"),
     ];
@@ -1816,10 +1819,23 @@ fn sdma_proof_log(
     let fence_mc = fb_base + fence_off;
     let target_off = SDMA_WB_OFF + 24;
     let target_mc = fb_base + target_off;
-    // gfx_resume, kernel order, heartbeat before the risky steps.
+    // sdma_v4_0_start order: unhalt, context-switch enable, then
+    // gfx_resume, then UTC_L1 enable and unhalt again.
     sink("sdma-proof heartbeat gfx-resume start\n");
+    let f32 = r(0x002a);
+    w(0x002a, f32 & !1); // F32_CNTL.HALT clear
+    let cntl = r(0x001c);
+    w(0x001c, cntl | (1 << 0x12)); // CNTL.AUTO_CTXSW_ENABLE
     w(0x0021, 0); // SEM_WAIT_FAIL_TIMER_CNTL
-    let rb_cntl = sdma_rb_cntl(r(0x0080), SDMA_RING_SIZE) & !1;
+    // RB_VMID must be 0 for the VMID0 MC/GART addressing below;
+    // the kernel preserves the reset value, so log and clear it
+    // explicitly instead of assuming.
+    let rb_cntl_before = r(0x0080);
+    let rb_cntl = sdma_rb_cntl(rb_cntl_before, SDMA_RING_SIZE) & !1 & !(0xf << 24);
+    log_line!(
+        "sdma-proof rb_cntl_before={rb_cntl_before:#010x} rb_vmid={}\n",
+        (rb_cntl_before >> 24) & 0xf
+    );
     w(0x0080, rb_cntl);
     w(0x0083, 0); w(0x0084, 0); // RB_RPTR/HI
     w(0x0085, 0); w(0x0086, 0); // RB_WPTR/HI
@@ -1829,8 +1845,9 @@ fn sdma_proof_log(
     w(0x0082, (ring_mc >> 40) as u32); // RB_BASE_HI
     w(0x00b5, 1); // GFX_MINOR_PTR_UPDATE before WPTR reset
     w(0x0085, 0); w(0x0086, 0);
-    // Doorbell: engine 0 qword index 0xe0, dword index 0x1c0.
-    const SDMA_DB_INDEX: u32 = 0x1c0;
+    // Doorbell: engine 0 qword index 0xf0
+    // (AMDGPU_DOORBELL64_sDMA_ENGINE0), dword index 0x1e0.
+    const SDMA_DB_INDEX: u32 = 0x1e0;
     let doorbell = r(0x0092);
     w(0x0092, doorbell | (1 << 28)); // GFX_DOORBELL.ENABLE
     let db_off_before = r(0x00ab);
@@ -1848,10 +1865,6 @@ fn sdma_proof_log(
         r(0x0092), r(0x00ab), mmio_read32(bar5, range_reg)
     );
     w(0x00b5, 0); // GFX_MINOR_PTR_UPDATE off
-    let cntl = r(0x001c);
-    w(0x001c, cntl | (1 << 1)); // CNTL.UTC_L1_ENABLE
-    let f32 = r(0x002a);
-    w(0x002a, f32 & !1); // F32_CNTL.HALT clear: unhalt
     // WPTR shadow polling address (F32_POLL stays off on bare
     // metal; golden value already has it clear). ADDR_LO takes
     // the address shifted right by 2 per the register spec.
@@ -1862,10 +1875,11 @@ fn sdma_proof_log(
     w(0x0087, poll_cntl & !(1 << 2)); // F32_POLL_ENABLE = 0
     w(0x0080, rb_cntl | 1); // RB_ENABLE
     let ib_cntl = r(0x008a);
-    w(0x008a, ib_cntl | 1); // IB_ENABLE
-    // Context switching enable, as sdma_v4_0_start does.
+    w(0x008a, (ib_cntl & !(0xf << 16)) | 1); // IB_ENABLE, CMD_VMID=0
     let cntl = r(0x001c);
-    w(0x001c, cntl | (1 << 0x12)); // CNTL.AUTO_CTXSW_ENABLE
+    w(0x001c, cntl | (1 << 1)); // CNTL.UTC_L1_ENABLE
+    let f32 = r(0x002a);
+    w(0x002a, f32 & !1); // F32_CNTL.HALT clear again
     log_line!(
         "sdma-proof ring-ready status={:#010x} cntl={:#010x} f32_cntl={:#010x} rb_cntl={:#010x} ib_cntl={:#010x} rptr={} wptr={}\n",
         r(0x0025), r(0x001c), r(0x002a), r(0x0080), r(0x008a), r(0x0083), r(0x0085)
@@ -1888,10 +1902,13 @@ fn sdma_proof_log(
             total += 1;
         }
         wptr_dw += total;
-        vram_write32(bar5, SDMA_WB_OFF + 8, wptr_dw);
+        // WPTR shadow qword holds the byte offset, like the
+        // doorbell value (kernel ring commit + set_wptr).
+        vram_write32(bar5, SDMA_WB_OFF + 8, sdma_wptr_bytes(wptr_dw));
+        vram_write32(bar5, SDMA_WB_OFF + 12, 0);
         if doorbell_bar != 0 {
             // SAFETY: BAR2 doorbell aperture, SDMA engine 0 dword
-            // index 0x1c0, 64-bit wptr-in-bytes value.
+            // index 0x1e0, 64-bit wptr-in-bytes value.
             unsafe {
                 core::ptr::write_volatile(
                     (doorbell_bar + (SDMA_DB_INDEX as u64) * 4) as *mut u64,
