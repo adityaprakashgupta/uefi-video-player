@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::arch::asm;
 use core::ptr::NonNull;
 use core::sync::atomic::{compiler_fence, Ordering};
@@ -25,7 +25,7 @@ pub struct Ac97 {
     nam_base: u16,
     nabm_base: u16,
     dma: NonNull<u8>,
-    pcm: Vec<i16>,
+    ring: Arc<crate::audio::PcmRing>,
     next_frame: usize,
     next_descriptor: usize,
     started: bool,
@@ -34,10 +34,7 @@ pub struct Ac97 {
 }
 
 impl Ac97 {
-    pub fn new(pcm: Vec<i16>) -> Option<Self> {
-        if pcm.is_empty() {
-            return None;
-        }
+    pub fn new(ring: Arc<crate::audio::PcmRing>) -> Option<Self> {
         let (nam_base, nabm_base) = find_ac97()?;
         let dma = boot::allocate_pages(
             AllocateType::MaxAddress(0xffff_ffff),
@@ -59,7 +56,7 @@ impl Ac97 {
             nam_base,
             nabm_base,
             dma,
-            pcm,
+            ring,
             next_frame: 0,
             next_descriptor: 0,
             started: false,
@@ -68,6 +65,10 @@ impl Ac97 {
         };
         device.initialize();
         Some(device)
+    }
+
+    pub fn queued_frame(&self) -> u64 {
+        self.next_frame as u64
     }
 
     pub fn start(&mut self) {
@@ -179,20 +180,11 @@ impl Ac97 {
                 SAMPLES_PER_DESCRIPTOR,
             )
         };
-        for frame in 0..FRAMES_PER_DESCRIPTOR {
-            let source_frame = self.next_frame + frame;
-            let (left, right) = if source_frame * 2 + 1 < self.pcm.len() {
-                (
-                    self.pcm[source_frame * 2],
-                    self.pcm[source_frame * 2 + 1],
-                )
-            } else {
-                (0, 0)
-            };
-            let volume = self.volume.min(100) as i32;
-            buffer[frame * 2] = (i32::from(left) * volume / 100) as i16;
-            buffer[frame * 2 + 1] = (i32::from(right) * volume / 100) as i16;
-        }
+        self.ring.copy_scaled(
+            self.next_frame as u64,
+            self.volume.min(100) as i32,
+            buffer,
+        );
         self.next_frame += FRAMES_PER_DESCRIPTOR;
 
         let descriptor_offset = descriptor * 8;

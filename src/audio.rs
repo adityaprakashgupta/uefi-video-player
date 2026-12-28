@@ -1,8 +1,10 @@
-use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::mem::MaybeUninit;
 
 use nanoaudio_core::codec::Decoder;
-use nanoaudio_core::{Configuration, Format};
+use nanoaudio_core::Configuration;
 use nanoaudio_flac::FlacDecoder;
 use nanoaudio_mp3::Mp3Decoder;
 use nanoaudio_opus::OpusDecoder;
@@ -16,7 +18,7 @@ use symphonia_core::codecs::{
 };
 use symphonia_core::formats::Packet as SymphoniaPacket;
 
-use crate::media::{AudioCodec, Media, Packet, PacketKind};
+use crate::media::{AudioCodec, Media, Packet, PacketKind, PacketSource};
 
 pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub const OUTPUT_CHANNELS: usize = 2;
@@ -32,19 +34,19 @@ pub const OUTPUT_CHANNELS: usize = 2;
 /// exception: it returns A/52 LoRo stereo directly, so its adapter
 /// reports two channels.)
 trait AudioDecoder {
-    /// Native sample rate of the decoded PCM. Valid after `finish`;
-    /// stream-based decoders only learn it once they have decoded.
+    /// Native sample rate of the decoded PCM. Stream-based
+    /// decoders only learn it once they have decoded a packet.
     fn sample_rate(&self) -> u32;
 
-    /// Native channel count of the decoded PCM. Valid after
-    /// `finish`, like [`AudioDecoder::sample_rate`].
+    /// Native channel count of the decoded PCM, like
+    /// [`AudioDecoder::sample_rate`].
     fn channels(&self) -> usize;
 
     /// Decode one container packet, appending PCM frames to `output`.
     /// A packet that fails to decode is not an error here: decoders
     /// pad it with silence so the audio stays in sync with the video,
     /// and only report failure from `finish` if nothing decoded.
-    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String>;
+    fn decode_packet(&mut self, pts_us: i64, duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String>;
 
     /// Flush any buffered input and report whether decoding produced
     /// anything at all.
@@ -53,45 +55,418 @@ trait AudioDecoder {
     }
 }
 
-/// Decode the selected audio track and convert it to the 48 kHz, stereo,
-/// signed-16-bit PCM format used by the audio drivers.
-pub fn decode_audio(media: &Media) -> Result<Vec<i16>, String> {
-    let Some(codec) = &media.audio_codec else {
-        return Ok(Vec::new());
-    };
-    let packets: Vec<_> = media
-        .packets
-        .iter()
-        .filter(|packet| packet.kind == PacketKind::Audio)
-        .collect();
-    if packets.is_empty() {
-        return Ok(Vec::new());
+/// Bounded PCM window shared between the BSP producer (packet
+/// decode) and the audio DMA refill (which may run on an AP).
+/// Holds a sliding window of 48 kHz stereo frames addressed by
+/// absolute timeline frame: a few seconds ahead of the DAC plus
+/// enough history behind it for pause rewind and volume rewrites.
+/// Capacity is fixed, so PCM memory never grows with duration.
+pub struct PcmRing {
+    inner: UnsafeCell<PcmRingInner>,
+    lock: AtomicBool,
+}
+
+struct PcmRingInner {
+    buf: Vec<i16>,
+    capacity_frames: usize,
+    /// Timeline frame of the oldest frame in the window.
+    base_frame: u64,
+    /// Frames currently in the window, from `base_frame`.
+    len_frames: usize,
+    /// Ring index of `base_frame`.
+    head: usize,
+}
+
+// SAFETY: every access goes through the spin lock below.
+unsafe impl Sync for PcmRing {}
+
+impl PcmRing {
+    /// 16 seconds of stereo 48 kHz PCM (about 3 MiB).
+    pub const CAPACITY_FRAMES: usize = 48_000 * 16;
+
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: UnsafeCell::new(PcmRingInner {
+                buf: vec![0; Self::CAPACITY_FRAMES * OUTPUT_CHANNELS],
+                capacity_frames: Self::CAPACITY_FRAMES,
+                base_frame: 0,
+                len_frames: 0,
+                head: 0,
+            }),
+            lock: AtomicBool::new(false),
+        })
     }
 
-    let mut decoder = make_decoder(codec)?;
-    // Reserve the whole track up front from the container duration:
-    // growing by doubling reallocates through ever-larger contiguous
-    // blocks and copies, and on a second picker play the fragmented
-    // firmware memory could not supply the next doubling, panicking
-    // mid audio-decode with the picker still on screen.
-    let estimated_frames =
-        (media.duration_us as u128 * u128::from(OUTPUT_SAMPLE_RATE) / 1_000_000) as usize;
-    let mut samples = Vec::with_capacity(estimated_frames * OUTPUT_CHANNELS);
-    for packet in &packets {
-        decoder.decode_packet(packet, &mut samples)?;
+    fn with<R>(&self, f: impl FnOnce(&mut PcmRingInner) -> R) -> R {
+        while self.lock.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        // SAFETY: the spin lock gives exclusive access.
+        let result = f(unsafe { &mut *self.inner.get() });
+        self.lock.store(false, Ordering::Release);
+        result
     }
-    decoder.finish(&mut samples)?;
 
-    let mut output = convert_to_stereo_48k(samples, decoder.sample_rate(), decoder.channels());
-    let first_pts_us = packets.first().map(|packet| packet.pts_us).unwrap_or(0);
-    if first_pts_us > 0 {
-        let silence_frames =
-            (first_pts_us as u64 * u64::from(OUTPUT_SAMPLE_RATE) / 1_000_000) as usize;
-        let mut shifted = vec![0i16; silence_frames * OUTPUT_CHANNELS];
-        shifted.extend_from_slice(&output);
-        output = shifted;
+    /// Drop the window and restart the timeline at `base_frame`
+    /// (seek). Frames before it read back as silence.
+    pub fn clear(&self, base_frame: u64) {
+        self.with(|inner| {
+            inner.base_frame = base_frame;
+            inner.len_frames = 0;
+            inner.head = 0;
+        });
     }
-    Ok(output)
+
+    pub fn base_frame(&self) -> u64 { self.with(|inner| inner.base_frame) }
+    /// Timeline frame one past the newest frame in the window.
+    pub fn end_frame(&self) -> u64 {
+        self.with(|inner| inner.base_frame + inner.len_frames as u64)
+    }
+
+    /// Append stereo frames at the window end, evicting the oldest
+    /// frames when the window is full.
+    pub fn push(&self, samples: &[i16]) {
+        self.with(|inner| {
+            let frames = samples.len() / OUTPUT_CHANNELS;
+            for frame in 0..frames {
+                if inner.len_frames == inner.capacity_frames {
+                    inner.head = (inner.head + 1) % inner.capacity_frames;
+                    inner.base_frame += 1;
+                    inner.len_frames -= 1;
+                }
+                let at = (inner.head + inner.len_frames) % inner.capacity_frames;
+                inner.buf[at * 2] = samples[frame * 2];
+                inner.buf[at * 2 + 1] = samples[frame * 2 + 1];
+                inner.len_frames += 1;
+            }
+        });
+    }
+
+    pub fn push_silence(&self, frames: usize) {
+        self.with(|inner| {
+            for _ in 0..frames {
+                if inner.len_frames == inner.capacity_frames {
+                    inner.head = (inner.head + 1) % inner.capacity_frames;
+                    inner.base_frame += 1;
+                    inner.len_frames -= 1;
+                }
+                let at = (inner.head + inner.len_frames) % inner.capacity_frames;
+                inner.buf[at * 2] = 0;
+                inner.buf[at * 2 + 1] = 0;
+                inner.len_frames += 1;
+            }
+        });
+    }
+
+    /// Copy `out.len() / 2` stereo frames starting at absolute
+    /// timeline frame `start_frame` into `out`, scaling by
+    /// `volume` percent. Frames outside the window are silence.
+    pub fn copy_scaled(&self, start_frame: u64, volume: i32, out: &mut [i16]) {
+        self.with(|inner| {
+            let frames = out.len() / OUTPUT_CHANNELS;
+            for frame in 0..frames {
+                let at_frame = start_frame + frame as u64;
+                let (left, right) = if at_frame >= inner.base_frame
+                    && at_frame < inner.base_frame + inner.len_frames as u64
+                {
+                    let at = (inner.head + (at_frame - inner.base_frame) as usize)
+                        % inner.capacity_frames;
+                    (inner.buf[at * 2], inner.buf[at * 2 + 1])
+                } else {
+                    (0, 0)
+                };
+                out[frame * 2] = (i32::from(left) * volume / 100) as i16;
+                out[frame * 2 + 1] = (i32::from(right) * volume / 100) as i16;
+            }
+        });
+    }
+}
+
+/// Streaming audio producer: decodes audio packets on demand from
+/// the file into the shared [`PcmRing`], a few seconds ahead of
+/// the DAC. Only one packet, one native chunk and the fixed ring
+/// are ever in RAM, whatever the movie length.
+pub struct AudioProducer {
+    codec: AudioCodec,
+    /// Indices of the audio packets in the media index (4 bytes
+    /// each; the metadata itself is not duplicated).
+    packets: Vec<u32>,
+    next: usize,
+    decoder: Box<dyn AudioDecoder>,
+    converter: Option<Stereo48k>,
+    ring: Arc<PcmRing>,
+    packet_buf: Vec<u8>,
+    native: Vec<i16>,
+    converted: Vec<i16>,
+    /// Output frames to discard (seek into a packet, codec delay).
+    discard_frames: u64,
+    /// Silence frames to emit before the next packet (first PTS
+    /// offset or a gap after seek).
+    silence_frames: u64,
+    eof: bool,
+    decoded_any: bool,
+}
+
+impl AudioProducer {
+    /// Build a producer for the media's audio track, or None when
+    /// there is no audio track. Decoder setup errors (unsupported
+    /// codec) return Err so the caller can play video-only, as
+    /// before.
+    pub fn new(media: &Media, ring: Arc<PcmRing>) -> Result<Option<Self>, String> {
+        let Some(codec) = &media.audio_codec else {
+            return Ok(None);
+        };
+        let packets: Vec<u32> = media
+            .packets
+            .iter()
+            .enumerate()
+            .filter(|(_, packet)| packet.kind == PacketKind::Audio)
+            .map(|(index, _)| index as u32)
+            .collect();
+        if packets.is_empty() {
+            return Ok(None);
+        }
+        let decoder = make_decoder(codec)?;
+        let mut producer = Self {
+            codec: codec.clone(),
+            packets,
+            next: 0,
+            decoder,
+            converter: None,
+            ring,
+            packet_buf: Vec::new(),
+            native: Vec::new(),
+            converted: Vec::new(),
+            discard_frames: 0,
+            silence_frames: 0,
+            eof: false,
+            decoded_any: false,
+        };
+        producer.restart_at(media, 0);
+        Ok(Some(producer))
+    }
+
+    pub fn decoded_any(&self) -> bool { self.decoded_any }
+    pub fn is_eof(&self) -> bool { self.eof }
+
+    /// Reset decoder/converter/ring so the timeline restarts at
+    /// `target_us`: the covering packet is decoded from its start
+    /// and its pre-target frames are discarded.
+    pub fn seek(&mut self, media: &Media, target_us: u64) -> Result<(), String> {
+        self.decoder = make_decoder(&self.codec)?;
+        self.converter = None;
+        self.eof = false;
+        self.decoded_any = false;
+        self.restart_at(media, target_us);
+        Ok(())
+    }
+
+    fn restart_at(&mut self, media: &Media, target_us: u64) {
+        let target_frame = target_us.saturating_mul(48_000) / 1_000_000;
+        self.ring.clear(target_frame);
+        self.discard_frames = 0;
+        self.silence_frames = 0;
+        // First packet whose end is after the target.
+        self.next = self
+            .packets
+            .iter()
+            .position(|&index| {
+                let packet = &media.packets[index as usize];
+                packet.pts_us + i64::from(packet.duration_us) > target_us as i64
+            })
+            .unwrap_or(self.packets.len());
+        if let Some(packet) = self
+            .packets
+            .get(self.next)
+            .map(|&index| &media.packets[index as usize])
+        {
+            if packet.pts_us > target_us as i64 {
+                self.silence_frames =
+                    ((packet.pts_us - target_us as i64) as u64).saturating_mul(48_000) / 1_000_000;
+            } else if packet.pts_us >= 0 {
+                self.discard_frames =
+                    (target_us - packet.pts_us as u64).saturating_mul(48_000) / 1_000_000;
+            }
+        }
+        if self.next >= self.packets.len() {
+            self.eof = true;
+        }
+    }
+
+    /// Decode packets until the ring reaches `target_end_frame`
+    /// (absolute timeline) or the track ends. Called from the
+    /// playback loop with a few seconds of lookahead; each call
+    /// decodes only the packets needed to top the ring up.
+    pub fn fill_until(
+        &mut self,
+        media: &Media,
+        source: &mut dyn PacketSource,
+        target_end_frame: u64,
+    ) -> Result<(), String> {
+        while !self.eof && self.ring.end_frame() < target_end_frame {
+            if self.silence_frames > 0 {
+                let frames = self.silence_frames.min(48_000) as usize;
+                self.ring.push_silence(frames);
+                self.silence_frames -= frames as u64;
+                continue;
+            }
+            let Some(packet) = self
+                .packets
+                .get(self.next)
+                .map(|&index| media.packets[index as usize])
+            else {
+                self.finish()?;
+                break;
+            };
+            self.next += 1;
+            source.load_packet(&packet, &mut self.packet_buf)?;
+            self.native.clear();
+            self.decoder.decode_packet(
+                packet.pts_us,
+                packet.duration_us,
+                &self.packet_buf,
+                &mut self.native,
+            )?;
+            self.emit_native(false);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        if self.eof {
+            return Ok(());
+        }
+        self.native.clear();
+        let result = self.decoder.finish(&mut self.native);
+        self.emit_native(true);
+        self.eof = true;
+        result
+    }
+
+    /// Convert the native chunk in `self.native` to 48 kHz stereo
+    /// and push it into the ring, honouring seek discard.
+    fn emit_native(&mut self, flush: bool) {
+        let rate = self.decoder.sample_rate();
+        let channels = self.decoder.channels().max(1);
+        let stale = self
+            .converter
+            .as_ref()
+            .is_some_and(|c| c.sample_rate != rate || c.channels != channels);
+        if stale && !self.decoded_any {
+            self.converter = None;
+        }
+        let converter = self
+            .converter
+            .get_or_insert_with(|| Stereo48k::new(rate, channels));
+        self.converted.clear();
+        converter.convert(&self.native, flush, &mut self.converted);
+        if self.converted.is_empty() {
+            return;
+        }
+        self.decoded_any = true;
+        let frames = (self.converted.len() / OUTPUT_CHANNELS) as u64;
+        if self.discard_frames >= frames {
+            self.discard_frames -= frames;
+            return;
+        }
+        let skip = self.discard_frames as usize * OUTPUT_CHANNELS;
+        self.discard_frames = 0;
+        self.ring.push(&self.converted[skip..]);
+    }
+}
+
+/// Stateful downmix + linear resample to 48 kHz stereo, chunk by
+/// chunk. Produces the same samples as converting the whole track
+/// at once: interpolation state (previous input frame and the
+/// input/output frame counters) carries across chunks.
+struct Stereo48k {
+    sample_rate: u32,
+    channels: usize,
+    /// Last input frame seen (native channels), for interpolation.
+    prev: Vec<i16>,
+    input_frames: u64,
+    output_frames: u64,
+}
+
+impl Stereo48k {
+    fn new(sample_rate: u32, channels: usize) -> Self {
+        Self {
+            sample_rate: sample_rate.max(1),
+            channels: channels.max(1),
+            prev: Vec::new(),
+            input_frames: 0,
+            output_frames: 0,
+        }
+    }
+
+    fn convert(&mut self, samples: &[i16], flush: bool, output: &mut Vec<i16>) {
+        let channels = self.channels;
+        let chunk_frames = samples.len() / channels;
+        if chunk_frames == 0 && !flush {
+            return;
+        }
+        // Frame accessor over prev ++ chunk, by absolute input index.
+        let base = self.input_frames; // index of chunk frame 0
+        let total = base + chunk_frames as u64;
+        // Without flush, only emit outputs whose interpolation pair
+        // is fully inside the input seen so far.
+        let emit_until = if flush {
+            total.saturating_mul(u64::from(OUTPUT_SAMPLE_RATE)) / u64::from(self.sample_rate)
+        } else if total == 0 {
+            0
+        } else {
+            ((total - 1).saturating_mul(u64::from(OUTPUT_SAMPLE_RATE))
+                / u64::from(self.sample_rate))
+                .saturating_add(1)
+                .min(
+                    total.saturating_mul(u64::from(OUTPUT_SAMPLE_RATE))
+                        / u64::from(self.sample_rate),
+                )
+        };
+        let frame_at = |index: u64, channel: usize| -> i64 {
+            if index < base {
+                // Only the previous frame (index base - 1) is kept;
+                // older indices are never requested because output
+                // positions advance monotonically.
+                i64::from(self.prev.get(channel).copied().unwrap_or(0))
+            } else {
+                let at = (index - base) as usize;
+                i64::from(samples.get(at * channels + channel).copied().unwrap_or(0))
+            }
+        };
+        while self.output_frames < emit_until {
+            let source_position =
+                self.output_frames * u64::from(self.sample_rate);
+            let source_frame = source_position / u64::from(OUTPUT_SAMPLE_RATE);
+            let next_frame = (source_frame + 1).min(total.saturating_sub(1));
+            let fraction = (source_position % u64::from(OUTPUT_SAMPLE_RATE)) as i64;
+            let denominator = i64::from(OUTPUT_SAMPLE_RATE);
+            let (mut left, mut left_count) = (0i64, 0i64);
+            let (mut right, mut right_count) = (0i64, 0i64);
+            for channel in 0..channels {
+                let first = frame_at(source_frame, channel);
+                let second = frame_at(next_frame, channel);
+                let interpolated = first + (second - first) * fraction / denominator;
+                if channels == 1 || channel % 2 == 0 {
+                    left += interpolated;
+                    left_count += 1;
+                }
+                if channels == 1 || channel % 2 == 1 {
+                    right += interpolated;
+                    right_count += 1;
+                }
+            }
+            output.push((left / left_count.max(1)).clamp(-32_768, 32_767) as i16);
+            output.push((right / right_count.max(1)).clamp(-32_768, 32_767) as i16);
+            self.output_frames += 1;
+        }
+        if chunk_frames > 0 {
+            self.prev.clear();
+            self.prev
+                .extend_from_slice(&samples[(chunk_frames - 1) * channels..chunk_frames * channels]);
+            self.input_frames = total;
+        }
+    }
 }
 
 fn make_decoder(codec: &AudioCodec) -> Result<Box<dyn AudioDecoder>, String> {
@@ -215,9 +590,9 @@ impl<D: SymphoniaDecoder> AudioDecoder for SymphoniaAdapter<D> {
         self.channels
     }
 
-    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
+    fn decode_packet(&mut self, _pts_us: i64, _duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String> {
         let symphonia_packet =
-            SymphoniaPacket::new_from_slice(0, self.packet_index * 1024, 1024, &packet.data);
+            SymphoniaPacket::new_from_slice(0, self.packet_index * 1024, 1024, data);
         self.packet_index += 1;
         match self.decoder.decode(&symphonia_packet) {
             Ok(buffer) => {
@@ -303,8 +678,8 @@ impl AudioDecoder for Ac3Adapter {
         OUTPUT_CHANNELS
     }
 
-    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
-        match self.decoder.decode_packet(&packet.data) {
+    fn decode_packet(&mut self, _pts_us: i64, _duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String> {
+        match self.decoder.decode_packet(data) {
             Ok((decoded, rate)) => {
                 self.decoded_packets += 1;
                 self.sample_rate = rate;
@@ -356,8 +731,8 @@ impl DtsAdapter {
 impl AudioDecoder for DtsAdapter {
     fn sample_rate(&self) -> u32 { self.sample_rate }
     fn channels(&self) -> usize { self.channels }
-    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
-        match self.decoder.decode_packet(&packet.data) {
+    fn decode_packet(&mut self, _pts_us: i64, _duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String> {
+        match self.decoder.decode_packet(data) {
             Ok((decoded, rate, channels)) => {
                 self.decoded_packets += 1;
                 self.sample_rate = rate;
@@ -379,37 +754,36 @@ impl AudioDecoder for DtsAdapter {
     }
 }
 
-/// Adapter for the vendored AMR-NB/AMR-WB speech decoders. Container
-/// packets carry RFC 4867 storage frames, so packets are buffered
-/// and decoded in one pass from `finish` behind the storage magic.
-/// Output is mono i16 at 8 kHz (NB) or 16 kHz (WB); the caller
-/// duplicates and resamples.
+/// Adapter for the vendored AMR-NB/AMR-WB speech decoders.
+/// Container packets carry RFC 4867 storage frames; each packet is
+/// decoded as it arrives behind the storage magic, with the
+/// decoder state carried across packets. Output is mono i16 at
+/// 8 kHz (NB) or 16 kHz (WB); the caller duplicates and resamples.
 struct AmrAdapter {
     wideband: bool,
-    packets: Vec<Packet>,
+    nb: Option<amr_nb::Decoder>,
+    wb: Option<amr_wb::Decoder>,
     decoded: bool,
 }
 
 impl AmrAdapter {
     fn new(wideband: bool) -> Self {
-        Self { wideband, packets: Vec::new(), decoded: false }
+        Self {
+            wideband,
+            nb: if wideband { None } else { Some(amr_nb::Decoder::new()) },
+            wb: if wideband { Some(amr_wb::Decoder::new()) } else { None },
+            decoded: false,
+        }
     }
 }
 
 impl AudioDecoder for AmrAdapter {
     fn sample_rate(&self) -> u32 { if self.wideband { 16_000 } else { 8_000 } }
     fn channels(&self) -> usize { 1 }
-    fn decode_packet(&mut self, packet: &Packet, _output: &mut Vec<i16>) -> Result<(), String> {
-        self.packets.push(packet.clone());
-        Ok(())
-    }
-    fn finish(&mut self, output: &mut Vec<i16>) -> Result<(), String> {
+    fn decode_packet(&mut self, _pts_us: i64, _duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String> {
         let mut stream = Vec::from(if self.wideband { &b"#!AMR-WB\n"[..] } else { &b"#!AMR\n"[..] });
-        for packet in &self.packets {
-            stream.extend_from_slice(&packet.data);
-        }
-        if self.wideband {
-            let mut decoder = amr_wb::Decoder::new();
+        stream.extend_from_slice(data);
+        if let Some(decoder) = &mut self.wb {
             let frames = amr_wb::rfc4867::read_storage(&stream)
                 .map_err(|e| format!("AMR-WB packet parse failed: {e}"))?;
             for frame in frames {
@@ -428,8 +802,7 @@ impl AudioDecoder for AmrAdapter {
                 }
                 output.extend_from_slice(&samples);
             }
-        } else {
-            let mut decoder = amr_nb::Decoder::new();
+        } else if let Some(decoder) = &mut self.nb {
             let frames = amr_nb::rfc4867::read_storage(&stream)
                 .map_err(|e| format!("AMR-NB packet parse failed: {e}"))?;
             for frame in frames {
@@ -449,6 +822,9 @@ impl AudioDecoder for AmrAdapter {
                 output.extend_from_slice(&samples);
             }
         }
+        Ok(())
+    }
+    fn finish(&mut self, _output: &mut Vec<i16>) -> Result<(), String> {
         if !self.decoded {
             return Err(String::from("AMR decode failed: no frames decoded"));
         }
@@ -489,8 +865,8 @@ impl WmaAdapter {
 impl AudioDecoder for WmaAdapter {
     fn sample_rate(&self) -> u32 { self.sample_rate }
     fn channels(&self) -> usize { self.channels }
-    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
-        self.decoder.send_packet(&packet.data)
+    fn decode_packet(&mut self, _pts_us: i64, _duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String> {
+        self.decoder.send_packet(data)
             .map_err(|e| format!("WMA decode failed: {e}"))?;
         self.drain(output);
         Ok(())
@@ -505,37 +881,44 @@ impl AudioDecoder for WmaAdapter {
     }
 }
 
-/// Adapter for the vendored TrueHD decoder. Packets are buffered
-/// and run through the extractor, parser and decoder in `finish`;
-/// the widest presentation that decodes wins, and the central
-/// converter downmixes it to stereo. PCM is 24-bit in i32 rows.
-#[derive(Default)]
+/// Adapter for the vendored TrueHD decoder. Packets are pushed
+/// through the extractor/parser/decoder as they arrive; the widest
+/// presentation that decodes wins, and the central converter
+/// downmixes it to stereo. PCM is 24-bit in i32 rows. Only the
+/// extractor's partial-frame tail is buffered between packets.
 struct TrueHdAdapter {
-    data: Vec<u8>,
+    extractor: truehd::process::extract::Extractor,
+    parser: truehd::process::parse::Parser,
+    decoder: truehd::process::decode::Decoder,
+    sample_rate: u32,
+    channels: usize,
+    decoded: bool,
+}
+
+impl Default for TrueHdAdapter {
+    fn default() -> Self {
+        Self {
+            extractor: truehd::process::extract::Extractor::default(),
+            parser: truehd::process::parse::Parser::default(),
+            decoder: truehd::process::decode::Decoder::default(),
+            sample_rate: 48_000,
+            channels: 2,
+            decoded: false,
+        }
+    }
 }
 
 impl AudioDecoder for TrueHdAdapter {
-    fn sample_rate(&self) -> u32 { 48_000 }
-    fn channels(&self) -> usize { 2 }
-    fn decode_packet(&mut self, packet: &Packet, _output: &mut Vec<i16>) -> Result<(), String> {
-        self.data.extend_from_slice(&packet.data);
-        Ok(())
-    }
-    fn finish(&mut self, output: &mut Vec<i16>) -> Result<(), String> {
-        use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
-        let mut extractor = Extractor::default();
-        extractor.push_bytes(&self.data);
-        let mut parser = Parser::default();
-        let mut decoder = Decoder::default();
-        let mut native: Vec<i16> = Vec::new();
-        let mut rate = 48_000u32;
-        let mut channels = 2usize;
-        while let Some(Ok(frame)) = extractor.next() {
-            let Ok(access_unit) = parser.parse(&frame) else { continue };
+    fn sample_rate(&self) -> u32 { self.sample_rate }
+    fn channels(&self) -> usize { self.channels }
+    fn decode_packet(&mut self, _pts_us: i64, _duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String> {
+        self.extractor.push_bytes(data);
+        while let Some(Ok(frame)) = self.extractor.next() {
+            let Ok(access_unit) = self.parser.parse(&frame) else { continue };
             // Widest presentation first: 16ch, 8ch, 6ch, then 2ch.
             let mut decoded = None;
             for presentation in (0..4).rev() {
-                if let Ok(d) = decoder.decode_presentation(&access_unit, presentation) {
+                if let Ok(d) = self.decoder.decode_presentation(&access_unit, presentation) {
                     if d.channel_count > 0 && d.sample_length > 0 {
                         decoded = Some(d);
                         break;
@@ -543,18 +926,21 @@ impl AudioDecoder for TrueHdAdapter {
                 }
             }
             let Some(d) = decoded else { continue };
-            rate = d.sampling_frequency;
-            channels = d.channel_count;
+            self.sample_rate = d.sampling_frequency;
+            self.channels = d.channel_count;
+            self.decoded = true;
             for row in d.pcm_data.iter().take(d.sample_length) {
-                for ch in 0..channels.min(16) {
-                    native.push((row[ch] >> 8).clamp(-32_768, 32_767) as i16);
+                for ch in 0..self.channels.min(16) {
+                    output.push((row[ch] >> 8).clamp(-32_768, 32_767) as i16);
                 }
             }
         }
-        if native.is_empty() {
+        Ok(())
+    }
+    fn finish(&mut self, _output: &mut Vec<i16>) -> Result<(), String> {
+        if !self.decoded {
             return Err(String::from("TrueHD decode failed: no frames decoded"));
         }
-        output.extend(convert_to_stereo_48k(native, rate, channels));
         Ok(())
     }
 }
@@ -572,27 +958,199 @@ enum NanoaudioKind {
     },
 }
 
+/// One live nanoaudio stream decoder. The Opus and FLAC decoders
+/// are large structs that must live in a boxed slot; the slot is
+/// kept beside the raw pointer so the decoder survives across
+/// packets and is dropped exactly once.
+enum NanoStream {
+    Mp3(Box<Mp3Decoder<i16>>),
+    Opus(Box<MaybeUninit<OpusDecoder<i16>>>),
+    Flac(Box<MaybeUninit<FlacDecoder<i16, 8192, 2>>>),
+}
+
+impl NanoStream {
+    fn decode(&mut self, input: &[u8], output: &mut Vec<i16>) -> Result<(usize, Option<Configuration>), String> {
+        match self {
+            NanoStream::Mp3(decoder) => nano_decode(&mut **decoder, input, output),
+            NanoStream::Opus(slot) => {
+                // SAFETY: the slot was initialised in NanoaudioAdapter::new.
+                nano_decode(unsafe { &mut *slot.as_mut_ptr() }, input, output)
+            }
+            NanoStream::Flac(slot) => {
+                // SAFETY: the slot was initialised in NanoaudioAdapter::new.
+                nano_decode(unsafe { &mut *slot.as_mut_ptr() }, input, output)
+            }
+        }
+    }
+    fn finish(&mut self) {
+        match self {
+            NanoStream::Mp3(decoder) => decoder.finish(),
+            NanoStream::Opus(slot) => {
+                // SAFETY: the slot was initialised in NanoaudioAdapter::new.
+                unsafe { &mut *slot.as_mut_ptr() }.finish()
+            }
+            NanoStream::Flac(slot) => {
+                // SAFETY: the slot was initialised in NanoaudioAdapter::new.
+                unsafe { &mut *slot.as_mut_ptr() }.finish()
+            }
+        }
+    }
+}
+
+impl Drop for NanoStream {
+    fn drop(&mut self) {
+        match self {
+            NanoStream::Mp3(_) => {}
+            NanoStream::Opus(slot) => {
+                // SAFETY: initialised once in new, dropped once here.
+                unsafe { core::ptr::drop_in_place(slot.as_mut_ptr()) };
+            }
+            NanoStream::Flac(slot) => {
+                // SAFETY: initialised once in new, dropped once here.
+                unsafe { core::ptr::drop_in_place(slot.as_mut_ptr()) };
+            }
+        }
+    }
+}
+
+/// Feed one chunk to a nanoaudio decoder, appending PCM to
+/// `output`. Returns bytes consumed and the stream configuration
+/// once known. Stops when the decoder stalls on a partial frame;
+/// the caller keeps the unconsumed tail for the next packet.
+fn nano_decode<D>(
+    decoder: &mut D,
+    input: &[u8],
+    output: &mut Vec<i16>,
+) -> Result<(usize, Option<Configuration>), String>
+where
+    D: Decoder<Sample = i16>,
+{
+    let mut buffer = vec![0i16; 16_384];
+    let mut consumed = 0usize;
+    loop {
+        let progress = decoder
+            .decode(&input[consumed..], &mut buffer)
+            .map_err(|error| format!("nanoaudio decode failed: {error:?}"))?;
+        consumed += progress.consumed;
+        output.extend_from_slice(&buffer[..progress.produced]);
+        if progress.is_stalled() {
+            break;
+        }
+    }
+    Ok((consumed, decoder.configuration()))
+}
+
 /// Adapter for the nanoaudio decoders (MP3, Opus, FLAC). These are
-/// stream decoders rather than packet decoders, so packets are
-/// buffered and decoded in one pass from `finish`: MP3 and FLAC
-/// packets concatenate into the elementary stream (FLAC behind its
-/// native header), and Opus packets are wrapped in an Ogg stream
-/// first. Sample rate and channel count are known after `finish`.
+/// stream decoders, fed packet by packet: MP3 and FLAC packets
+/// concatenate into the elementary stream (FLAC behind its native
+/// header, fed first), and each Opus packet is wrapped in its own
+/// Ogg page. Only the decoder's unconsumed tail (a partial frame)
+/// is buffered between packets.
 struct NanoaudioAdapter {
     kind: NanoaudioKind,
-    packets: Vec<Packet>,
+    stream: Option<NanoStream>,
+    /// Unconsumed input tail plus the next packet, reused.
+    pending: Vec<u8>,
+    started: bool,
+    /// Ogg page sequence / granule for Opus wrapping.
+    sequence: u32,
+    granule: u64,
     sample_rate: u32,
     channels: usize,
+    decoded_any: bool,
 }
 
 impl NanoaudioAdapter {
     fn new(kind: NanoaudioKind) -> Self {
         Self {
             kind,
-            packets: Vec::new(),
+            stream: None,
+            pending: Vec::new(),
+            started: false,
+            sequence: 0,
+            granule: 0,
             sample_rate: OUTPUT_SAMPLE_RATE,
             channels: OUTPUT_CHANNELS,
+            decoded_any: false,
         }
+    }
+
+    fn start_stream(&mut self) {
+        if self.stream.is_some() {
+            return;
+        }
+        self.stream = Some(match &self.kind {
+            NanoaudioKind::Mp3 => NanoStream::Mp3(Box::new(Mp3Decoder::<i16>::new())),
+            NanoaudioKind::Opus { .. } => {
+                let mut slot = Box::new(MaybeUninit::<OpusDecoder<i16>>::uninit());
+                OpusDecoder::init(&mut slot);
+                NanoStream::Opus(slot)
+            }
+            NanoaudioKind::Flac { .. } => {
+                let mut slot = Box::new(MaybeUninit::<FlacDecoder<i16, 8192, 2>>::uninit());
+                // SAFETY: FlacDecoder::new is const and fully initializes the value.
+                unsafe { slot.as_mut_ptr().write(FlacDecoder::new()) };
+                NanoStream::Flac(slot)
+            }
+        });
+    }
+
+    /// Queue the stream prologue (OpusHead/OpusTags pages or the
+    /// FLAC native header) ahead of the first packet.
+    fn queue_prologue(&mut self) {
+        match &self.kind {
+            NanoaudioKind::Mp3 => {}
+            NanoaudioKind::Opus {
+                channels,
+                pre_skip,
+                input_sample_rate,
+                output_gain,
+            } => {
+                const SERIAL: u32 = 0x5545_4649; // "UEFI"
+                let mut head = Vec::from(&b"OpusHead"[..]);
+                head.push(1); // version
+                head.push((*channels).max(1));
+                head.extend_from_slice(&pre_skip.to_le_bytes());
+                head.extend_from_slice(&input_sample_rate.to_le_bytes());
+                head.extend_from_slice(&output_gain.to_le_bytes());
+                head.push(0); // channel mapping family 0
+                write_ogg_page(&mut self.pending, &[&head], 0, SERIAL, self.sequence, 0x02);
+                self.sequence += 1;
+                let mut tags = Vec::from(&b"OpusTags"[..]);
+                let vendor = b"uefi-video-player";
+                tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+                tags.extend_from_slice(vendor);
+                tags.extend_from_slice(&0u32.to_le_bytes());
+                write_ogg_page(&mut self.pending, &[&tags], 0, SERIAL, self.sequence, 0);
+                self.sequence += 1;
+                self.granule = u64::from(*pre_skip);
+            }
+            NanoaudioKind::Flac { header } => {
+                if !header.starts_with(b"fLaC") {
+                    self.pending.extend_from_slice(b"fLaC");
+                }
+                self.pending.extend_from_slice(header);
+            }
+        }
+    }
+
+    fn feed(&mut self, output: &mut Vec<i16>, finish: bool) -> Result<(), String> {
+        self.start_stream();
+        let stream = self.stream.as_mut().expect("stream started");
+        if finish {
+            stream.finish();
+        }
+        let before = output.len();
+        let (consumed, configuration) = stream.decode(&self.pending, output)?;
+        self.pending.drain(..consumed);
+        if output.len() > before {
+            self.decoded_any = true;
+        }
+        if let Some(configuration) = configuration {
+            self.sample_rate = configuration.sample_rate;
+            self.channels = usize::from(configuration.channels.max(1));
+        }
+        Ok(())
     }
 }
 
@@ -605,67 +1163,42 @@ impl AudioDecoder for NanoaudioAdapter {
         self.channels
     }
 
-    fn decode_packet(&mut self, packet: &Packet, _output: &mut Vec<i16>) -> Result<(), String> {
-        self.packets.push(packet.clone());
-        Ok(())
+    fn decode_packet(&mut self, _pts_us: i64, duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String> {
+        if !self.started {
+            self.queue_prologue();
+            self.started = true;
+        }
+        match &self.kind {
+            NanoaudioKind::Opus { .. } => {
+                const SERIAL: u32 = 0x5545_4649; // "UEFI"
+                self.granule += opus_packet_frames(data)
+                    .unwrap_or_else(|| u64::from(duration_us).saturating_mul(48) / 1_000);
+                write_ogg_page(
+                    &mut self.pending,
+                    &[data],
+                    self.granule,
+                    SERIAL,
+                    self.sequence,
+                    0,
+                );
+                self.sequence += 1;
+            }
+            _ => self.pending.extend_from_slice(data),
+        }
+        self.feed(output, false)
     }
 
     fn finish(&mut self, output: &mut Vec<i16>) -> Result<(), String> {
-        let (samples, configuration) = match &self.kind {
-            NanoaudioKind::Mp3 => {
-                let mut input = Vec::new();
-                for packet in &self.packets {
-                    input.extend_from_slice(&packet.data);
-                }
-                let mut decoder = Box::new(Mp3Decoder::<i16>::new());
-                decode_with_nanoaudio(&mut *decoder, &input)?
-            }
-            NanoaudioKind::Opus {
-                channels,
-                pre_skip,
-                input_sample_rate,
-                output_gain,
-            } => {
-                let packets: Vec<&Packet> = self.packets.iter().collect();
-                let input = wrap_opus_packets_in_ogg(
-                    &packets,
-                    *channels,
-                    *pre_skip,
-                    *input_sample_rate,
-                    *output_gain,
-                );
-                let mut slot = Box::new(MaybeUninit::<OpusDecoder<i16>>::uninit());
-                let decoder = OpusDecoder::init(&mut slot);
-                let result = decode_with_nanoaudio(decoder, &input);
-                // SAFETY: OpusDecoder::init initialized the boxed slot above.
-                unsafe { core::ptr::drop_in_place(slot.as_mut_ptr()) };
-                result?
-            }
-            NanoaudioKind::Flac { header } => {
-                let mut input = header.clone();
-                if !input.starts_with(b"fLaC") {
-                    let mut native = Vec::from(&b"fLaC"[..]);
-                    native.extend_from_slice(&input);
-                    input = native;
-                }
-                for packet in &self.packets {
-                    input.extend_from_slice(&packet.data);
-                }
-                let mut slot = Box::new(MaybeUninit::<FlacDecoder<i16, 8192, 2>>::uninit());
-                // SAFETY: FlacDecoder::new is const and fully initializes the value.
-                let decoder = unsafe {
-                    slot.as_mut_ptr().write(FlacDecoder::new());
-                    &mut *slot.as_mut_ptr()
-                };
-                let result = decode_with_nanoaudio(decoder, &input);
-                // SAFETY: the decoder in the boxed slot was initialized above.
-                unsafe { core::ptr::drop_in_place(slot.as_mut_ptr()) };
-                result?
-            }
-        };
-        self.sample_rate = configuration.sample_rate;
-        self.channels = usize::from(configuration.channels.max(1));
-        output.extend_from_slice(&samples);
+        if !self.started {
+            self.queue_prologue();
+            self.started = true;
+        }
+        // Flush: finish() lets the decoder emit its tail from the
+        // buffered partial frame.
+        self.feed(output, true)?;
+        if !self.decoded_any {
+            return Err(String::from("nanoaudio decode failed: no frames decoded"));
+        }
         Ok(())
     }
 }
@@ -689,9 +1222,9 @@ impl AudioDecoder for PcmAdapter {
         self.channels
     }
 
-    fn decode_packet(&mut self, packet: &Packet, output: &mut Vec<i16>) -> Result<(), String> {
+    fn decode_packet(&mut self, _pts_us: i64, _duration_us: u32, data: &[u8], output: &mut Vec<i16>) -> Result<(), String> {
         decode_pcm_packet(
-            &packet.data,
+            data,
             self.bits_per_sample,
             self.big_endian,
             self.floating_point,
@@ -703,92 +1236,6 @@ impl AudioDecoder for PcmAdapter {
 
 fn float_to_i16(value: f32) -> i16 {
     (value.clamp(-1.0, 1.0) * 32_767.0) as i16
-}
-
-fn decode_with_nanoaudio<D>(
-    decoder: &mut D,
-    input: &[u8],
-) -> Result<(Vec<i16>, Configuration), String>
-where
-    D: Decoder<Sample = i16>,
-{
-    let mut output = Vec::new();
-    let mut buffer = vec![0i16; 16_384];
-    let mut remaining = input;
-    let mut finished = false;
-
-    loop {
-        let progress = decoder
-            .decode(remaining, &mut buffer)
-            .map_err(|error| format!("nanoaudio decode failed: {error:?}"))?;
-        remaining = &remaining[progress.consumed..];
-        output.extend_from_slice(&buffer[..progress.produced]);
-
-        if progress.is_stalled() {
-            if finished {
-                break;
-            }
-            decoder.finish();
-            finished = true;
-        }
-    }
-
-    let configuration = decoder
-        .configuration()
-        .unwrap_or_else(|| Configuration::new(OUTPUT_SAMPLE_RATE, 2, Format::I16));
-    Ok((output, configuration))
-}
-
-/// The one place output format conversion happens: downmix
-/// interleaved i16 at any channel count to stereo (mono duplicated,
-/// extra channels averaged into their side) and linearly resample
-/// to 48 kHz.
-fn convert_to_stereo_48k(samples: Vec<i16>, sample_rate: u32, channels: usize) -> Vec<i16> {
-    let channels = channels.max(1);
-    // Already in output format: hand the buffer back instead of
-    // allocating a second whole-track PCM buffer beside the first.
-    if sample_rate == OUTPUT_SAMPLE_RATE && channels == OUTPUT_CHANNELS {
-        return samples;
-    }
-    let samples = &samples[..];
-    let input_frames = samples.len() / channels;
-    if input_frames == 0 {
-        return Vec::new();
-    }
-    let input_rate = sample_rate.max(1);
-    let output_frames =
-        ((input_frames as u64 * u64::from(OUTPUT_SAMPLE_RATE)) / u64::from(input_rate)) as usize;
-    let mut output = Vec::with_capacity(output_frames * OUTPUT_CHANNELS);
-
-    for output_frame in 0..output_frames {
-        let source_position = output_frame as u64 * u64::from(input_rate);
-        let source_frame = (source_position / u64::from(OUTPUT_SAMPLE_RATE)) as usize;
-        let next_frame = (source_frame + 1).min(input_frames - 1);
-        let fraction = (source_position % u64::from(OUTPUT_SAMPLE_RATE)) as i64;
-        let denominator = i64::from(OUTPUT_SAMPLE_RATE);
-
-        // Interpolate every input channel, then average the even
-        // channels into the left output and the odd ones into the
-        // right; mono feeds both sides.
-        let (mut left, mut left_count) = (0i64, 0i64);
-        let (mut right, mut right_count) = (0i64, 0i64);
-        for channel in 0..channels {
-            let first = i64::from(samples[source_frame * channels + channel]);
-            let second = i64::from(samples[next_frame * channels + channel]);
-            let interpolated = first + (second - first) * fraction / denominator;
-            if channels == 1 || channel % 2 == 0 {
-                left += interpolated;
-                left_count += 1;
-            }
-            if channels == 1 || channel % 2 == 1 {
-                right += interpolated;
-                right_count += 1;
-            }
-        }
-        output.push((left / left_count.max(1)).clamp(-32_768, 32_767) as i16);
-        output.push((right / right_count.max(1)).clamp(-32_768, 32_767) as i16);
-    }
-    output
 }
 
 fn decode_pcm_packet(
@@ -841,57 +1288,6 @@ fn decode_pcm_packet(
         }
         _ => {}
     }
-}
-
-/// nanoaudio's Opus decoder consumes an Ogg Opus stream, while MP4 and MKV
-/// store raw Opus packets. Wrap those packets in minimal Ogg pages at
-/// runtime so the same nanoaudio decoder can be used for both containers.
-fn wrap_opus_packets_in_ogg(
-    packets: &[&crate::media::Packet],
-    channels: u8,
-    pre_skip: u16,
-    input_sample_rate: u32,
-    output_gain: i16,
-) -> Vec<u8> {
-    const SERIAL: u32 = 0x5545_4649; // "UEFI"
-    let mut output = Vec::new();
-    let mut sequence = 0u32;
-
-    let mut head = Vec::from(&b"OpusHead"[..]);
-    head.push(1); // version
-    head.push(channels.max(1));
-    head.extend_from_slice(&pre_skip.to_le_bytes());
-    head.extend_from_slice(&input_sample_rate.to_le_bytes());
-    head.extend_from_slice(&output_gain.to_le_bytes());
-    head.push(0); // channel mapping family 0
-    write_ogg_page(&mut output, &[&head], 0, SERIAL, sequence, 0x02);
-    sequence += 1;
-
-    let mut tags = Vec::from(&b"OpusTags"[..]);
-    let vendor = b"uefi-video-player";
-    tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
-    tags.extend_from_slice(vendor);
-    tags.extend_from_slice(&0u32.to_le_bytes());
-    write_ogg_page(&mut output, &[&tags], 0, SERIAL, sequence, 0);
-    sequence += 1;
-
-    let mut granule = u64::from(pre_skip);
-    let packet_count = packets.len();
-    for (index, packet) in packets.iter().enumerate() {
-        granule += opus_packet_frames(&packet.data)
-            .unwrap_or_else(|| packet.duration_us.saturating_mul(48) / 1_000);
-        let header_type = if index + 1 == packet_count { 0x04 } else { 0 };
-        write_ogg_page(
-            &mut output,
-            &[&packet.data],
-            granule,
-            SERIAL,
-            sequence,
-            header_type,
-        );
-        sequence += 1;
-    }
-    output
 }
 
 fn opus_packet_frames(packet: &[u8]) -> Option<u64> {

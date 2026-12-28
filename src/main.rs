@@ -27,10 +27,11 @@ use uefi::{cstr16, CString16};
 
 use ac97::Ac97;
 use hda::Hda;
-use media::{Media, PacketKind};
+use media::{Media, Packet, PacketKind, PacketSource};
 use video::{ChromaFormat, VideoFrame};
 
-const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
+/// Seconds of audio decoded ahead of the DAC into the PCM ring.
+const AUDIO_LOOKAHEAD_FRAMES: u64 = 48_000 * 4;
 
 #[entry]
 fn main() -> Status {
@@ -248,6 +249,12 @@ impl AudioDevice {
             Self::Ac97(_) => String::from("ac97"),
         }
     }
+    fn queued_frame(&self) -> u64 {
+        match self {
+            Self::Hda(device) => device.queued_frame(),
+            Self::Ac97(device) => device.queued_frame(),
+        }
+    }
     fn register_ap_pump(&mut self) -> bool {
         match self {
             Self::Hda(device) => device.register_ap_pump(),
@@ -418,7 +425,11 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, lo
     let line_for = |index: usize, selected: usize| {
         let file = &files[index];
         let cursor = if index == selected { ">" } else { " " };
-        format!("{cursor} {:<40} {:>8.1} MB", file.display, file.size as f64 / 1_000_000.0)
+        if file.size >= 1_000_000_000 {
+            format!("{cursor} {:<40} {:>8.2} GB", file.display, file.size as f64 / 1_000_000_000.0)
+        } else {
+            format!("{cursor} {:<40} {:>8.1} MB", file.display, file.size as f64 / 1_000_000.0)
+        }
     };
     let draw_all = |selected: usize| {
         draw_line(0, "UEFI Video Player - select a file");
@@ -467,27 +478,57 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, lo
 }
 
 fn play_file(file: &VideoFile) -> Result<(), String> {
-    let (filename, data, source) = load_video_file(file)?;
-    let file_bytes = data.len();
-    marker(source, "[v37] demux start");
-    let media = container::demux(&data, &filename)?;
-    marker(source, "[v37] demux done");
-    drop(data);
-    marker(source, "[v37] audio decode start");
-    let mut pcm = match audio::decode_audio(&media) {
-        Ok(pcm) => pcm,
-        Err(_) => Vec::new(),
+    // Streaming playback: the file stays open on disk, the
+    // container is indexed (packet metadata only), and packets are
+    // read on demand. File size no longer bounds memory, so there
+    // is no size cap; a multi-hour movie plays from the same
+    // bounded buffers as a short clip.
+    let (filename, mut source, log_source) = open_video_file(file)?;
+    let file_bytes = source.len();
+    marker(log_source, "[stream] index start");
+    let media = container::demux(&mut source, &filename)?;
+    marker(log_source, "[stream] index done");
+    let ring = audio::PcmRing::new();
+    let mut producer = match audio::AudioProducer::new(&media, ring.clone()) {
+        Ok(producer) => producer,
+        Err(error) => {
+            marker(log_source, &format!("[stream] audio unavailable: {error}"));
+            None
+        }
     };
-    marker(source, "[v37] audio decode done");
+    if let Some(p) = &mut producer {
+        // Prefill a few seconds so the DMA ring starts full. If the
+        // first packets produce no PCM (decoder priming), keep
+        // going until some audio exists or the track ends.
+        let mut target = AUDIO_LOOKAHEAD_FRAMES;
+        loop {
+            if let Err(error) = p.fill_until(&media, &mut source, target) {
+                marker(log_source, &format!("[stream] audio prefill failed: {error}"));
+                producer = None;
+                break;
+            }
+            if p.decoded_any() || p.is_eof() || target > 48_000 * 30 {
+                break;
+            }
+            target += AUDIO_LOOKAHEAD_FRAMES;
+        }
+        if producer.as_ref().is_some_and(|p| !p.decoded_any()) {
+            marker(log_source, "[stream] audio produced no PCM, video only");
+            producer = None;
+        }
+    }
     let mut report = format!(
-        "\n--- BUILD v37 ---\n{filename} bytes={file_bytes} duration_us={}\n{} samples={}\n",
+        "\n--- STREAMING ---\n{filename} bytes={file_bytes} duration_us={}\n{} packets={} video_packets={} audio_packets={} index_bytes={}\n",
         media.duration_us,
         media.description,
-        pcm.len()
+        media.packets.len(),
+        media.video_packet_count(),
+        media.audio_packet_count(),
+        media.packets.len() * core::mem::size_of::<Packet>(),
     );
-    marker(source, "[v37] HDA init start");
-    let mut audio_device = if !pcm.is_empty() {
-        match Hda::new(&mut pcm) {
+    marker(log_source, "[stream] HDA init start");
+    let mut audio_device = if producer.is_some() {
+        match Hda::new(ring.clone()) {
             Ok(device) => {
                 report.push_str(&device.description);
                 Some(AudioDevice::Hda(device))
@@ -496,12 +537,15 @@ fn play_file(file: &VideoFile) -> Result<(), String> {
                 if !diagnostics.is_empty() {
                     report.push_str(&format!("HD Audio setup failed:\n{diagnostics}"));
                 }
-                Ac97::new(pcm).map(AudioDevice::Ac97)
+                Ac97::new(ring.clone()).map(AudioDevice::Ac97)
             }
         }
     } else {
         None
     };
+    if audio_device.is_none() {
+        producer = None;
+    }
     match &audio_device {
         Some(AudioDevice::Hda(_)) => {}
         Some(AudioDevice::Ac97(_)) => {
@@ -511,17 +555,23 @@ fn play_file(file: &VideoFile) -> Result<(), String> {
             report.push_str("\nVideo only");
         }
     }
-    marker(source, "[v37] HDA init done");
+    marker(log_source, "[stream] HDA init done");
     report.push('\n');
-    let logging = append_audio_log(source, &report).is_some();
-    marker(source, "[v37] playback start (memory pool + MP inside)");
-    let result = play_video(&media, audio_device.as_mut(), logging.then_some(source));
+    let logging = append_audio_log(log_source, &report).is_some();
+    marker(log_source, "[stream] playback start");
+    let result = play_video(
+        &media,
+        &mut source,
+        producer.as_mut(),
+        audio_device.as_mut(),
+        logging.then_some(log_source),
+    );
     if logging {
         if let Err(error) = &result {
-            let _ = append_audio_log(source, &format!("playback error: {error}\n"));
+            let _ = append_audio_log(log_source, &format!("playback error: {error}\n"));
         }
         if let Some(AudioDevice::Hda(device)) = &audio_device {
-            let _ = append_audio_log(source, &device.playback_status());
+            let _ = append_audio_log(log_source, &device.playback_status());
         }
     }
     result
@@ -537,7 +587,21 @@ fn marker(source: Handle, text: &str) {
 // for a log, and leave unrelated files with the same name untouched.
 fn append_audio_log(source: Handle, message: &str) -> Option<()> {
     const HEADER: &[u8] = b"UEFI-VIDEO-HDA37";
-    let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(source).ok()?;
+    // GetProtocol, not exclusive: the media file stays open on
+    // this volume for the whole playback, and an exclusive open
+    // would disconnect the filesystem driver under it.
+    // SAFETY: source came from locate_handle_buffer for this protocol.
+    let mut fs = unsafe {
+        boot::open_protocol::<SimpleFileSystem>(
+            OpenProtocolParams {
+                handle: source,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok()?;
     let mut root = fs.open_volume().ok()?;
     let handle = root
         .open(
@@ -601,7 +665,7 @@ fn scan_video_files() -> Vec<VideoFile> {
             }
         }
         for (name, size, is_dir) in &root_entries {
-            if !is_dir && is_video_name(name) && *size > 0 && *size <= MAX_VIDEO_BYTES {
+            if !is_dir && is_video_name(name) && *size > 0 {
                 files.push(VideoFile {
                     display: name.clone(),
                     path: name.clone(),
@@ -631,7 +695,6 @@ dirs.push((String::from("TEST"), test_dir));
                         if !info.is_directory()
                             && is_video_name(&name)
                             && size > 0
-                            && size <= MAX_VIDEO_BYTES
                         {
                             files.push(VideoFile {
                                 display: format!("{prefix}\\{name}"),
@@ -651,7 +714,32 @@ dirs.push((String::from("TEST"), test_dir));
     files
 }
 
-fn load_video_file(file: &VideoFile) -> Result<(String, Vec<u8>, Handle), String> {
+/// The media file kept open on disk for streaming reads. Each
+/// read seeks first, so video and audio packet loads interleave
+/// on the one handle; only the packet being decoded is in RAM.
+struct UefiSource {
+    file: uefi::proto::media::file::RegularFile,
+    len: u64,
+}
+
+impl PacketSource for UefiSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+        if buf.is_empty() || offset >= self.len {
+            return Ok(0);
+        }
+        self.file
+            .set_position(offset)
+            .map_err(|error| format!("file seek to {offset} failed: {error:?}"))?;
+        self.file
+            .read(buf)
+            .map_err(|error| format!("file read at {offset} failed: {error:?}"))
+    }
+}
+
+fn open_video_file(file: &VideoFile) -> Result<(String, UefiSource, Handle), String> {
     let mut filesystem = boot::open_protocol_exclusive::<SimpleFileSystem>(file.source)
         .map_err(|error| format!("could not open filesystem: {error:?}"))?;
     let mut root = filesystem
@@ -672,28 +760,17 @@ fn load_video_file(file: &VideoFile) -> Result<(String, Vec<u8>, Handle), String
         .get_boxed_info::<FileInfo>()
         .map(|info| info.file_size())
         .unwrap_or(file.size);
-    if size == 0 || size > MAX_VIDEO_BYTES {
-        return Err(format!(
-            "{} is {size} bytes; supported runtime file size is 1..={MAX_VIDEO_BYTES} bytes",
-            file.display
-        ));
+    if size == 0 {
+        return Err(format!("{} is empty", file.display));
     }
-    let mut data = vec![0u8; size as usize];
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let read = regular
-            .read(&mut data[offset..])
-            .map_err(|error| format!("failed reading {}: {error:?}", file.display))?;
-        if read == 0 {
-            break;
-        }
-        offset += read;
-    }
-    data.truncate(offset);
-    if data.is_empty() {
-        return Err(format!("{} read as empty", file.display));
-    }
-    Ok((file.display.clone(), data, file.source))
+    // No size cap: playback streams packets from disk, so a
+    // multi-gigabyte movie is fine. FAT32 itself caps a file at
+    // 4 GiB; exFAT/NTFS volumes can hold larger ones.
+    Ok((
+        file.display.clone(),
+        UefiSource { file: regular, len: size },
+        file.source,
+    ))
 }
 
 struct Renderer {
@@ -1064,6 +1141,8 @@ fn fmt_time(us: u64) -> String {
 
 fn play_video(
     media: &Media,
+    source: &mut dyn PacketSource,
+    mut producer: Option<&mut audio::AudioProducer>,
     mut audio_device: Option<&mut AudioDevice>,
     mut log: Option<Handle>,
 ) -> Result<(), String> {
@@ -1077,11 +1156,16 @@ fn play_video(
     } else {
         1
     };
-    let video_packets: Vec<_> = media
+    // Metadata only: packet payloads are read from disk one at a
+    // time into a reused buffer as the decoder asks for them.
+    let video_packets: Vec<Packet> = media
         .packets
         .iter()
         .filter(|packet| packet.kind == PacketKind::Video)
+        .copied()
         .collect();
+    let mut packet_buf: Vec<u8> = Vec::new();
+    let mut producer_failed = false;
     if video_packets.is_empty() {
         return Err(String::from("container has no video packets"));
     }
@@ -1105,7 +1189,7 @@ fn play_video(
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
     while frame_queue.len() < 16 && packet_index < video_packets.len() {
-        decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue)?;
+        decode_next_packet(source, &mut *decoder, &video_packets[packet_index], &mut packet_buf, &mut frame_queue)?;
         packet_index += 1;
         if let Some(source) = log {
             let _ = append_audio_log(source, &format!("prefill packet={packet_index} frames={}\n", frame_queue.len()));
@@ -1269,12 +1353,11 @@ fn play_video(
                     last_seek_elapsed_us = seek_now;
                     // Last keyframe at or before target; decode restarts
                     // there and PTS catch-up drops frames before target.
+                    // Keyframe flags are in the index, so seek
+                    // never reads packet payloads to scan.
                     let mut key_index = 0usize;
                     for (index, packet) in video_packets.iter().enumerate() {
-                        if packet.pts_us > target {
-                            break;
-                        }
-                        if decoder.is_keyframe(packet) {
+                        if packet.keyframe && packet.pts_us <= target {
                             key_index = index;
                         }
                     }
@@ -1295,9 +1378,7 @@ fn play_video(
                     rendered_at_seek = rendered;
                     last_progress_us = clock.elapsed_us();
                     last_progress_count = rendered + skipped;
-                    if let Some(device) = audio_device.as_deref_mut() {
-                        device.seek_to_us(key_pts.max(0) as u64);
-                    }
+                    seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, log);
                     let text = format!("SEEK {} / {}", fmt_time(target.max(0) as u64), fmt_time(media.duration_us));
                     renderer.show_overlay(&text);
                     overlay = Some((text, clock.elapsed_us() + 2_000_000));
@@ -1312,6 +1393,25 @@ fn play_video(
             last_progress_us = clock.elapsed_us();
             boot::stall(Duration::from_millis(10));
             continue 'playback;
+        }
+        // Top the PCM ring up a few seconds ahead of the DAC.
+        // Each call decodes only the audio packets needed; the
+        // file, packet copies and whole-track PCM never exist.
+        if !producer_failed {
+            if let (Some(producer), Some(device)) =
+                (producer.as_deref_mut(), audio_device.as_deref())
+            {
+                let target = device.queued_frame() + AUDIO_LOOKAHEAD_FRAMES;
+                if let Err(error) = producer.fill_until(media, source, target) {
+                    producer_failed = true;
+                    if let Some(log_source) = log {
+                        let _ = append_audio_log(
+                            log_source,
+                            &format!("audio producer failed, continuing silent: {error}\n"),
+                        );
+                    }
+                }
+            }
         }
         // Watchdog arms only after playback actually rendered a frame;
         // v34 could fire before first frame and blank the video.
@@ -1330,7 +1430,7 @@ fn play_video(
                 }
                 let mut key_index = packet_index;
                 while key_index < video_packets.len()
-                    && !decoder.is_keyframe(video_packets[key_index])
+                    && !video_packets[key_index].keyframe
                 {
                     key_index += 1;
                 }
@@ -1347,9 +1447,7 @@ fn play_video(
                 packet_index = key_index;
                 let key_pts = video_packets[key_index].pts_us;
                 offset_us = key_pts - clock.elapsed_us() as i64;
-                if let Some(device) = audio_device.as_deref_mut() {
-                    device.seek_to_us(key_pts.max(0) as u64);
-                }
+                seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, log);
                 seek_pending_since = Some(clock.elapsed_us());
                 rendered_at_seek = rendered;
                 continue 'playback;
@@ -1371,7 +1469,7 @@ fn play_video(
                 }
                 let mut key_index = packet_index;
                 while key_index < video_packets.len()
-                    && !decoder.is_keyframe(video_packets[key_index])
+                    && !video_packets[key_index].keyframe
                 {
                     key_index += 1;
                 }
@@ -1388,9 +1486,7 @@ fn play_video(
                 packet_index = key_index;
                 let key_pts = video_packets[key_index].pts_us;
                 offset_us = key_pts - clock.elapsed_us() as i64;
-                if let Some(device) = audio_device.as_deref_mut() {
-                    device.seek_to_us(key_pts.max(0) as u64);
-                }
+                seek_audio(media, &mut producer, &mut producer_failed, source, &mut audio_device, key_pts.max(0) as u64, log);
                 seek_pending_since = Some(clock.elapsed_us());
                 rendered_at_seek = rendered;
                 last_progress_us = clock.elapsed_us();
@@ -1400,7 +1496,7 @@ fn play_video(
         }
         while frame_queue.len() < 16 && packet_index < video_packets.len() {
             let decode_t0 = rdtsc();
-            if let Err(error) = decode_next_packet(&mut *decoder, video_packets[packet_index], &mut frame_queue) {
+            if let Err(error) = decode_next_packet(source, &mut *decoder, &video_packets[packet_index], &mut packet_buf, &mut frame_queue) {
                 play_error = Some(error);
                 break 'playback;
             }
@@ -1569,13 +1665,51 @@ fn poll_control_peek() -> bool {
 }
 
 fn decode_next_packet(
+    source: &mut dyn PacketSource,
     decoder: &mut dyn video::VideoDecoder,
-    packet: &media::Packet,
+    packet: &Packet,
+    packet_buf: &mut Vec<u8>,
     frame_queue: &mut VecDeque<VideoFrame>,
 ) -> Result<(), String> {
-    decoder.send_packet(packet)?;
+    source.load_packet(packet, packet_buf)?;
+    decoder.send_packet(packet.pts_us, packet_buf)?;
     while let Some(frame) = decoder.receive_frame() {
         frame_queue.push_back(frame);
     }
     Ok(())
+}
+
+/// Restart audio at `target_us`: reset the producer (decoder,
+/// converter, PCM ring), prefill the lookahead, then point the
+/// DMA ring at the target. Producer failures degrade to silence,
+/// never to a playback error.
+fn seek_audio(
+    media: &Media,
+    producer: &mut Option<&mut audio::AudioProducer>,
+    producer_failed: &mut bool,
+    source: &mut dyn PacketSource,
+    audio_device: &mut Option<&mut AudioDevice>,
+    target_us: u64,
+    log: Option<Handle>,
+) {
+    if !*producer_failed {
+        if let Some(producer) = producer.as_deref_mut() {
+            let target_frame = target_us.saturating_mul(48_000) / 1_000_000;
+            let result = producer.seek(media, target_us).and_then(|()| {
+                producer.fill_until(media, source, target_frame + AUDIO_LOOKAHEAD_FRAMES)
+            });
+            if let Err(error) = result {
+                *producer_failed = true;
+                if let Some(log_source) = log {
+                    let _ = append_audio_log(
+                        log_source,
+                        &format!("audio seek failed, continuing silent: {error}\n"),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(device) = audio_device.as_deref_mut() {
+        device.seek_to_us(target_us);
+    }
 }

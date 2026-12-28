@@ -1,4 +1,4 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacketKind {
@@ -6,12 +6,69 @@ pub enum PacketKind {
     Audio,
 }
 
-#[derive(Clone, Debug)]
+/// One indexed packet. Only this metadata stays in RAM for the
+/// whole file (32 bytes per packet); the packet bytes stay on disk
+/// and are read on demand into a reused buffer, so a multi-hour
+/// movie costs the same playback memory as a short clip.
+#[derive(Clone, Copy, Debug)]
 pub struct Packet {
     pub kind: PacketKind,
+    pub keyframe: bool,
     pub pts_us: i64,
-    pub duration_us: u64,
-    pub data: Vec<u8>,
+    pub duration_us: u32,
+    /// Absolute byte offset of the packet payload in the file.
+    pub offset: u64,
+    pub len: u32,
+}
+
+/// Random-access byte source for the media file: a UEFI
+/// `RegularFile` during playback, a slice in host checks. Reads
+/// are by absolute offset, so video and audio packet loads can
+/// interleave on one handle without position bookkeeping.
+pub trait PacketSource {
+    fn len(&self) -> u64;
+    /// Read up to `buf.len()` bytes at `offset`; returns the count.
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, String>;
+    /// Read exactly `buf.len()` bytes at `offset`, or fail.
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let read = self.read_at(offset + done as u64, &mut buf[done..])?;
+            if read == 0 {
+                return Err(format!("unexpected end of file at {}", offset + done as u64));
+            }
+            done += read;
+        }
+        Ok(())
+    }
+    /// Read `len` bytes at `offset` into a reused buffer. The
+    /// buffer only ever grows to the largest single packet (or
+    /// container header) requested, never to the file size.
+    fn read_range_into(&mut self, offset: u64, len: usize, buf: &mut Vec<u8>) -> Result<(), String> {
+        buf.clear();
+        buf.resize(len, 0);
+        self.read_exact_at(offset, buf)
+    }
+    /// Load one indexed packet's bytes into a reused buffer.
+    fn load_packet(&mut self, packet: &Packet, buf: &mut Vec<u8>) -> Result<(), String> {
+        self.read_range_into(packet.offset, packet.len as usize, buf)
+    }
+}
+
+/// In-memory source for host checks and tests.
+pub struct SliceSource<'a> {
+    pub data: &'a [u8],
+}
+
+impl PacketSource for SliceSource<'_> {
+    fn len(&self) -> u64 { self.data.len() as u64 }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= self.data.len() { return Ok(0); }
+        let count = buf.len().min(self.data.len() - start);
+        buf[..count].copy_from_slice(&self.data[start..start + count]);
+        Ok(count)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -119,9 +176,19 @@ impl Media {
                 packet
                     .pts_us
                     .max(0) as u64
-                    + packet.duration_us
+                    + u64::from(packet.duration_us)
             })
             .max()
             .unwrap_or(0);
+    }
+}
+
+impl Media {
+    /// Video packets in decode order (references into the index).
+    pub fn video_packet_count(&self) -> usize {
+        self.packets.iter().filter(|p| p.kind == PacketKind::Video).count()
+    }
+    pub fn audio_packet_count(&self) -> usize {
+        self.packets.iter().filter(|p| p.kind == PacketKind::Audio).count()
     }
 }
