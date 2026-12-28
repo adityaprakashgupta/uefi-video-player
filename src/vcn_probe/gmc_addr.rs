@@ -86,10 +86,12 @@ pub fn vram_pte(phys_page: u64) -> u64 {
 /// *_PROTECTION_FAULT_ENABLE_DEFAULT=1 (mmhub_1_0_sh_mask.h:
 /// depth bits 1-2, block size bits 3-6, fault defaults at
 /// bits 10, 12, 14, 16, 18, 20, 22). The retry field takes
-/// gmc.noretry, which is 1 by default on this APU, matching
-/// the firmware value 0x007ffe80, so it is preserved rather
-/// than cleared; the earlier single-level table cleared it
-/// and still timed out. The single-level depth-0 VMID1 table
+/// !gmc.noretry; current kernels keep noretry=0 on GC 9.3
+/// (retry faults on, because noretry=1 hung the device on
+/// page faults), so the field is 1, matching the firmware
+/// value 0x007ffe80. It is preserved rather than cleared;
+/// the earlier single-level table cleared it and still
+/// timed out. The single-level depth-0 VMID1 table
 /// is not a shape Linux ever programs for a user VM, and the
 /// 2026-12-29 boot with it created a session and wrote the
 /// DPB but hung on the system-RAM decode target with no
@@ -107,29 +109,34 @@ pub fn ctx1_cntl_kernel(current: u32) -> u32 {
 
 /// One page-directory entry pointing at a VRAM-resident child
 /// table, encoded the way amdgpu_vm_pde_update plus
-/// gmc_v9_0_get_vm_pde encode it. `parent_level` is the level
-/// of the table holding the entry (PDB2=0, PDB1=1, PDB0=2 in
-/// amdgpu_vm.h order), because amdgpu_vm_pde_update derives
-/// the level from the parent BO's ancestors. Base flags come
-/// from amdgpu_ttm_tt_pde_flags for a VRAM table BO: VALID,
-/// plus SNOOPED because APU VRAM is cached. get_vm_pde then
-/// converts the MC address to a physical address (done by
-/// the caller here, which passes the carveout physical page)
-/// and adds AMDGPU_PDE_BFS(9) (block fragment size, bits
-/// 63:59) for an entry in PDB1, or AMDGPU_PTE_TF (translate
-/// further, bit 56) for an entry in PDB0. An entry in the
-/// root PDB2 gets neither. PDE format (gmc_v9_0.c): bits
-/// 63:59 block fragment size, 54 P, 47:6 physical base,
-/// bit 2 C, bit 1 system, bit 0 valid.
-pub fn vm_pde(parent_level: u32, child_phys_page: u64) -> u64 {
-    let mut pde = (child_phys_page & 0x0000_ffff_ffff_f000) | 0b101;
-    match parent_level {
-        1 => pde |= 9u64 << 59,
-        2 => pde |= 1u64 << 56,
-        _ => {}
-    }
-    pde
+/// gmc_v9_0_get_vm_pde encode it for Cezanne. Base flags come
+/// from amdgpu_ttm_tt_pde_flags: page-table BOs are USWC
+/// (amdgpu_vm_pt_create), not ttm_cached, so a VRAM child
+/// carries VALID only, no SNOOPED and no SYSTEM.
+/// get_vm_pde converts the MC address to a physical address
+/// (done by the caller here, which passes the carveout
+/// physical page) and then returns immediately when
+/// translate_further is false, which it is on Renoir/Green
+/// Sardine: the block-fragment-size and translate-further
+/// bits are only added in translate-further mode (Raven
+/// legacy), where PAGE_TABLE_DEPTH is reduced by one to
+/// compensate. With depth 3 programmed, the walker knows
+/// the full hierarchy and child PDEs are plain pointers.
+/// PDE format (gmc_v9_0.c): bits 63:59 block fragment size,
+/// 54 P, 47:6 physical base, bit 2 C, bit 1 system,
+/// bit 0 valid.
+pub fn vm_pde(child_phys_page: u64) -> u64 {
+    (child_phys_page & 0x0000_ffff_ffff_f000) | 1
 }
+
+/// Cleared-entry encodings from amdgpu_vm_pt_clear: entries
+/// in a page directory are cleared to AMDGPU_PDE_PTE
+/// (bit 54) with address zero, and leaf PTB entries to
+/// AMDGPU_PTE_EXECUTABLE (bit 4) only, the GMC9 fault
+/// priority workaround. Zero-filled tables are not the
+/// kernel shape.
+pub const VM_PDE_CLEARED: u64 = 1 << 54;
+pub const VM_PTE_CLEARED: u64 = 1 << 4;
 
 /// Byte offset of a VA's leaf PTE inside the probe's packed
 /// 4-level tables, relative to the PDB2 base. Layout: PDB2
@@ -433,16 +440,13 @@ mod tests {
     }
 
     #[test]
-    fn vm_pde_encoding_by_parent_level() {
-        let child = 0x44f6_1000u64;
-        // Entry in root PDB2: VALID|SNOOPED only.
-        assert_eq!(vm_pde(0, child), 0x44f6_1005);
-        // Entry in PDB1: block fragment size 9 at bits 63:59.
-        assert_eq!(vm_pde(1, child), 0x4800_0000_44f6_1005);
-        // Entry in PDB0: translate-further bit 56.
-        assert_eq!(vm_pde(2, child), 0x0100_0000_44f6_1005);
-        // Sub-page bits are masked out of the child base.
-        assert_eq!(vm_pde(0, child | 0xabc), vm_pde(0, child));
+    fn vm_pde_is_plain_valid_pointer() {
+        // Cezanne is not translate-further: no BFS, no TF, and
+        // USWC page-table BOs carry no SNOOPED bit.
+        assert_eq!(vm_pde(0x44f6_1000), 0x44f6_1001);
+        assert_eq!(vm_pde(0x44f6_1abc), 0x44f6_1001);
+        assert_eq!(VM_PDE_CLEARED, 1 << 54);
+        assert_eq!(VM_PTE_CLEARED, 1 << 4);
     }
 
     #[test]

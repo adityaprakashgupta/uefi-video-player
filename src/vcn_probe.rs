@@ -22,7 +22,7 @@ use gmc_addr::{
     ctx0_cntl_kernel, ctx1_cntl_kernel, default_addr_regs, default_regs_need_fix, eng17_invalidate_req_all,
     fault_cntl2_kernel, gart_pt_base, gtt_pte, vram_pte, join_lo_hi, l1_tlb_cntl_kernel, l2_cntl3_kernel,
     l2_cntl4_kernel, l2_cntl_kernel, select_vram_base_offset, vcn_vm_flush_dwords, vm_leaf_pte_offset,
-    vm_pde,
+    vm_pde, VM_PDE_CLEARED, VM_PTE_CLEARED,
     vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
     GC_MC_VM_FB_OFFSET,
 };
@@ -1211,17 +1211,27 @@ fn setup_gtt(
     // PDEs are physical (vram_base_offset + VRAM offset), the
     // conversion gmc_v9_0_get_vm_pde applies to VRAM tables.
     vram_zero_block(bar5, VM_PT_OFF, VM_PT_SIZE);
+    // Kernel clear encodings (amdgpu_vm_pt_clear): directory
+    // entries hold PDE_PTE, leaf entries hold EXECUTABLE,
+    // before the mapped entries below overwrite theirs.
+    for off in (VM_PT_OFF..VM_PT_OFF + 0x3000).step_by(8) {
+        vram_write32(bar5, off, VM_PDE_CLEARED as u32);
+        vram_write32(bar5, off + 4, (VM_PDE_CLEARED >> 32) as u32);
+    }
+    for off in (VM_PT_OFF + 0x3000..VM_PT_OFF + VM_PT_SIZE).step_by(8) {
+        vram_write32(bar5, off, VM_PTE_CLEARED as u32);
+    }
     let write64 = |off: u64, v: u64| {
         vram_write32(bar5, off, v as u32);
         vram_write32(bar5, off + 4, (v >> 32) as u32);
     };
     let table_pa = |off: u64| vram_base_offset + VM_PT_OFF + off;
-    write64(VM_PT_OFF, vm_pde(0, table_pa(0x1000)));
-    write64(VM_PT_OFF + 0x1000, vm_pde(1, table_pa(0x2000)));
+    write64(VM_PT_OFF, vm_pde(table_pa(0x1000)));
+    write64(VM_PT_OFF + 0x1000, vm_pde(table_pa(0x2000)));
     for i in 0..8u64 {
         write64(
             VM_PT_OFF + 0x2000 + i * 8,
-            vm_pde(2, table_pa(0x3000 + i * 0x1000)),
+            vm_pde(table_pa(0x3000 + i * 0x1000)),
         );
     }
     for i in 0..GTT_BUF_SIZE / 4096 {
