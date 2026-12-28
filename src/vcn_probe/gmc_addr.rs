@@ -570,6 +570,19 @@ pub fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
     a_len > 0 && b_len > 0 && a_off < b_off + b_len && b_off < a_off + a_len
 }
 
+/// Whether a PSP LOAD_IP_FW for SDMA counts as loaded. Linux
+/// `psp_cmd_submit_buf` (amdgpu_psp.c) decides success from the
+/// fence plus `resp.status == 0` only; it copies `resp.fw_addr`
+/// into `ucode->tmr_mc_addr` unconditionally and never checks that
+/// it lands inside the TMR. Only VCN consumes that address (its
+/// LMI VCPU cache BAR in `vcn_v*_mc_resume`); SDMA start never
+/// reads it, and on Cezanne PSP returns fw_addr=0 for SDMA0 with
+/// resp_status=0. Gating SDMA on an in-TMR fw_addr therefore
+/// skipped a firmware load PSP had already accepted.
+pub fn sdma_firmware_loaded(submit_ok: bool, _resp_fw_addr: u64) -> bool {
+    submit_ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,5 +1021,19 @@ mod tests {
         // Touching ranges and empty ranges do not overlap.
         assert!(!ranges_overlap(0, 16, 16, 16));
         assert!(!ranges_overlap(0, 0, 0, 16));
+    }
+
+    #[test]
+    fn sdma_load_success_ignores_resp_fw_addr() {
+        // Exact laptop boot: load_ip_fw_sdma0 fence_ok=true,
+        // resp_status=0x0, fw_addr=0. PSP accepted the firmware;
+        // the old in-TMR gate wrongly reported not-loaded.
+        assert!(sdma_firmware_loaded(true, 0));
+        // A nonzero in-TMR address changes nothing either way.
+        assert!(sdma_firmware_loaded(true, 0xf41e_2000_00));
+        // Fence timeout or nonzero resp.status is still failure,
+        // whatever fw_addr says.
+        assert!(!sdma_firmware_loaded(false, 0));
+        assert!(!sdma_firmware_loaded(false, 0xf41e_2000_00));
     }
 }

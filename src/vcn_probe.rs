@@ -27,7 +27,7 @@ use gmc_addr::{
     GC_MC_VM_FB_OFFSET, page_walk_indices, pat_entry, pat_msr_with_wc, pte_cache_index,
     pte_set_wc, golden_rmw, sdma_copy_linear_packet, sdma_doorbell_range_value,
     sdma_fence_packet, sdma_gfx_doorbell_offset_value, sdma_rb_cntl, sdma_trap_packet,
-    ranges_overlap, sdma_write_linear_packet, sdma_wptr_bytes, SDMA_OP_NOP,
+    ranges_overlap, sdma_firmware_loaded, sdma_write_linear_packet, sdma_wptr_bytes, SDMA_OP_NOP,
 };
 
 // Bootstrap register dword indices used by amdgpu's IP-discovery code.
@@ -894,7 +894,12 @@ fn stage3_log(
             let (ok, sdma_tmr_mc) = submit(&mut log, "load_ip_fw_sdma0", 6, &[sfw_mc as u32, (sfw_mc >> 32) as u32, sfw.len() as u32, 9]);
             let tmr_lo = fb_base + PSP_TMR_OFF;
             let tmr_hi = tmr_lo + PSP_TMR_SIZE as u64;
-            sdma_loaded = ok && sdma_tmr_mc >= tmr_lo && sdma_tmr_mc < tmr_hi;
+            // Linux psp_cmd_submit_buf: fence + resp.status == 0 is
+            // the whole success test. resp.fw_addr is only consumed
+            // by VCN's cache BAR; PSP returns 0 for SDMA0 here, and
+            // gating on in-TMR skipped an accepted load. in_tmr
+            // stays in the log as a diagnostic only.
+            sdma_loaded = sdma_firmware_loaded(ok, sdma_tmr_mc);
             log.push_str(&format!(
                 "sdma-proof stage3 firmware_loaded={} tmr_fw_mc={sdma_tmr_mc:#x} in_tmr={}\n",
                 sdma_loaded as u32,
