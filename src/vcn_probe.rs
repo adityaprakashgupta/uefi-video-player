@@ -21,7 +21,8 @@ mod gmc_addr;
 use gmc_addr::{
     ctx0_cntl_kernel, ctx1_cntl_kernel, default_addr_regs, default_regs_need_fix, eng17_invalidate_req_all,
     fault_cntl2_kernel, gart_pt_base, gtt_pte, vram_pte, join_lo_hi, l1_tlb_cntl_kernel, l2_cntl3_kernel,
-    l2_cntl4_kernel, l2_cntl_kernel, select_vram_base_offset, vcn_vm_flush_dwords,
+    l2_cntl4_kernel, l2_cntl_kernel, select_vram_base_offset, vcn_vm_flush_dwords, vm_leaf_pte_offset,
+    vm_pde,
     vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
     GC_MC_VM_FB_OFFSET,
 };
@@ -1070,6 +1071,12 @@ const GTT_SIZE: u64 = 16 << 20;
 const GTT_TARGET_VA: u64 = 1 << 20;
 const GTT_BUF_SIZE: usize = 4 << 20;
 const GTT_PT_OFF: u64 = 502 << 20;
+// Packed 4-level user-VM tables for context 1 (see
+// vm_leaf_pte_offset for the layout): PDB2, PDB1, PDB0 and
+// eight PTBs covering the 16 MiB VA window, 0xb000 bytes in
+// free VRAM between the stage-5 buffers and the GART table.
+const VM_PT_OFF: u64 = 496 << 20;
+const VM_PT_SIZE: u64 = 0xb000;
 // VMID1 VA layout for the stage-5 GTT proof. Linux submits VCN
 // decode jobs under a userspace VMID (>= 1), never VMID 0, and
 // CONTEXT1_IDENTITY_ACCESS_MODE=1 (mmhub_v1_0_init_cache_regs)
@@ -1080,8 +1087,15 @@ const GTT_PT_OFF: u64 = 502 << 20;
 // target with fault_status=0 and the DPB written, even with the
 // in-ring VM flush, so the proof now runs the Linux shape:
 // IB_VMID=1, all buffers at VAs inside the same 16 MiB
-// single-level table, VRAM buffers mapped to their carveout
-// physical pages and the target to system RAM.
+// window, VRAM buffers mapped to their carveout physical
+// pages and the target to system RAM. That boot created a
+// session and wrote the DPB but hung on the RAM target with
+// no MMHub fault: a depth-0 single-level table is the VMID0
+// GART shape, never a Linux user VM. Cezanne (GC 9.3) user
+// VMs are 4-level (PDB2 root, depth 3, block size 9,
+// max_pfn 2^36), so context 1 now points at a real
+// PDB2/PDB1/PDB0/PTB hierarchy in VRAM while context 0
+// keeps the single-level GART table unchanged.
 const S5_VA_SESSION: u64 = 0x80_0000;
 const S5_VA_EMB: u64 = 0x88_0000;
 const S5_VA_DPB: u64 = 0x90_0000;
@@ -1191,6 +1205,48 @@ fn setup_gtt(
             vram_write32(bar5, pt_off + 4, (pte >> 32) as u32);
         }
     }
+    // Build the 4-level context-1 hierarchy with the same leaf
+    // mappings: target pages to system RAM, stage-5 buffers to
+    // their carveout physical pages. Child table addresses in
+    // PDEs are physical (vram_base_offset + VRAM offset), the
+    // conversion gmc_v9_0_get_vm_pde applies to VRAM tables.
+    vram_zero_block(bar5, VM_PT_OFF, VM_PT_SIZE);
+    let write64 = |off: u64, v: u64| {
+        vram_write32(bar5, off, v as u32);
+        vram_write32(bar5, off + 4, (v >> 32) as u32);
+    };
+    let table_pa = |off: u64| vram_base_offset + VM_PT_OFF + off;
+    write64(VM_PT_OFF, vm_pde(0, table_pa(0x1000)));
+    write64(VM_PT_OFF + 0x1000, vm_pde(1, table_pa(0x2000)));
+    for i in 0..8u64 {
+        write64(
+            VM_PT_OFF + 0x2000 + i * 8,
+            vm_pde(2, table_pa(0x3000 + i * 0x1000)),
+        );
+    }
+    for i in 0..GTT_BUF_SIZE / 4096 {
+        let va = GTT_TARGET_VA + (i as u64) * 4096;
+        write64(
+            VM_PT_OFF + vm_leaf_pte_offset(va),
+            gtt_pte(phys + (i as u64) * 4096),
+        );
+    }
+    for (va, off, size) in [
+        (S5_VA_SESSION, S5_SESSION_OFF, 0x8_0000u64),
+        (S5_VA_EMB, S5_EMB_OFF, 0x1_0000),
+        (S5_VA_DPB, S5_DPB_OFF, 0x8_0000),
+        (S5_VA_BITSTREAM, S5_BITSTREAM_OFF, 0x1_0000),
+        (S5_VA_IB, S5_IB_OFF, 0x1_0000),
+        (S5_VA_FENCE, S5_FENCE_OFF, 0x1000),
+    ] {
+        for i in 0..size / 4096 {
+            write64(
+                VM_PT_OFF + vm_leaf_pte_offset(va + i * 4096),
+                vram_pte(vram_base_offset + off + i * 4096),
+            );
+        }
+    }
+    let vm_root_base = gart_pt_base(fb_base + VM_PT_OFF, fb_base, vram_base_offset);
     let m = mmhub_base;
     let r = |off: u32| mmio_read32(bar5, m + off);
     let w = |off: u32, v: u32| mmio_write32(bar5, m + off, v);
@@ -1211,20 +1267,24 @@ fn setup_gtt(
     // leaves RETRY_PERMISSION_OR_INVALID_PAGE_FAULT set, which
     // retries a faulting translation instead of completing it.
     w(0x6c0, ctx0_cntl_kernel(r(0x6c0)));
-    // VM_CONTEXT1: same single-level table, same VA window.
-    // Register stride is ctx_addr_distance=2 for base/start/end
+    // VM_CONTEXT1: the 4-level user VM, programmed the way
+    // mmhub_v1_0_setup_vmid_config leaves contexts 1-15: root
+    // PDB2 physical base with valid bit, start 0, end
+    // max_pfn-1 (2^36-1 pages for the 256 TiB Cezanne VM),
+    // depth 3 in CNTL. Register stride is
+    // ctx_addr_distance=2 for base/start/end
     // (mmhub_v1_0_setup_vm_pt_regs / setup_vmid_config) and 1
     // for CNTL, so ctx1 base lo/hi 0x72d/0x72e, start
     // 0x74d/0x74e, end 0x76d/0x76e, cntl 0x6c1. Firmware leaves
     // ctx1 cntl 0x007ffe80 with base/start/end zero, i.e. the
     // context exists but was never programmed. Also clear bit 1
     // of VM_CONTEXTS_DISABLE (0x6d0) so VMID1 is not masked off.
-    w(0x72d, pt_base as u32);
-    w(0x72e, (pt_base >> 32) as u32);
+    w(0x72d, vm_root_base as u32);
+    w(0x72e, (vm_root_base >> 32) as u32);
     w(0x74d, 0);
     w(0x74e, 0);
-    w(0x76d, ((GTT_SIZE - 1) >> 12) as u32);
-    w(0x76e, 0);
+    w(0x76d, 0xffff_ffff);
+    w(0x76e, 0xf);
     w(0x6c1, ctx1_cntl_kernel(r(0x6c1)));
     w(0x6d0, r(0x6d0) & !0b10);
     // System aperture, kernel-exact for the AGP-disabled layout
@@ -1332,6 +1392,22 @@ fn setup_gtt(
         r(0x692), r(0x691), r(0x694), r(0x693),
         r(0x6c1), r(0x72e), r(0x72d), r(0x74e), r(0x74d), r(0x76e), r(0x76d),
         eng17_before.0, eng17_before.1
+    ));
+    // The 4-level chain as it landed in VRAM: PDB2[0], PDB1[0],
+    // PDB0[0] (target) and PDB0[4] (stage-5 buffers), plus the
+    // leaf PTEs for the target and session VAs. If decode still
+    // hangs with this chain correct and fault_status=0, the
+    // walker reached the leaf and the stall is past translation.
+    let read64 = |off: u64| join_lo_hi(vram_read32(bar5, off), vram_read32(bar5, off + 4));
+    sink(&format!(
+        "vcn-probe gtt vm4level root_base={vm_root_base:#x} pde2={:#x} pde1={:#x} pde0_target={:#x} pde0_bufs={:#x} leaf_target={:#x} leaf_session={:#x} leaf_fence={:#x}\n",
+        read64(VM_PT_OFF),
+        read64(VM_PT_OFF + 0x1000),
+        read64(VM_PT_OFF + 0x2000),
+        read64(VM_PT_OFF + 0x2000 + 4 * 8),
+        read64(VM_PT_OFF + vm_leaf_pte_offset(GTT_TARGET_VA)),
+        read64(VM_PT_OFF + vm_leaf_pte_offset(S5_VA_SESSION)),
+        read64(VM_PT_OFF + vm_leaf_pte_offset(S5_VA_FENCE)),
     ));
     // SAFETY: BSP-only boot path.
     unsafe {
@@ -2117,7 +2193,7 @@ fn stage5_log(
             // first target PTE as VRAM still holds them, so a
             // fault with a correct table is distinguishable from
             // a table that never landed or was overwritten.
-            let pte_off = GTT_PT_OFF + (GTT_TARGET_VA / 4096) * 8;
+            let pte_off = VM_PT_OFF + vm_leaf_pte_offset(GTT_TARGET_VA);
             log_line!(
                 "vcn-probe stage5 variant={variant} gtt_readback pte_first={:#x} pt_base={:#010x}_{:08x} pt_start={:#010x}_{:08x} pt_end={:#010x}_{:08x} l1_tlb_cntl={:#010x} l2_cntl3={:#010x} l2_cntl4={:#010x} ctx1_cntl={:#010x} ctx1_pt_base={:#010x}_{:08x} eng17_req={:#010x} eng17_ack={:#010x}\n",
                 join_lo_hi(vram_read32(bar5, pte_off), vram_read32(bar5, pte_off + 4)),

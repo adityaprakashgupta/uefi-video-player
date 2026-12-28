@@ -75,17 +75,71 @@ pub fn vram_pte(phys_page: u64) -> u64 {
     (phys_page & !0xfff) | 0x71 | (3u64 << 57)
 }
 
-/// VM_CONTEXT1_CNTL for the single-level VMID1 table: ENABLE
-/// set, PAGE_TABLE_DEPTH and PAGE_TABLE_BLOCK_SIZE zero,
-/// RETRY_PERMISSION_OR_INVALID_PAGE_FAULT cleared, fault-enable
-/// defaults above bit 8 preserved from firmware. The kernel
-/// mmhub_v1_0_setup_vmid_config programs contexts 1-15 with
-/// depth=num_level and block_size-9 for its multi-level user
-/// VMs; this probe's VMID1 table is the same single-level
-/// format as the VMID0 GART table (depth 0), with every buffer
-/// VA inside the 16 MiB window, so depth/block stay zero.
+/// VM_CONTEXT1_CNTL for the kernel-shaped user VM on Cezanne.
+/// gmc_v9_0 sw_init adjusts the VM to 256 TiB, block size 9,
+/// max level 3 for GC 9.3 (Renoir/Green Sardine), so
+/// amdgpu_vm_adjust_size leaves num_level=3, root PDB2,
+/// block_size=9 and max_pfn=2^36; translate_further is only
+/// set for GC 9.4.2. mmhub_v1_0_setup_vmid_config therefore
+/// programs contexts 1-15 with ENABLE_CONTEXT=1,
+/// PAGE_TABLE_DEPTH=3, PAGE_TABLE_BLOCK_SIZE=9-9=0 and every
+/// *_PROTECTION_FAULT_ENABLE_DEFAULT=1 (mmhub_1_0_sh_mask.h:
+/// depth bits 1-2, block size bits 3-6, fault defaults at
+/// bits 10, 12, 14, 16, 18, 20, 22). The retry field takes
+/// gmc.noretry, which is 1 by default on this APU, matching
+/// the firmware value 0x007ffe80, so it is preserved rather
+/// than cleared; the earlier single-level table cleared it
+/// and still timed out. The single-level depth-0 VMID1 table
+/// is not a shape Linux ever programs for a user VM, and the
+/// 2026-12-29 boot with it created a session and wrote the
+/// DPB but hung on the system-RAM decode target with no
+/// MMHub fault, so the proof now uses the real hierarchy.
 pub fn ctx1_cntl_kernel(current: u32) -> u32 {
-    (current & !0xfe) | 1
+    const FAULT_DEFAULTS: u32 = (1 << 10)
+        | (1 << 12)
+        | (1 << 14)
+        | (1 << 16)
+        | (1 << 18)
+        | (1 << 20)
+        | (1 << 22);
+    (current & !(0b11 << 1) & !(0b1111 << 3)) | 1 | (3 << 1) | FAULT_DEFAULTS
+}
+
+/// One page-directory entry pointing at a VRAM-resident child
+/// table, encoded the way amdgpu_vm_pde_update plus
+/// gmc_v9_0_get_vm_pde encode it. `parent_level` is the level
+/// of the table holding the entry (PDB2=0, PDB1=1, PDB0=2 in
+/// amdgpu_vm.h order), because amdgpu_vm_pde_update derives
+/// the level from the parent BO's ancestors. Base flags come
+/// from amdgpu_ttm_tt_pde_flags for a VRAM table BO: VALID,
+/// plus SNOOPED because APU VRAM is cached. get_vm_pde then
+/// converts the MC address to a physical address (done by
+/// the caller here, which passes the carveout physical page)
+/// and adds AMDGPU_PDE_BFS(9) (block fragment size, bits
+/// 63:59) for an entry in PDB1, or AMDGPU_PTE_TF (translate
+/// further, bit 56) for an entry in PDB0. An entry in the
+/// root PDB2 gets neither. PDE format (gmc_v9_0.c): bits
+/// 63:59 block fragment size, 54 P, 47:6 physical base,
+/// bit 2 C, bit 1 system, bit 0 valid.
+pub fn vm_pde(parent_level: u32, child_phys_page: u64) -> u64 {
+    let mut pde = (child_phys_page & 0x0000_ffff_ffff_f000) | 0b101;
+    match parent_level {
+        1 => pde |= 9u64 << 59,
+        2 => pde |= 1u64 << 56,
+        _ => {}
+    }
+    pde
+}
+
+/// Byte offset of a VA's leaf PTE inside the probe's packed
+/// 4-level tables, relative to the PDB2 base. Layout: PDB2
+/// at +0, PDB1 at +0x1000, PDB0 at +0x2000, then one PTB per
+/// PDB0 entry used (VA < 16 MiB, so PDB0 indices 0..8) at
+/// +0x3000 + index*0x1000. With block_size=9 each PTB covers
+/// 512 pages (2 MiB): PDB0 index is VA>>21, PTB index is
+/// (VA>>12)&0x1ff, matching amdgpu_vm_pt_level_shift.
+pub fn vm_leaf_pte_offset(va: u64) -> u64 {
+    0x3000 + ((va >> 21) & 0x1ff) * 0x1000 + ((va >> 12) & 0x1ff) * 8
 }
 
 /// MC_VM_MX_L1_TLB_CNTL exactly as mmhub_v1_0_init_tlb_regs
@@ -366,11 +420,44 @@ mod tests {
     }
 
     #[test]
-    fn ctx1_cntl_enables_single_level_no_retry() {
-        // Firmware ctx1 value logged on the laptop.
-        assert_eq!(ctx1_cntl_kernel(0x007f_fe80), 0x007f_fe01);
-        assert_eq!(ctx1_cntl_kernel(0x007f_fe01), 0x007f_fe01);
-        assert_eq!(ctx1_cntl_kernel(0), 1);
+    fn ctx1_cntl_is_kernel_four_level() {
+        // Firmware ctx1 value logged on the laptop: retry set,
+        // fault interrupt/default pairs set, depth/block zero.
+        // Kernel shape keeps those, sets enable and depth 3.
+        assert_eq!(ctx1_cntl_kernel(0x007f_fe80), 0x007f_fe87);
+        assert_eq!(ctx1_cntl_kernel(0x007f_fe87), 0x007f_fe87);
+        // From zero: enable, depth 3, fault defaults only.
+        assert_eq!(ctx1_cntl_kernel(0), 0x0055_5407);
+        // A stale block-size field does not survive.
+        assert_eq!(ctx1_cntl_kernel(0b1111 << 3), 0x0055_5407);
+    }
+
+    #[test]
+    fn vm_pde_encoding_by_parent_level() {
+        let child = 0x44f6_1000u64;
+        // Entry in root PDB2: VALID|SNOOPED only.
+        assert_eq!(vm_pde(0, child), 0x44f6_1005);
+        // Entry in PDB1: block fragment size 9 at bits 63:59.
+        assert_eq!(vm_pde(1, child), 0x4800_0000_44f6_1005);
+        // Entry in PDB0: translate-further bit 56.
+        assert_eq!(vm_pde(2, child), 0x0100_0000_44f6_1005);
+        // Sub-page bits are masked out of the child base.
+        assert_eq!(vm_pde(0, child | 0xabc), vm_pde(0, child));
+    }
+
+    #[test]
+    fn vm_leaf_offsets_match_stage5_vas() {
+        // Target VA 1 MiB: PDB0 index 0, PTB index 256.
+        assert_eq!(vm_leaf_pte_offset(0x10_0000), 0x3000 + 256 * 8);
+        // Session VA 8 MiB: PDB0 index 4, PTB index 0.
+        assert_eq!(vm_leaf_pte_offset(0x80_0000), 0x3000 + 4 * 0x1000);
+        // Fence VA 0x9a0000: PDB0 index 4, PTB index 0x1a0.
+        assert_eq!(vm_leaf_pte_offset(0x9a_0000), 0x3000 + 4 * 0x1000 + 0x1a0 * 8);
+        // Last page of the 16 MiB window stays in PTB 7.
+        assert_eq!(
+            vm_leaf_pte_offset(0xff_f000),
+            0x3000 + 7 * 0x1000 + 0x1ff * 8
+        );
     }
 
     #[test]
