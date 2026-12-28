@@ -24,7 +24,7 @@ Tested on an MSI Bravo 15 (Ryzen 7 5800H, Realtek ALC256): 1280x720 at 30 fps pl
 - MP4 audio: AAC-LC, ALAC, AC-3, DTS, TrueHD, AMR-NB/WB, Opus, FLAC or MP3.
 - AVI audio: MP3, AC-3, DTS, WMA v1/v2, AMR-NB/WB, AAC or PCM.
 - MKV audio: AAC-LC, Vorbis, ALAC, AC-3, DTS, TrueHD, WMA v1/v2, Opus, MP3, FLAC or PCM. E-AC-3, DTS-HD extensions and WMA Pro/Lossless are not decoded; DTS plays its Core stream and TrueHD its channel presentations without Atmos object rendering.
-- The whole file is loaded into RAM (512 MiB maximum) and audio is decoded to PCM before playback starts.
+- Playback streams from disk: the container is indexed (one small metadata entry per packet), video packets are read on demand into a reused buffer, and audio is decoded a few seconds ahead into a fixed-size PCM ring. There is no file-size cap, so multi-hour movies play from the same bounded memory as short clips. FAT32 itself limits a single file to 4 GiB; larger files need an exFAT or NTFS volume the firmware can read.
 
 Convert a video into a compatible file with FFmpeg:
 
@@ -80,13 +80,13 @@ cargo build --release
 
 The player behaves like a small operating system for memory. At entry it reads the UEFI memory map and claims most conventional RAM as its own pool: 8-12 GiB when available, always leaving firmware a reserve for file-system, graphics, MP Services, DMA and stack allocations. Every Rust allocation is then served by the player's own allocator, so application-processor decode workers never call Boot Services to allocate or free memory. Audio DMA buffers still come from firmware PCI mapping, which is what the reserve is for.
 
-The pool has a permanent region for the file picker and session data, and a playback epoch region for the file, PCM, packets, decoder state and frames. Within a play, free lists recycle blocks across seeks. Between plays the epoch resets, so fragmentation from one codec cannot starve the next file. Allocations still live at reset, such as codec lookup tables, are survivor-reserved at 1 MiB segment granularity instead of being reused underneath their owners.
+The pool has a permanent region for the file picker and session data, and a playback epoch region for the packet index, PCM ring, decoder state and frames. The media file itself stays on disk. Within a play, free lists recycle blocks across seeks. Between plays the epoch resets, so fragmentation from one codec cannot starve the next file. Allocations still live at reset, such as codec lookup tables, are survivor-reserved at 1 MiB segment granularity instead of being reused underneath their owners.
 
 ## How it works
 
 1. Firmware loads `EFI/BOOT/BOOTX64.EFI` and the player scans Simple File System handles for a video file.
-2. The container is demuxed into packets with presentation timestamps.
-3. Audio is decoded to 48 kHz stereo PCM. A dedicated application-processor core refills the HD Audio DMA ring so video load cannot starve it.
+2. The container is indexed into packet metadata (offset, length, presentation timestamp, keyframe flag) through random-access reads; packet payloads stay on disk.
+3. Audio packets are decoded on demand to 48 kHz stereo PCM, a few seconds ahead of the DAC, into a fixed-size ring. A dedicated application-processor core refills the HD Audio DMA ring from that window so video load cannot starve it.
 4. H.264 pictures are decoded in parallel across cores with row-level reference synchronisation and emitted in display order.
 5. Frames are converted from YUV to RGB, scaled to fit the GOP mode, and presented on a TSC-based clock. Frames that are already stale are dropped before conversion, which keeps video in sync with audio at any source frame rate.
 
