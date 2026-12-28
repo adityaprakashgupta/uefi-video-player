@@ -1867,6 +1867,23 @@ fn submit_ib_job(
 // exactly. Playback stays on the CPU path regardless; GPU
 // presentation is only reconsidered if this log shows the
 // readback inside a few ms.
+//
+// DISABLED after the 2026-12-29 boot crash: the log reached
+// "wc-proof uc ... us=253527" and stopped; the picker never
+// appeared. The next steps were the IA32_CR_PAT rewrite, the
+// two large-page PDE rewrites, the CR3 reload and the WC
+// reads, with no log line between them, so the exact faulting
+// step is not proven. Mutating the firmware identity map and
+// PAT from a UEFI app is not the Linux procedure (Linux owns
+// its page tables and programs PAT once at boot on every
+// CPU), and published APU numbers put WC VRAM reads near
+// 108 MiB/s, about 29 ms for a 1080p frame, far outside the
+// few-ms gate anyway. The proof is not worth another crash:
+// it stays gated off, and the fast-readback work moves to
+// the staged SDMA copy proof. Re-enable only with a
+// source-backed PAT/page-table procedure and per-step log
+// heartbeats, never as a guess.
+const WC_PROOF_ENABLED: bool = false;
 const WC_PROOF_OFF: u64 = 240 << 20;
 const WC_PROOF_BYTES: usize = 1920 * 1080 * 3 / 2;
 const WC_PATTERN_BYTES: u64 = 64 << 10;
@@ -2013,6 +2030,10 @@ fn bar0_read_timed(addr: u64, bytes: usize) -> (u64, u64) {
 fn wc_bar0_proof_log(bar5: u64, bar0: u64, sink: &mut dyn FnMut(&str)) {
     macro_rules! log_line {
         ($($arg:tt)*) => { sink(&format!($($arg)*)) };
+    }
+    if !WC_PROOF_ENABLED {
+        sink("vcn-probe wc-proof skipped reason=disabled-after-crash\n");
+        return;
     }
     if bar0 == 0 {
         sink("vcn-probe wc-proof skipped reason=no-bar0\n");
