@@ -21,7 +21,7 @@ mod gmc_addr;
 use gmc_addr::{
     ctx0_cntl_kernel, default_addr_regs, default_regs_need_fix, eng17_invalidate_req_all,
     fault_cntl2_kernel, gart_pt_base, gtt_pte, join_lo_hi, l1_tlb_cntl_kernel, l2_cntl3_kernel,
-    l2_cntl4_kernel, l2_cntl_kernel, select_vram_base_offset,
+    l2_cntl4_kernel, l2_cntl_kernel, select_vram_base_offset, vcn_vm_flush_dwords,
     vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
     GC_MC_VM_FB_OFFSET,
 };
@@ -1003,8 +1003,8 @@ fn mmhub_audit_fix(
     // system aperture never reaches the page-table walker (see
     // l1_tlb_cntl_kernel).
     w(0x833, l1_tlb_cntl_kernel(r(0x833)));
-    // L2 cache registers exactly as mmhub_v1_7_init_cache_regs
-    // leaves them (mmhub_1_7_offset.h minus the 0x500 segment
+    // L2 cache registers exactly as mmhub_v1_0_init_cache_regs
+    // leaves them (mmhub_1_0_offset.h minus the 0x500 segment
     // delta: VM_L2_CNTL 0x680, CNTL3 0x682, CNTL4 0x697).
     // Firmware leaves CNTL3 at the bare default (bank select 7,
     // BIGK fragment size 0 instead of the kernel's 9 and 6) and
@@ -1018,7 +1018,7 @@ fn mmhub_audit_fix(
     // init_system_aperture_regs.
     w(0x688, fault_cntl2_kernel(r(0x688)));
     // ENABLE_CONTEXT, depth/block-size 0, retry-on-fault cleared
-    // (mmhub_v1_7_enable_system_domain; see ctx0_cntl_kernel).
+    // (mmhub_v1_0_enable_system_domain; see ctx0_cntl_kernel).
     w(0x6c0, ctx0_cntl_kernel(r(0x6c0)));
     // Kernel program_invalidation: full range on all 18 engines.
     for i in 0..18u32 {
@@ -1170,7 +1170,7 @@ fn setup_gtt(
     w(0x76c, 0);
     // Context 0 enabled, single-level table (depth/block-size
     // 0), retry-on-fault cleared: the state
-    // mmhub_v1_7_enable_system_domain leaves for VMID 0. Firmware
+    // mmhub_v1_0_enable_system_domain leaves for VMID 0. Firmware
     // leaves RETRY_PERMISSION_OR_INVALID_PAGE_FAULT set, which
     // retries a faulting translation instead of completing it.
     w(0x6c0, ctx0_cntl_kernel(r(0x6c0)));
@@ -1213,7 +1213,7 @@ fn setup_gtt(
     // for MMHub on Cezanne): acquire the ENG17 semaphore, write
     // the invalidate request, poll the ack bits, then release
     // the semaphore. Register offsets are the
-    // mmhub_1_7_offset.h values (SEM 0xbe2, REQ 0xbf4, ACK
+    // mmhub_1_0_offset.h values (SEM 0xbe2, REQ 0xbf4, ACK
     // 0xc06) minus the 0x500 segment delta this base uses, the
     // same delta that maps VM_CONTEXT0_CNTL 0xbc0 to 0x6c0 and
     // the ENG0 range 0xc07 to 0x707 above. The request covers
@@ -1264,7 +1264,7 @@ fn setup_gtt(
     // kernel-exact audit still has open (L2 CNTL3/CNTL4, AGP and
     // identity apertures, context 1, ENG17 before the flush).
     // Context 1 registers sit two dwords past context 0
-    // (ctx_addr_distance in mmhub_v1_7_init). If the stage-5
+    // (ctx_addr_distance in mmhub_v1_0_init). If the stage-5
     // fault repeats with these readbacks correct, the walker is
     // not reading this table under VMID 0; if a PTE readback is
     // wrong, the table write itself is the fault.
@@ -1661,6 +1661,7 @@ fn submit_ib_job(
     b: u32,
     fb_base: u64,
     ring_dw: u32,
+    prefix: &[u32],
     payload: &[u32],
     fence_val: u32,
     sink: &mut dyn FnMut(&str),
@@ -1684,7 +1685,12 @@ fn submit_ib_job(
         0x5a6, (ib_mc >> 32) as u32,
         0x1e2, ib.len() as u32,
     ];
-    submit_ring_job(bar5, doorbell_bar, b, fb_base, ring_dw, &emit_ib, fence_val, sink)
+    // Kernel order (amdgpu_ib_schedule): VM flush packets first,
+    // then emit_ib, fence, trap, end. The prefix is empty for
+    // jobs that do not need a flush.
+    let mut ring_payload: Vec<u32> = prefix.to_vec();
+    ring_payload.extend_from_slice(&emit_ib);
+    submit_ring_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ring_payload, fence_val, sink)
 }
 
 fn stage5_log(
@@ -1820,7 +1826,7 @@ fn stage5_log(
         ib_send_cmd(&mut ib, 5, session_mc);
         ib_send_cmd(&mut ib, 0, emb_mc);
         let (ok, polls, next_dw) = if use_ib {
-            submit_ib_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a60 + variant, sink)
+            submit_ib_job(bar5, doorbell_bar, b, fb_base, ring_dw, &[], &ib, 0x5a60 + variant, sink)
         } else {
             submit_ring_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a60 + variant, sink)
         };
@@ -1968,8 +1974,30 @@ fn stage5_log(
         ib_send_cmd(&mut ib, 2, if use_gtt { GTT_TARGET_VA } else { fb_base + S5_TARGET_OFF });
         ib.push(0x506);
         ib.push(1);
+        // Linux never submits a VCN decode IB without the in-ring
+        // VM flush first (amdgpu_ib_schedule -> amdgpu_vm_flush):
+        // semaphore acquire, PT base lo/hi write, invalidate
+        // request + ack wait, semaphore release, PT base wait.
+        // This probe only flushed by MMIO during GTT setup, before
+        // the VCN firmware started, and the 2026-12-29 boot still
+        // timed out on the GTT target with no MMHub fault and the
+        // DPB written. Emit the kernel flush in-ring ahead of the
+        // GTT decode IB, with the PT base read back from hardware
+        // so the flush rewrites exactly what setup programmed.
+        let flush_prefix: Vec<u32> = if use_gtt && mmhub_base != 0 {
+            let pt_base = join_lo_hi(
+                mmio_read32(bar5, mmhub_base + 0x72b),
+                mmio_read32(bar5, mmhub_base + 0x72c),
+            );
+            log_line!(
+                "vcn-probe stage5 variant={variant} vm-flush eng=4 vmid=0 pt_base={pt_base:#x}\n"
+            );
+            vcn_vm_flush_dwords(mmhub_base, pt_base, 0, 4).to_vec()
+        } else {
+            Vec::new()
+        };
         let (ok, polls, next_dw) = if use_ib {
-            submit_ib_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a70 + variant, sink)
+            submit_ib_job(bar5, doorbell_bar, b, fb_base, ring_dw, &flush_prefix, &ib, 0x5a70 + variant, sink)
         } else {
             submit_ring_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ib, 0x5a70 + variant, sink)
         };
@@ -2006,8 +2034,20 @@ fn stage5_log(
             // exact address the decode engine could not reach.
             let mr = |off: u32| mmio_read32(bar5, mmhub_base + off);
             log_line!(
-                "vcn-probe stage5 variant={variant} mmhub fault_status={:#010x} fault_addr={:#010x}_{:08x} l2_status={:#010x} ctx0_cntl={:#010x} sys_low={:#010x} sys_high={:#010x}\n",
-                mr(0x68b), mr(0x68d), mr(0x68c), mr(0x683), mr(0x6c0), mr(0x831), mr(0x832)
+                "vcn-probe stage5 variant={variant} mmhub fault_status={:#010x} fault_addr={:#010x}_{:08x} l2_status={:#010x} ctx0_cntl={:#010x} sys_low={:#010x} sys_high={:#010x} fault_cntl_689={:#010x} fault_cntl_68a={:#010x} fault_cntl2={:#010x}\n",
+                mr(0x68b), mr(0x68d), mr(0x68c), mr(0x683), mr(0x6c0), mr(0x831), mr(0x832),
+                mr(0x689), mr(0x68a), mr(0x688)
+            );
+            // If the target write faulted to the default page, the
+            // frame lands in the scratch page instead of RAM; the
+            // 2026-12-29 timeout had fault_status=0, so check the
+            // scratch dwords directly rather than assuming.
+            log_line!(
+                "vcn-probe stage5 variant={variant} scratch=[{:#010x},{:#010x},{:#010x},{:#010x}]\n",
+                vram_read32(bar5, MMHUB_SCRATCH_OFF),
+                vram_read32(bar5, MMHUB_SCRATCH_OFF + 4),
+                vram_read32(bar5, MMHUB_SCRATCH_OFF + 8),
+                vram_read32(bar5, MMHUB_SCRATCH_OFF + 12)
             );
             // Post-decode readback: page-table registers and the
             // first target PTE as VRAM still holds them, so a
@@ -2957,7 +2997,7 @@ pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
         ib_send_cmd(&mut ib, 0, fb_base + emb_off);
         state.fence_seq += 1;
         let (ok, create_polls, next_dw) = submit_ib_job(
-            bar5, doorbell_bar, b, fb_base, state.ring_dw, &ib, state.fence_seq, &mut sink,
+            bar5, doorbell_bar, b, fb_base, state.ring_dw, &[], &ib, state.fence_seq, &mut sink,
         );
         state.ring_dw = next_dw;
         if !ok {
@@ -3156,7 +3196,7 @@ pub fn hw_decode_packet(avcc: &[u8], packet: &[u8]) -> Option<HwCandidate> {
     ib.push(1);
     state.fence_seq += 1;
     let (ok, decode_polls, next_dw) = submit_ib_job(
-        bar5, doorbell_bar, b, fb_base, state.ring_dw, &ib, state.fence_seq, &mut sink,
+        bar5, doorbell_bar, b, fb_base, state.ring_dw, &[], &ib, state.fence_seq, &mut sink,
     );
     state.ring_dw = next_dw;
     if !ok {

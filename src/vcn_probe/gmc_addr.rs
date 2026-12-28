@@ -64,8 +64,8 @@ pub fn gtt_pte(phys_page: u64) -> u64 {
     (phys_page & !0xfff) | 0x77 | (3u64 << 57)
 }
 
-/// MC_VM_MX_L1_TLB_CNTL exactly as mmhub_v1_7_init_tlb_regs
-/// leaves it (mmhub_1_7_sh_mask.h): ENABLE_L1_TLB bit 0,
+/// MC_VM_MX_L1_TLB_CNTL exactly as mmhub_v1_0_init_tlb_regs
+/// leaves it (mmhub_1_0_sh_mask.h): ENABLE_L1_TLB bit 0,
 /// SYSTEM_ACCESS_MODE bits 3-4 set to 3 (NOT_IN_SYS: addresses
 /// outside the system aperture go through the page table),
 /// SYSTEM_APERTURE_UNMAPPED_ACCESS bit 5 cleared,
@@ -84,8 +84,8 @@ pub fn l1_tlb_cntl_kernel(current: u32) -> u32 {
         | (1 << 13)
 }
 
-/// VM_L2_CNTL exactly as mmhub_v1_7_init_cache_regs leaves it
-/// (mmhub_1_7_sh_mask.h): ENABLE_L2_CACHE bit 0 and
+/// VM_L2_CNTL exactly as mmhub_v1_0_init_cache_regs leaves it
+/// (mmhub_1_0_sh_mask.h): ENABLE_L2_CACHE bit 0 and
 /// ENABLE_L2_FRAGMENT_PROCESSING bit 1 set,
 /// L2_PDE0_CACHE_TAG_GENERATION_MODE bit 8 and
 /// PDE_FAULT_CLASSIFICATION bit 18 cleared,
@@ -98,7 +98,7 @@ pub fn l2_cntl_kernel(current: u32) -> u32 {
         | (1 << 19)
 }
 
-/// VM_L2_CNTL3 exactly as mmhub_v1_7_init_cache_regs leaves it
+/// VM_L2_CNTL3 exactly as mmhub_v1_0_init_cache_regs leaves it
 /// for the non-translate-further case (this APU): the kernel
 /// starts from regVM_L2_CNTL3_DEFAULT 0x80100007, sets
 /// BANK_SELECT (bits 0-5) to 9 and L2_CACHE_BIGK_FRAGMENT_SIZE
@@ -109,7 +109,7 @@ pub fn l2_cntl3_kernel() -> u32 {
     (0x8010_0007 & !0x3f & !(0b11111 << 15)) | 9 | (6 << 15)
 }
 
-/// VM_L2_CNTL4 exactly as mmhub_v1_7_init_cache_regs leaves it
+/// VM_L2_CNTL4 exactly as mmhub_v1_0_init_cache_regs leaves it
 /// when XGMI is not connected to the CPU (this APU): start from
 /// regVM_L2_CNTL4_DEFAULT 0x000000c1 and clear
 /// VMC_TAP_PDE_REQUEST_PHYSICAL bit 6 and
@@ -120,18 +120,21 @@ pub fn l2_cntl4_kernel() -> u32 {
 }
 
 /// VM_L2_PROTECTION_FAULT_CNTL2 with the one field
-/// mmhub_v1_7_init_system_aperture_regs sets:
+/// mmhub_v1_0_init_system_aperture_regs sets:
 /// ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY bit 18
-/// (mmhub_1_7_sh_mask.h). All other bits are preserved.
+/// (mmhub_1_0_sh_mask.h). All other bits are preserved.
 pub fn fault_cntl2_kernel(current: u32) -> u32 {
     current | (1 << 18)
 }
 
-/// VM_CONTEXT0_CNTL with the mmhub_v1_7_enable_system_domain
-/// fields (mmhub_1_7_sh_mask.h): ENABLE_CONTEXT bit 0 set,
-/// PAGE_TABLE_DEPTH bits 1-2 and PAGE_TABLE_BLOCK_SIZE bits 3-6
-/// zero (vmid0 depth/block size are 0 for non-XGMI gmc_v9_0), and
-/// RETRY_PERMISSION_OR_INVALID_PAGE_FAULT bit 7 cleared. Firmware
+/// VM_CONTEXT0_CNTL with the mmhub_v1_0_enable_system_domain
+/// fields (mmhub_1_0_sh_mask.h; Cezanne takes the default
+/// mmhub_v1_0 funcs, v1_7 is MMHUB 9.4.2 only): ENABLE_CONTEXT
+/// bit 0 set, PAGE_TABLE_DEPTH bits 1-2 zero, and
+/// RETRY_PERMISSION_OR_INVALID_PAGE_FAULT bit 7 cleared. The
+/// kernel leaves PAGE_TABLE_BLOCK_SIZE bits 3-6 alone; firmware
+/// already has them zero for the single-level GART table, and
+/// clearing them keeps that state explicit. Firmware
 /// leaves the retry bit set (0x007ffe81 on this laptop); with it
 /// set, a permission/invalid-page fault is retried instead of
 /// completing, which matches the stage-5 GTT decode fence timing
@@ -144,7 +147,7 @@ pub fn ctx0_cntl_kernel(current: u32) -> u32 {
 
 /// VM_INVALIDATE_ENG17_REQ value for a VMID, as
 /// gmc_v9_0_get_invalidate_req builds it with the
-/// mmhub_1_7_sh_mask.h field positions: PER_VMID_INVALIDATE_REQ
+/// mmhub_1_0_sh_mask.h field positions: PER_VMID_INVALIDATE_REQ
 /// bits 0-15 (1 << vmid), FLUSH_TYPE bits 16-17 (0, legacy),
 /// INVALIDATE_L2_PTES bit 18, INVALIDATE_L2_PDE0 bit 19,
 /// INVALIDATE_L2_PDE1 bit 20, INVALIDATE_L2_PDE2 bit 21,
@@ -165,6 +168,68 @@ pub fn eng17_invalidate_req(vmid: u32) -> u32 {
 /// the decode engine later presents, instead of assuming VMID 0.
 pub fn eng17_invalidate_req_all() -> u32 {
     0xffff | (0b11111 << 18)
+}
+
+/// One VCN decode-ring register write, exactly as
+/// vcn_v2_0_dec_ring_emit_wreg emits it: GPCOM data0 = reg << 2,
+/// data1 = val, cmd = VCN_DEC_KMD_CMD | VCN_DEC_CMD_WRITE_REG << 1
+/// (amdgpu_vcn.h: KMD 0x80000000, WRITE_REG 4). Internal offsets:
+/// data0 0x504, data1 0x505, cmd 0x503.
+pub fn vcn_emit_wreg(reg: u32, val: u32) -> [u32; 6] {
+    [0x504, reg << 2, 0x505, val, 0x503, 0x8000_0000 | (4 << 1)]
+}
+
+/// One VCN decode-ring register wait, exactly as
+/// vcn_v2_0_dec_ring_emit_reg_wait emits it: data0 = reg << 2,
+/// data1 = val, gp_scratch8 (0x54a) = mask, cmd =
+/// VCN_DEC_KMD_CMD | VCN_DEC_CMD_REG_READ_COND_WAIT << 1
+/// (REG_READ_COND_WAIT is 6).
+pub fn vcn_emit_reg_wait(reg: u32, val: u32, mask: u32) -> [u32; 8] {
+    [
+        0x504,
+        reg << 2,
+        0x505,
+        val,
+        0x54a,
+        mask,
+        0x503,
+        0x8000_0000 | (6 << 1),
+    ]
+}
+
+/// The in-ring VM flush Linux emits before every VCN decode IB
+/// (amdgpu_ib_schedule -> amdgpu_vm_flush ->
+/// vcn_v2_0_dec_ring_emit_vm_flush -> gmc_v9_0_emit_flush_gpu_tlb,
+/// then the PT-base register wait). Cezanne uses the default
+/// mmhub_v1_0 funcs (gmc_v9_0_set_mmhub_funcs only picks v1_7 for
+/// MMHUB 9.4.2), and the MMHub invalidate semaphore form applies
+/// on MMHUB0. Sequence: acquire the engine semaphore by reg-wait
+/// (a read of 1 is the acquire), write PT base lo/hi, write the
+/// invalidate request and wait for its ack bit, release the
+/// semaphore, then wait for the PT base write to land. Register
+/// offsets are relative to the MMHub discovery base, in the same
+/// segment this probe already uses: semaphore block ends at ENG17
+/// 0x6e2, request block at 0x6f4, ack block at 0x706 (18 engines,
+/// eng_distance 1), PT base lo/hi at 0x72b/0x72c with
+/// ctx_addr_distance 2. The engine is the ring's vm_inv_eng in
+/// Linux (allocated per ring, never 17, which is reserved for
+/// GART MMIO flushes); this probe has one ring and uses engine 4,
+/// the first engine amdgpu_gmc_allocate_vm_inv_eng hands out.
+pub fn vcn_vm_flush_dwords(mmhub_base: u32, pt_base: u64, vmid: u32, eng: u32) -> [u32; 48] {
+    let sem = mmhub_base + 0x6d1 + eng;
+    let req = mmhub_base + 0x6e3 + eng;
+    let ack = mmhub_base + 0x6f5 + eng;
+    let pt_lo = mmhub_base + 0x72b + 2 * vmid;
+    let pt_hi = pt_lo + 1;
+    let mut out = [0u32; 48];
+    out[0..8].copy_from_slice(&vcn_emit_reg_wait(sem, 1, 1));
+    out[8..14].copy_from_slice(&vcn_emit_wreg(pt_lo, pt_base as u32));
+    out[14..20].copy_from_slice(&vcn_emit_wreg(pt_hi, (pt_base >> 32) as u32));
+    out[20..26].copy_from_slice(&vcn_emit_wreg(req, eng17_invalidate_req(vmid)));
+    out[26..34].copy_from_slice(&vcn_emit_reg_wait(ack, 1 << vmid, 1 << vmid));
+    out[34..40].copy_from_slice(&vcn_emit_wreg(sem, 0));
+    out[40..48].copy_from_slice(&vcn_emit_reg_wait(pt_lo, pt_base as u32, 0xffff_ffff));
+    out
 }
 
 /// Reassemble a 64-bit register or PTE value read back as two
@@ -341,6 +406,50 @@ mod tests {
         // LOG_REQUEST and CLEAR_PROTECTION_FAULT_STATUS_ADDR stay
         // clear, matching the single-VMID kernel request.
         assert_eq!(eng17_invalidate_req_all() & (0b11 << 23), 0);
+    }
+
+    #[test]
+    fn vcn_emit_wreg_and_reg_wait_match_kernel_packets() {
+        // vcn_v2_0_dec_ring_emit_wreg: data0=reg<<2, data1=val,
+        // cmd=KMD|WRITE_REG<<1.
+        assert_eq!(
+            vcn_emit_wreg(0x1234, 0xdead_beef),
+            [0x504, 0x48d0, 0x505, 0xdead_beef, 0x503, 0x8000_0008]
+        );
+        // vcn_v2_0_dec_ring_emit_reg_wait: gp_scratch8 carries the
+        // mask, cmd=KMD|REG_READ_COND_WAIT<<1.
+        assert_eq!(
+            vcn_emit_reg_wait(0x1234, 1, 1),
+            [0x504, 0x48d0, 0x505, 1, 0x54a, 1, 0x503, 0x8000_000c]
+        );
+    }
+
+    #[test]
+    fn vm_flush_sequence_matches_gmc_v9_0_emit_flush() {
+        // Synthetic MMHub base; the laptop PT base from the
+        // 2026-12-29 boot log, VMID 0, ring engine 4.
+        let d = vcn_vm_flush_dwords(0x6000, 0x0000_0004_4f60_0001, 0, 4);
+        // Semaphore acquire first: reg-wait sem (0x6000+0x6d5) == 1.
+        assert_eq!(d[0..8], vcn_emit_reg_wait(0x66d5, 1, 1));
+        // PT base lo/hi writes.
+        assert_eq!(d[8..14], vcn_emit_wreg(0x672b, 0x4f60_0001));
+        assert_eq!(d[14..20], vcn_emit_wreg(0x672c, 4));
+        // Invalidate request on engine 4, VMID 0 only.
+        assert_eq!(d[20..26], vcn_emit_wreg(0x66e7, 0x007c_0001));
+        // Ack wait for bit 0, semaphore release, PT-base wait.
+        assert_eq!(d[26..34], vcn_emit_reg_wait(0x66f9, 1, 1));
+        assert_eq!(d[34..40], vcn_emit_wreg(0x66d5, 0));
+        assert_eq!(
+            d[40..48],
+            vcn_emit_reg_wait(0x672b, 0x4f60_0001, 0xffff_ffff)
+        );
+        // Engine 17 offsets reproduce the MMIO flush registers the
+        // boot log already proved (sem 0x6e2, req 0x6f4, ack 0x706
+        // relative to the MMHub base).
+        let e17 = vcn_vm_flush_dwords(0, 1, 0, 17);
+        assert_eq!(e17[1], 0x6e2 << 2);
+        assert_eq!(e17[21], 0x6f4 << 2);
+        assert_eq!(e17[27], 0x706 << 2);
     }
 
     #[test]
