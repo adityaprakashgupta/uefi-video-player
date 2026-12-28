@@ -55,12 +55,23 @@ fn main() -> Status {
     // the pre-picker build. Setting a mode dropped this firmware to a
     // low-resolution letterboxed mode for picker and video alike.
     match run_on_large_stack() {
-        Ok(()) => Status::SUCCESS,
+        Ok(()) => {
+            // Hand the 8-12 GiB pool back before returning. Leaving
+            // it allocated as LOADER_DATA means the firmware boot
+            // manager resumes with almost no conventional memory
+            // and Esc from the picker froze instead of returning
+            // to the boot menu. No allocation may happen after
+            // this: the allocator falls back to the bootstrap
+            // region once the pool is released.
+            arena::release_pool();
+            Status::SUCCESS
+        }
         Err(_message) => {
             // No stdout writes anywhere: uefi::println! panics when the
             // console write fails, which is how playback ended in a
             // "Failed to write to stdout" panic. Errors go to the log.
             boot::stall(Duration::from_secs(10));
+            arena::release_pool();
             Status::ABORTED
         }
     }
@@ -356,6 +367,35 @@ fn run() -> Result<(), String> {
                 arena::set_permanent_mode(false);
             }
             None => {
+                // Esc: exit to firmware. Every AP must be out of
+                // this image's code before it returns, otherwise
+                // the firmware unloads/reuses the image while an
+                // AP still executes it and the machine freezes
+                // instead of showing the boot menu. Workers stop
+                // at the end of each play, but stop() only waited
+                // a bounded time, so drain again here and log the
+                // counts as evidence.
+                mp::clear_audio_pump();
+                mp::quiesce_jobs();
+                for _ in 0..1000 {
+                    if mp::rav1d_claimed_count() == 0
+                        && mp::active_jobs() == 0
+                        && mp::workers_exited() >= mp::workers_started()
+                    {
+                        break;
+                    }
+                    boot::stall(Duration::from_millis(10));
+                }
+                let _ = append_audio_log(
+                    files[0].source,
+                    &format!(
+                        "exit esc workers_started={} workers_exited={} rav1d_claimed={} active_jobs={} returning to firmware\n",
+                        mp::workers_started(),
+                        mp::workers_exited(),
+                        mp::rav1d_claimed_count(),
+                        mp::active_jobs()
+                    ),
+                );
                 return Ok(());
             }
         }
@@ -593,9 +633,27 @@ fn pick_file(files: &[VideoFile], selected: &mut usize, notice: Option<&str>, lo
             }
         }
     };
-    uefi::system::with_stdout(|stdout| {
-        let _ = stdout.enable_cursor(true);
-    });
+    if result.is_none() {
+        // Esc exit: restore the console the firmware boot manager
+        // expects. The picker set white-on-black, hid the cursor
+        // and cleared the framebuffer directly behind the text
+        // console's back; returning without a console clear left
+        // the firmware with a stale screen it never repainted,
+        // which looked like a freeze on the menu. Clear is only
+        // done here, never during the session: on this firmware
+        // it drops the GOP mode, which is fine on the way out.
+        let _ = append_audio_log(log_source, "picker esc, restoring console\n");
+        uefi::system::with_stdout(|stdout| {
+            let _ = stdout.set_color(Color::LightGray, Color::Black);
+            let _ = stdout.enable_cursor(true);
+            let _ = stdout.clear();
+        });
+        let _ = append_audio_log(log_source, "picker esc console restored\n");
+    } else {
+        uefi::system::with_stdout(|stdout| {
+            let _ = stdout.enable_cursor(true);
+        });
+    }
     result
 }
 
