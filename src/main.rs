@@ -322,9 +322,10 @@ fn run() -> Result<(), String> {
         // log because the probe used to buffer its entire log in a
         // String and append it only after returning.
         let _ = append_audio_log(first.source, "vcn-probe heartbeat main before-firmware-read\n");
-        let firmware = read_vcn_firmware(first.source);
+        let firmware = read_firmware_file(first.source, "GREEN_SARDINE_VCN.BIN");
+        let sdma_firmware = read_firmware_file(first.source, "GREEN_SARDINE_SDMA.BIN");
         let _ = append_audio_log(first.source, "vcn-probe heartbeat main firmware-read-done\n");
-        vcn_probe::probe_log(firmware.as_deref(), &mut |chunk| {
+        vcn_probe::probe_log(firmware.as_deref(), sdma_firmware.as_deref(), &mut |chunk| {
             let _ = append_audio_log(first.source, chunk);
         });
     }
@@ -860,7 +861,10 @@ fn append_audio_log(source: Handle, message: &str) -> Option<()> {
     log.flush().ok()
 }
 
-fn read_vcn_firmware(source: Handle) -> Option<Vec<u8>> {
+/// Read a user-supplied GPU firmware file from the boot volume
+/// root. Firmware blobs are never committed to the repo; the
+/// VCN and SDMA files live on the pendrive next to the videos.
+fn read_firmware_file(source: Handle, name: &str) -> Option<Vec<u8>> {
     let mut fs = unsafe {
         boot::open_protocol::<SimpleFileSystem>(
             OpenProtocolParams { handle: source, agent: boot::image_handle(), controller: None },
@@ -868,7 +872,11 @@ fn read_vcn_firmware(source: Handle) -> Option<Vec<u8>> {
         )
     }.ok()?;
     let mut root = fs.open_volume().ok()?;
-    let handle = root.open(cstr16!("GREEN_SARDINE_VCN.BIN"), FileMode::Read, FileAttribute::empty()).ok()?;
+    let handle = match name {
+        "GREEN_SARDINE_VCN.BIN" => root.open(cstr16!("GREEN_SARDINE_VCN.BIN"), FileMode::Read, FileAttribute::empty()).ok()?,
+        "GREEN_SARDINE_SDMA.BIN" => root.open(cstr16!("GREEN_SARDINE_SDMA.BIN"), FileMode::Read, FileAttribute::empty()).ok()?,
+        _ => return None,
+    };
     let FileType::Regular(mut file) = handle.into_type().ok()? else { return None };
     let size = file.get_boxed_info::<FileInfo>().ok()?.file_size() as usize;
     if size == 0 || size > 1024 * 1024 { return None; }

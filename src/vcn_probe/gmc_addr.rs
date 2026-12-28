@@ -455,6 +455,112 @@ pub fn page_walk_indices(addr: u64) -> (usize, usize, usize, usize) {
     )
 }
 
+/// SDMA packet builders (vega10_sdma_pkt_open.h, sdma_v4_0.c).
+/// Header: op in bits 7:0, sub-op in bits 15:8. Ops: NOP 0,
+/// COPY 1, WRITE 2, FENCE 5, TRAP 6. Sub-ops: COPY_LINEAR 0,
+/// WRITE_LINEAR 0.
+pub const SDMA_OP_NOP: u32 = 0;
+pub const SDMA_OP_COPY: u32 = 1;
+pub const SDMA_OP_WRITE: u32 = 2;
+pub const SDMA_OP_FENCE: u32 = 5;
+pub const SDMA_OP_TRAP: u32 = 6;
+
+/// COPY_LINEAR count field is 22 bits holding bytes - 1
+/// (SDMA_PKT_COPY_LINEAR_COUNT_count_mask 0x003fffff), so one
+/// packet copies at most 4 MiB.
+pub const SDMA_COPY_MAX_BYTES: u32 = 0x40_0000;
+
+/// sdma_v4_0_vm_copy_pte packet: header, bytes - 1, endian-swap
+/// parameter 0, source lo/hi, destination lo/hi. Addresses are
+/// GPU addresses: MC for VRAM, GART aperture VA for system RAM.
+pub fn sdma_copy_linear_packet(src: u64, dst: u64, bytes: u32) -> [u32; 7] {
+    debug_assert!(bytes >= 1 && bytes <= SDMA_COPY_MAX_BYTES);
+    [
+        SDMA_OP_COPY,
+        bytes - 1,
+        0,
+        src as u32,
+        (src >> 32) as u32,
+        dst as u32,
+        (dst >> 32) as u32,
+    ]
+}
+
+/// Ring-test WRITE_LINEAR packet (sdma_v4_0_ring_test_ib):
+/// header, address lo/hi, count - 1 dwords, then data. One
+/// dword here, padded with NOPs to the kernel's 8-dword IB.
+pub fn sdma_write_linear_packet(addr: u64, value: u32) -> [u32; 5] {
+    [
+        SDMA_OP_WRITE,
+        addr as u32,
+        (addr >> 32) as u32,
+        0,
+        value,
+    ]
+}
+
+/// sdma_v4_0_ring_emit_fence: FENCE header, address lo/hi,
+/// sequence low dword. The caller appends TRAP separately,
+/// like the kernel fence emit does.
+pub fn sdma_fence_packet(addr: u64, seq: u32) -> [u32; 4] {
+    [
+        SDMA_OP_FENCE,
+        addr as u32,
+        (addr >> 32) as u32,
+        seq,
+    ]
+}
+
+/// TRAP packet: header plus interrupt context 0.
+pub fn sdma_trap_packet() -> [u32; 2] {
+    [SDMA_OP_TRAP, 0]
+}
+
+/// Golden-register read-modify-write, matching
+/// amdgpu_device_program_register_sequence: bits outside the
+/// mask survive from the current value, the table value is
+/// ORed in unmasked (several SDMA golden entries carry value
+/// bits outside their mask, e.g. UTCL1_WATERMK).
+pub fn golden_rmw(current: u32, mask: u32, value: u32) -> u32 {
+    (current & !mask) | value
+}
+
+/// NBIO BIF_SDMA0_DOORBELL_RANGE value, same field layout the
+/// proven MMSCH0 range programming uses: OFFSET (doorbell
+/// dword index) at shift 2 mask 0x0ffc, SIZE at shift 16
+/// mask 0x001f_0000. Kernel: OFFSET = ring doorbell_index
+/// (0x1c0 for SDMA engine 0), SIZE = sdma_doorbell_range (4
+/// dwords on the Vega10/Renoir assignment).
+pub fn sdma_doorbell_range_value(current: u32, index_dw: u32, size_dw: u32) -> u32 {
+    (current & !0x001f_0ffc) | ((index_dw & 0x3ff) << 2) | ((size_dw & 0x1f) << 16)
+}
+
+/// SDMA0_GFX_DOORBELL_OFFSET value: OFFSET field shift 2,
+/// mask 0x0ffffffc, programmed with the doorbell dword index.
+pub fn sdma_gfx_doorbell_offset_value(current: u32, index_dw: u32) -> u32 {
+    (current & !0x0fff_fffc) | ((index_dw << 2) & 0x0fff_fffc)
+}
+
+/// SDMA0_GFX_RB_CNTL for a ring of `ring_bytes`: RB_SIZE field
+/// (shift 1, mask 0x7e) takes order_base_2(ring_bytes / 4),
+/// RPTR_WRITEBACK_ENABLE (bit 12) set, RB_ENABLE (bit 0) and
+/// RB_VMID (bits 27:24) left for the caller, swap bits clear
+/// on little-endian. Mirrors sdma_v4_0_gfx_resume.
+pub fn sdma_rb_cntl(current: u32, ring_bytes: u32) -> u32 {
+    let rb_size = (ring_bytes / 4).trailing_zeros();
+    let mut cntl = current & !0x7e;
+    cntl |= (rb_size << 1) & 0x7e;
+    cntl |= 1 << 12;
+    cntl
+}
+
+/// Ring write pointer as the hardware/doorbell sees it: byte
+/// offset, software dword pointer shifted left by 2
+/// (sdma_v4_0_ring_set_wptr).
+pub fn sdma_wptr_bytes(wptr_dw: u32) -> u32 {
+    wptr_dw << 2
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,5 +909,82 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn sdma_copy_packet_layout() {
+        // 1080p NV12 frame, VRAM MC source to GART VA target.
+        let pkt = sdma_copy_linear_packet(0xf41e_b000_00, 0x20_0000, 3_110_400);
+        assert_eq!(
+            pkt,
+            [1, 3_110_399, 0, 0x1eb0_0000, 0xf4, 0x20_0000, 0]
+        );
+        // Count field holds bytes - 1 in 22 bits: 4 MiB max.
+        assert_eq!(SDMA_COPY_MAX_BYTES - 1, 0x3f_ffff);
+        let canary = sdma_copy_linear_packet(0xf400_0000_00, 0x20_0000, 4096);
+        assert_eq!(canary[1], 4095);
+    }
+
+    #[test]
+    fn sdma_write_fence_trap_packets() {
+        assert_eq!(
+            sdma_write_linear_packet(0xf41e_a100_00, 0xdead_beef),
+            [2, 0x1ea1_0000, 0xf4, 0, 0xdead_beef]
+        );
+        assert_eq!(
+            sdma_fence_packet(0xf41e_a100_08, 0x5a5a),
+            [5, 0x1ea1_0008, 0xf4, 0x5a5a]
+        );
+        assert_eq!(sdma_trap_packet(), [6, 0]);
+    }
+
+    #[test]
+    fn golden_rmw_preserves_unmasked_bits() {
+        // CHICKEN_BITS golden entry for SDMA 4.1.2.
+        assert_eq!(
+            golden_rmw(0xffff_ffff, 0xfe93_1f07, 0x0283_1f07),
+            0x0283_1f07 | 0x016c_e0f8
+        );
+        assert_eq!(golden_rmw(0x1234_5678, 0xffff_ffff, 0x3f00_0100), 0x3f00_0100);
+        // Value bits outside the mask are still written, like the
+        // kernel sequence programmer: UTCL1_WATERMK golden entry.
+        assert_eq!(
+            golden_rmw(0, 0xfc00_0000, 0x03fb_e1fe),
+            0x03fb_e1fe
+        );
+        assert_eq!(
+            golden_rmw(0xffff_ffff, 0xfc00_0000, 0x03fb_e1fe),
+            0x03ff_ffff
+        );
+    }
+
+    #[test]
+    fn sdma_doorbell_range_fields() {
+        // Engine 0: dword index 0x1c0, range 4 dwords.
+        assert_eq!(sdma_doorbell_range_value(0, 0x1c0, 4), (0x1c0 << 2) | (4 << 16));
+        // Unrelated bits survive; stale OFFSET/SIZE do not.
+        let stale = 0x8000_0000 | (0x1f0 << 2) | (8 << 16);
+        assert_eq!(
+            sdma_doorbell_range_value(stale, 0x1c0, 4),
+            0x8000_0000 | (0x1c0 << 2) | (4 << 16)
+        );
+        assert_eq!(
+            sdma_gfx_doorbell_offset_value(0xffff_ffff, 0x1c0),
+            0xf000_0003 | (0x1c0 << 2)
+        );
+    }
+
+    #[test]
+    fn sdma_rb_cntl_ring_size_and_writeback() {
+        // 64 KiB ring: order_base_2(16384) = 14 at shift 1.
+        assert_eq!(sdma_rb_cntl(0, 64 * 1024), (14 << 1) | (1 << 12));
+        // RB_ENABLE and VMID bits from the current value survive
+        // for the caller to manage; stale RB_SIZE does not.
+        let current = 1 | (3 << 24) | (31 << 1);
+        assert_eq!(
+            sdma_rb_cntl(current, 64 * 1024),
+            1 | (3 << 24) | (14 << 1) | (1 << 12)
+        );
+        assert_eq!(sdma_wptr_bytes(16), 64);
     }
 }

@@ -25,7 +25,9 @@ use gmc_addr::{
     vm_pde, VM_PDE_CLEARED, VM_PTE_CLEARED,
     vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
     GC_MC_VM_FB_OFFSET, page_walk_indices, pat_entry, pat_msr_with_wc, pte_cache_index,
-    pte_set_wc,
+    pte_set_wc, golden_rmw, sdma_copy_linear_packet, sdma_doorbell_range_value,
+    sdma_fence_packet, sdma_gfx_doorbell_offset_value, sdma_rb_cntl, sdma_trap_packet,
+    sdma_write_linear_packet, sdma_wptr_bytes, SDMA_OP_NOP,
 };
 
 // Bootstrap register dword indices used by amdgpu's IP-discovery code.
@@ -60,6 +62,7 @@ const MP1_C2PMSG_90_RESP: u32 = 0x29a;
 const PPSMC_MSG_GET_SMU_VERSION: u32 = 0x2;
 const PPSMC_MSG_POWER_DOWN_VCN: u32 = 0xb; // VCN is power gated by default
 const PPSMC_MSG_POWER_UP_VCN: u32 = 0xc;
+const PPSMC_MSG_POWER_UP_SDMA: u32 = 0xe; // SDMA is power gated by default
 
 // VCN register offsets from base index 1 (vcn_2_0_0_offset.h; every
 // register below has BASE_IDX 1, so bases[1]=0x7e00 on this laptop,
@@ -195,7 +198,7 @@ fn gpu_name(device: u16) -> &'static str {
 /// Probe AMD display functions and return log text. This is deliberately
 /// independent of playback so one boot captures both GPUs before a file is
 /// selected, minimising restart cycles while the PoC is brought up.
-pub fn probe_log(fw: Option<&[u8]>, sink: &mut dyn FnMut(&str)) {
+pub fn probe_log(fw: Option<&[u8]>, sdma_fw: Option<&[u8]>, sink: &mut dyn FnMut(&str)) {
     sink("vcn-probe heartbeat start entry=before-picker\n");
     let mut log = String::from("vcn-probe start mode=stage4-vcn-start-ring-smoke\n");
     let mut found = 0u32;
@@ -342,14 +345,26 @@ pub fn probe_log(fw: Option<&[u8]>, sink: &mut dyn FnMut(&str)) {
                         sink("vcn-probe heartbeat stage2 start\n");
                         sink(&stage2_log(bar5, &blocks));
                         sink("vcn-probe heartbeat stage3 start\n");
-                        let (s3, s4args) = stage3_log(bar5, &blocks, fw);
+                        let (s3, s4args) = stage3_log(bar5, &blocks, fw, sdma_fw);
                         sink(&s3);
-                        if let Some((fb, fw_len, fw_mc)) = s4args {
+                        if let Some((fb, fw_len, fw_mc, psp_wptr, psp_fence, sdma_loaded)) = s4args {
                             sink("vcn-probe heartbeat wc-proof start\n");
                             wc_bar0_proof_log(bar5, bar0, sink);
                             sink("vcn-probe heartbeat stage4 start\n");
-                            stage4_log(bar5, bar_address(bars[2], bars[3]), &blocks, fb, fw_len, fw_mc, sink);
+                            stage4_log(bar5, bar_address(bars[2], bars[3]), &blocks, fb, fw_len, fw_mc, psp_wptr, psp_fence, sink);
                             sink("vcn-probe heartbeat stage4 returned\n");
+                            // SDMA staged proof runs after VCN stage
+                            // 4/5 so the GTT aperture and doorbell
+                            // aperture are already programmed, and
+                            // playback stays on the CPU path whatever
+                            // the outcome here.
+                            if sdma_loaded {
+                                sink("vcn-probe heartbeat sdma-proof start\n");
+                                sdma_proof_log(bar5, bar_address(bars[2], bars[3]), &blocks, fb, sink);
+                                sink("vcn-probe heartbeat sdma-proof returned\n");
+                            } else {
+                                sink("sdma-proof skipped reason=firmware-not-loaded file=GREEN_SARDINE_SDMA.BIN\n");
+                            }
                         } else {
                             sink("vcn-probe heartbeat stage4 skipped\n");
                         }
@@ -636,6 +651,9 @@ const PSP_RING_SIZE: u32 = 0x1000;
 const PSP_CMD_OFF: u64 = VRAM_STAGE3_OFF + 0x1_0000;
 const PSP_FENCE_OFF: u64 = VRAM_STAGE3_OFF + 0x1_1000;
 const VCN_FW_OFF: u64 = VRAM_STAGE3_OFF + 0x2_0000;
+// SDMA firmware staging between the VCN payload (under 512 KiB)
+// and the PSP TMR at +1 MiB.
+const SDMA_FW_OFF: u64 = VRAM_STAGE3_OFF + 0x8_0000;
 const PSP_TMR_OFF: u64 = VRAM_STAGE3_OFF + 0x10_0000;
 const PSP_TMR_SIZE: u32 = 0x40_0000;
 const MP0_C2PMSG_64: u32 = 0x80;
@@ -719,7 +737,12 @@ fn wait_bit31(bar5: u64, reg: u32) -> (bool, u32, u32) {
     }
 }
 
-fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> (String, Option<(u64, u32, u64)>) {
+fn stage3_log(
+    bar5: u64,
+    blocks: &[IpBlock],
+    fw: Option<&[u8]>,
+    sdma_fw: Option<&[u8]>,
+) -> (String, Option<(u64, u32, u64, u32, u32, bool)>) {
     let mut log = String::new();
     let (Some(mp0), Some(mmhub)) = (find_block(blocks, HW_ID_MP0), find_block(blocks, HW_ID_MMHUB))
     else {
@@ -751,6 +774,23 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> (String, Opti
         vram_write_bytes(bar5, VCN_FW_OFF, fw);
         let check = vram_read32(bar5, VCN_FW_OFF);
         log.push_str(&format!("vcn-probe stage3 fw_copied first_word={check:#010x}\n"));
+    }
+    // Same common firmware header derivation as the VCN payload:
+    // ucode size at +20, ucode array offset at +24.
+    let sdma_payload: Option<&[u8]> = sdma_fw.and_then(|f| {
+        if f.len() < 32 { return None; }
+        let off = rd32(f, 24) as usize;
+        let size = rd32(f, 20) as usize;
+        if size > 0x8_0000 { return None; }
+        f.get(off..off + size)
+    });
+    if let Some(fw) = sdma_payload {
+        vram_write_bytes(bar5, SDMA_FW_OFF, fw);
+        let check = vram_read32(bar5, SDMA_FW_OFF);
+        log.push_str(&format!(
+            "sdma-proof stage3 fw_copied bytes={} first_word={check:#010x}\n",
+            fw.len()
+        ));
     }
     // Ring create (KM=2).
     let ring_mc = fb_base + PSP_RING_OFF;
@@ -827,7 +867,28 @@ fn stage3_log(bar5: u64, blocks: &[IpBlock], fw: Option<&[u8]>) -> (String, Opti
         // Kernel mc_resume uses resp.fw_addr (ucode tmr_mc_addr), not
         // the TMR base: PSP places VCN fw at an offset inside the TMR.
         log.push_str(&format!("vcn-probe stage3 firmware_loaded=1 tmr_fw_mc={tmr_fw_mc:#x} next=gmc-mmhub+vcn-start+ring-smoke\n"));
-        return (log, Some((fb_base, fw.len() as u32, tmr_fw_mc)));
+        // SDMA firmware into the same TMR with a second LOAD_IP_FW,
+        // exactly like the kernel loop over ucodes after one
+        // SETUP_TMR. GFX_FW_TYPE_SDMA0 = 9 (psp_gfx_if.h). Failure
+        // here never blocks the proven VCN path; it only skips the
+        // SDMA proof. The PSP ring wptr/fence state is returned so
+        // stage 4's DPG submit continues the ring correctly.
+        let mut sdma_loaded = false;
+        if let Some(sfw) = sdma_payload {
+            let sfw_mc = fb_base + SDMA_FW_OFF;
+            let (ok, sdma_tmr_mc) = submit(&mut log, "load_ip_fw_sdma0", 6, &[sfw_mc as u32, (sfw_mc >> 32) as u32, sfw.len() as u32, 9]);
+            let tmr_lo = fb_base + PSP_TMR_OFF;
+            let tmr_hi = tmr_lo + PSP_TMR_SIZE as u64;
+            sdma_loaded = ok && sdma_tmr_mc >= tmr_lo && sdma_tmr_mc < tmr_hi;
+            log.push_str(&format!(
+                "sdma-proof stage3 firmware_loaded={} tmr_fw_mc={sdma_tmr_mc:#x} in_tmr={}\n",
+                sdma_loaded as u32,
+                sdma_tmr_mc >= tmr_lo && sdma_tmr_mc < tmr_hi
+            ));
+        } else {
+            log.push_str("sdma-proof stage3 firmware_missing=1 file=GREEN_SARDINE_SDMA.BIN\n");
+        }
+        return (log, Some((fb_base, fw.len() as u32, tmr_fw_mc, wptr, fence_val, sdma_loaded)));
     } else {
         log.push_str("vcn-probe stage3 firmware_missing=1 file=GREEN_SARDINE_VCN.BIN\n");
     }
@@ -1432,7 +1493,7 @@ fn setup_gtt(
     }
 }
 
-fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u64, sink: &mut dyn FnMut(&str)) {
+fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw_len: u32, fw_mc: u64, psp_wptr: u32, psp_fence: u32, sink: &mut dyn FnMut(&str)) {
     macro_rules! log_line {
         ($($arg:tt)*) => { sink(&format!($($arg)*)) };
     }
@@ -1495,23 +1556,26 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
         vram_write32(bar5, table_off + (i as u64)*8, internal>>2);
         vram_write32(bar5, table_off + (i as u64)*8 + 4, *val);
     }
-    // PSP submit LOAD_IP_FW type49, continuing ring wptr=32 fence=3.
+    // PSP submit LOAD_IP_FW type49, continuing the stage-3 ring
+    // state (wptr/fence advance by one frame when the SDMA
+    // firmware load also went through this ring).
     for off in (PSP_CMD_OFF..PSP_CMD_OFF+1024).step_by(4) { vram_write32(bar5, off, 0); }
     vram_write32(bar5, PSP_CMD_OFF+8, 6);
     let table_mc = fb_base + table_off;
     for (i,f) in [table_mc as u32,(table_mc>>32) as u32,(entries.len()*8) as u32,49].iter().enumerate() {
         vram_write32(bar5, PSP_CMD_OFF+28+(i as u64)*4, *f);
     }
-    let frame = PSP_RING_OFF + 32*4;
+    let dpg_fence = psp_fence + 1;
+    let frame = PSP_RING_OFF + (psp_wptr as u64)*4;
     for off in (frame..frame+64).step_by(4) { vram_write32(bar5, off, 0); }
     let cmd_mc = fb_base + PSP_CMD_OFF; let fence_mc2 = fb_base + PSP_FENCE_OFF;
     vram_write32(bar5, frame, cmd_mc as u32); vram_write32(bar5, frame+4,(cmd_mc>>32) as u32);
     vram_write32(bar5, frame+12, fence_mc2 as u32); vram_write32(bar5, frame+16,(fence_mc2>>32) as u32);
-    vram_write32(bar5, frame+20, 3);
+    vram_write32(bar5, frame+20, dpg_fence);
     let mp0 = find_block(blocks, HW_ID_MP0).map(|x| x.bases[0]).unwrap_or(0x16000);
-    mmio_write32(bar5, mp0 + MP0_C2PMSG_67, 48);
+    mmio_write32(bar5, mp0 + MP0_C2PMSG_67, psp_wptr + 16);
     let mut p=0u32; let mut got=0;
-    while p<200_000 { got=vram_read32(bar5, PSP_FENCE_OFF); if got==3 {break;} p+=1; core::hint::spin_loop(); }
+    while p<200_000 { got=vram_read32(bar5, PSP_FENCE_OFF); if got==dpg_fence {break;} p+=1; core::hint::spin_loop(); }
     log_line!("vcn-probe stage4 dpg_sram fence={got} polls={p} resp_status={:#x} entries={} power_status={:#010x} status={:#010x} scratch9={:#010x}\n", vram_read32(bar5, PSP_CMD_OFF+864), entries.len(), r(0x0004), r(0x026f), r(0x001d));
     log_line!("vcn-probe stage4 mc_resume fw_mc={fw_mc:#x} fw_size={:#x} ctx_mc={ctx_mc:#x} shared_mc={shared_mc:#x} addr_config={:#010x}\n", (fw_len+4+0xfff)&!0xfff, r(0x004a));
     sink("vcn-probe heartbeat stage4 ring-setup start\n");
@@ -1662,6 +1726,338 @@ fn stage4_log(bar5: u64, doorbell_bar: u64, blocks: &[IpBlock], fb_base: u64, fw
     w(0x0004, r(0x0004) & !4);
     let (resp, _, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_DOWN_VCN, 0);
     log_line!("vcn-probe stage4 powerdown resp={resp:#x} polls={polls} next=h264-ib-decode-hash\n");
+}
+
+// ---- SDMA staged proof: firmware, ring, copy, RAM canary, frame ----
+// Fast frame readback candidate: VCN keeps decoding into VRAM
+// (like Mesa), SDMA copies the frame to system RAM. Each stage
+// must pass before the next runs; any failure logs evidence and
+// returns to the picker with playback still on the CPU path.
+// Register offsets are sdma0_4_0_offset.h dword indices relative
+// to SDMA0 discovery base 0; sequence follows sdma_v4_0.c
+// (hw_init power-up, golden registers for IP 4.1.2, gfx_resume,
+// doorbell submit). Buffers sit in free VRAM between the stage-5
+// area (ends 489.25 MiB) and the VM page tables at 496 MiB.
+const SDMA_RING_OFF: u64 = 490 << 20;
+const SDMA_RING_SIZE: u32 = 0x1_0000;
+const SDMA_WB_OFF: u64 = SDMA_RING_OFF + 0x1_0000;
+const SDMA_SRC_OFF: u64 = 491 << 20;
+const SDMA_DST_OFF: u64 = 492 << 20;
+const SDMA_FRAME_BYTES: usize = 1920 * 1080 * 3 / 2;
+
+fn sdma_proof_log(
+    bar5: u64,
+    doorbell_bar: u64,
+    blocks: &[IpBlock],
+    fb_base: u64,
+    sink: &mut dyn FnMut(&str),
+) {
+    macro_rules! log_line {
+        ($($arg:tt)*) => { sink(&format!($($arg)*)) };
+    }
+    let (Some(sdma), Some(mp1)) = (find_block(blocks, HW_ID_SDMA0), find_block(blocks, HW_ID_MP1))
+    else {
+        sink("sdma-proof skipped reason=sdma0-or-mp1-missing\n");
+        return;
+    };
+    let b = sdma.bases[0];
+    let r = |off: u32| mmio_read32(bar5, b + off);
+    let w = |off: u32, v: u32| mmio_write32(bar5, b + off, v);
+    log_line!(
+        "sdma-proof start version={}.{}.{} base={b:#x} doorbell_bar={doorbell_bar:#x}\n",
+        sdma.major, sdma.minor, sdma.revision
+    );
+    if sdma.major != 4 {
+        sink("sdma-proof aborted reason=unexpected-sdma-major\n");
+        return;
+    }
+    // Stage A2: SMU power-up (kernel hw_init ungates SDMA before
+    // golden registers and ring start; PSP firmware load already
+    // happened in stage 3).
+    sink("sdma-proof heartbeat powerup start\n");
+    let (resp, arg, polls) = smu_send(bar5, mp1.bases[0], PPSMC_MSG_POWER_UP_SDMA, 0);
+    log_line!(
+        "sdma-proof powerup resp={resp:#x} arg={arg:#x} polls={polls} status={:#010x} cntl={:#010x} f32_cntl={:#010x}\n",
+        r(0x0025), r(0x001c), r(0x002a)
+    );
+    if resp != 1 {
+        sink("sdma-proof aborted stage=powerup\n");
+        return;
+    }
+    // Golden registers for IP 4.1.2 (golden_settings_sdma_4_3),
+    // GFX-ring entries only: the two RLC WPTR-poll entries are
+    // for RLC rings this proof never starts.
+    sink("sdma-proof heartbeat golden start\n");
+    let golden: [(u32, u32, u32, &str); 8] = [
+        (0x001d, 0xfe93_1f07, 0x0283_1f07, "chicken_bits"),
+        (0x001b, 0xffff_ffff, 0x3f00_0100, "clk_ctrl"),
+        (0x001e, 0x0018_773f, 0x0000_0002, "gb_addr_config"),
+        (0x001f, 0x0018_773f, 0x0000_0002, "gb_addr_config_read"),
+        (0x0087, 0xffff_fff7, 0x0040_3000, "gfx_rb_wptr_poll_cntl"),
+        (0x001a, 0x003f_ff07, 0x4000_0051, "power_cntl"),
+        (0x0048, 0x0000_03ff, 0x0000_03e0, "utcl1_page"),
+        (0x003d, 0xfc00_0000, 0x03fb_e1fe, "utcl1_watermk"),
+    ];
+    for (off, mask, value, name) in golden {
+        let before = r(off);
+        w(off, golden_rmw(before, mask, value));
+        log_line!(
+            "sdma-proof golden {name} before={before:#010x} after={:#010x}\n",
+            r(off)
+        );
+    }
+    // Zero ring and writeback page.
+    sink("sdma-proof heartbeat zero-buffers start\n");
+    vram_zero_block(bar5, SDMA_RING_OFF, SDMA_RING_SIZE as u64);
+    vram_zero_block(bar5, SDMA_WB_OFF, 0x1000);
+    let ring_mc = fb_base + SDMA_RING_OFF;
+    let wb_mc = fb_base + SDMA_WB_OFF;
+    let fence_off = SDMA_WB_OFF + 16;
+    let fence_mc = fb_base + fence_off;
+    let target_off = SDMA_WB_OFF + 24;
+    let target_mc = fb_base + target_off;
+    // gfx_resume, kernel order, heartbeat before the risky steps.
+    sink("sdma-proof heartbeat gfx-resume start\n");
+    w(0x0021, 0); // SEM_WAIT_FAIL_TIMER_CNTL
+    let rb_cntl = sdma_rb_cntl(r(0x0080), SDMA_RING_SIZE) & !1;
+    w(0x0080, rb_cntl);
+    w(0x0083, 0); w(0x0084, 0); // RB_RPTR/HI
+    w(0x0085, 0); w(0x0086, 0); // RB_WPTR/HI
+    w(0x0088, (wb_mc >> 32) as u32); // RB_RPTR_ADDR_HI
+    w(0x0089, (wb_mc as u32) & 0xffff_fffc); // RB_RPTR_ADDR_LO
+    w(0x0081, (ring_mc >> 8) as u32); // RB_BASE
+    w(0x0082, (ring_mc >> 40) as u32); // RB_BASE_HI
+    w(0x00b5, 1); // GFX_MINOR_PTR_UPDATE before WPTR reset
+    w(0x0085, 0); w(0x0086, 0);
+    // Doorbell: engine 0 qword index 0xe0, dword index 0x1c0.
+    const SDMA_DB_INDEX: u32 = 0x1c0;
+    let doorbell = r(0x0092);
+    w(0x0092, doorbell | (1 << 28)); // GFX_DOORBELL.ENABLE
+    let db_off_before = r(0x00ab);
+    w(0x00ab, sdma_gfx_doorbell_offset_value(db_off_before, SDMA_DB_INDEX));
+    // NBIO BIF_SDMA0_DOORBELL_RANGE: base_idx 2 + 0x1d0, SIZE is
+    // the per-engine doorbell range in dwords (4 on this
+    // assignment). Doorbell aperture was enabled in stage 4.
+    let nbif = find_block(blocks, 108).map(|x| x.bases[2]).unwrap_or(0xd20);
+    let range_reg = nbif + 0x01d0;
+    let range_before = mmio_read32(bar5, range_reg);
+    mmio_write32(bar5, range_reg, sdma_doorbell_range_value(range_before, SDMA_DB_INDEX, 4));
+    let aper = mmio_read32(bar5, nbif + 0x00c0);
+    log_line!(
+        "sdma-proof doorbell index={SDMA_DB_INDEX:#x} gfx_doorbell={:#010x} offset_before={db_off_before:#010x} offset_after={:#010x} nbio_range_before={range_before:#010x} nbio_range_after={:#010x} aper={aper:#010x}\n",
+        r(0x0092), r(0x00ab), mmio_read32(bar5, range_reg)
+    );
+    w(0x00b5, 0); // GFX_MINOR_PTR_UPDATE off
+    let cntl = r(0x001c);
+    w(0x001c, cntl | (1 << 1)); // CNTL.UTC_L1_ENABLE
+    let f32 = r(0x002a);
+    w(0x002a, f32 & !1); // F32_CNTL.HALT clear: unhalt
+    // WPTR shadow polling address (F32_POLL stays off on bare
+    // metal; golden value already has it clear). ADDR_LO takes
+    // the address shifted right by 2 per the register spec.
+    let wptr_shadow_mc = wb_mc + 8;
+    w(0x00b3, (wptr_shadow_mc as u32) >> 2);
+    w(0x00b2, (wptr_shadow_mc >> 32) as u32);
+    let poll_cntl = r(0x0087);
+    w(0x0087, poll_cntl & !(1 << 2)); // F32_POLL_ENABLE = 0
+    w(0x0080, rb_cntl | 1); // RB_ENABLE
+    let ib_cntl = r(0x008a);
+    w(0x008a, ib_cntl | 1); // IB_ENABLE
+    // Context switching enable, as sdma_v4_0_start does.
+    let cntl = r(0x001c);
+    w(0x001c, cntl | (1 << 0x12)); // CNTL.AUTO_CTXSW_ENABLE
+    log_line!(
+        "sdma-proof ring-ready status={:#010x} cntl={:#010x} f32_cntl={:#010x} rb_cntl={:#010x} ib_cntl={:#010x} rptr={} wptr={}\n",
+        r(0x0025), r(0x001c), r(0x002a), r(0x0080), r(0x008a), r(0x0083), r(0x0085)
+    );
+
+    // Submit helper: append packets to the ring, pad with NOPs
+    // to an 8-dword boundary, publish the wptr shadow, ring the
+    // doorbell, and poll the fence. If the doorbell path times
+    // out, retry the same job through the WPTR register (the
+    // kernel non-doorbell path) so the log distinguishes
+    // doorbell routing from a dead engine.
+    let mut wptr_dw = 0u32;
+    let mut submit = |packets: &[u32], fence_seq: u32| -> (bool, u32, &'static str) {
+        for (i, pkt) in packets.iter().enumerate() {
+            vram_write32(bar5, SDMA_RING_OFF + ((wptr_dw as u64) + i as u64) * 4, *pkt);
+        }
+        let mut total = packets.len() as u32;
+        while (wptr_dw + total) % 8 != 0 {
+            vram_write32(bar5, SDMA_RING_OFF + ((wptr_dw + total) as u64) * 4, SDMA_OP_NOP);
+            total += 1;
+        }
+        wptr_dw += total;
+        vram_write32(bar5, SDMA_WB_OFF + 8, wptr_dw);
+        if doorbell_bar != 0 {
+            // SAFETY: BAR2 doorbell aperture, SDMA engine 0 dword
+            // index 0x1c0, 64-bit wptr-in-bytes value.
+            unsafe {
+                core::ptr::write_volatile(
+                    (doorbell_bar + (SDMA_DB_INDEX as u64) * 4) as *mut u64,
+                    sdma_wptr_bytes(wptr_dw) as u64,
+                )
+            }
+        }
+        let mut polls = 0u32;
+        while polls < 200_000 {
+            if vram_read32(bar5, fence_off) == fence_seq {
+                return (true, polls, "doorbell");
+            }
+            polls += 1;
+            core::hint::spin_loop();
+        }
+        w(0x0085, sdma_wptr_bytes(wptr_dw));
+        w(0x0086, 0);
+        let mut polls2 = 0u32;
+        while polls2 < 200_000 {
+            if vram_read32(bar5, fence_off) == fence_seq {
+                return (true, polls + polls2, "wptr-reg");
+            }
+            polls2 += 1;
+            core::hint::spin_loop();
+        }
+        (false, polls + polls2, "timeout")
+    };
+
+    // Stage B: ring test write + fence, kernel ring-test shape.
+    sink("sdma-proof heartbeat stage-b-write start\n");
+    let mut job: Vec<u32> = Vec::new();
+    job.extend_from_slice(&sdma_write_linear_packet(target_mc, 0xdead_beef));
+    job.extend_from_slice(&[SDMA_OP_NOP, SDMA_OP_NOP, SDMA_OP_NOP]);
+    job.extend_from_slice(&sdma_fence_packet(fence_mc, 1));
+    job.extend_from_slice(&sdma_trap_packet());
+    let (ok, polls, path) = submit(&job, 1);
+    let written = vram_read32(bar5, target_off);
+    log_line!(
+        "sdma-proof stage-b fence_ok={ok} polls={polls} path={path} written={written:#010x} status={:#010x} rptr={} wptr={} rptr_wb={}\n",
+        r(0x0025), r(0x0083), r(0x0085), vram_read32(bar5, SDMA_WB_OFF)
+    );
+    if !ok || written != 0xdead_beef {
+        sink("sdma-proof aborted stage=b-ring-test\n");
+        return;
+    }
+
+    // Deterministic pattern for the copy stages.
+    let make_pattern = |bytes: usize| -> Vec<u8> {
+        let mut pat = alloc::vec![0u8; bytes];
+        for (i, chunk) in pat.chunks_mut(4).enumerate() {
+            let v = (i as u32).wrapping_mul(0x9e37_79b1) ^ 0x5a5a_5a5a;
+            chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
+        }
+        pat
+    };
+
+    // Stage C: VRAM to VRAM copy, 1 MiB, hash verified.
+    sink("sdma-proof heartbeat stage-c-vram-copy start\n");
+    let pat1m = make_pattern(1 << 20);
+    let expected1m = fnv1a(&pat1m, 0xcbf2_9ce4_8422_2325);
+    vram_write_bytes(bar5, SDMA_SRC_OFF, &pat1m);
+    vram_zero_block(bar5, SDMA_DST_OFF, 1 << 20);
+    let mut job: Vec<u32> = Vec::new();
+    job.extend_from_slice(&sdma_copy_linear_packet(
+        fb_base + SDMA_SRC_OFF,
+        fb_base + SDMA_DST_OFF,
+        1 << 20,
+    ));
+    job.extend_from_slice(&sdma_fence_packet(fence_mc, 2));
+    job.extend_from_slice(&sdma_trap_packet());
+    let (ok, polls, path) = submit(&job, 2);
+    let mut back = alloc::vec![0u8; 1 << 20];
+    vram_read_row(bar5, SDMA_DST_OFF, &mut back);
+    let got1m = fnv1a(&back, 0xcbf2_9ce4_8422_2325);
+    log_line!(
+        "sdma-proof stage-c fence_ok={ok} polls={polls} path={path} hash_match={} expected={expected1m:#018x} got={got1m:#018x} status={:#010x}\n",
+        got1m == expected1m, r(0x0025)
+    );
+    if !ok || got1m != expected1m {
+        sink("sdma-proof aborted stage=c-vram-copy\n");
+        return;
+    }
+
+    // Stage D: 4 KiB canary into system RAM through the GART
+    // aperture VA stage 4 mapped (VMID0 single-level table).
+    sink("sdma-proof heartbeat stage-d-ram-canary start\n");
+    if !gtt_present() {
+        sink("sdma-proof aborted stage=d-ram-canary reason=gtt-missing\n");
+        return;
+    }
+    let mut job: Vec<u32> = Vec::new();
+    job.extend_from_slice(&sdma_copy_linear_packet(
+        fb_base + SDMA_SRC_OFF,
+        GTT_TARGET_VA,
+        4096,
+    ));
+    job.extend_from_slice(&sdma_fence_packet(fence_mc, 3));
+    job.extend_from_slice(&sdma_trap_packet());
+    let (ok, polls, path) = submit(&job, 3);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let canary_ok = gtt_target_slice(4096)
+        .map(|s| s == &pat1m[..4096])
+        .unwrap_or(false);
+    let first = gtt_target_slice(4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .unwrap_or(0);
+    log_line!(
+        "sdma-proof stage-d fence_ok={ok} polls={polls} path={path} canary_match={canary_ok} first_dword={first:#010x} status={:#010x}\n",
+        r(0x0025)
+    );
+    if !ok || !canary_ok {
+        sink("sdma-proof aborted stage=d-ram-canary\n");
+        return;
+    }
+
+    // Stage E: full 1080p NV12 frame size, VRAM to system RAM,
+    // timed over repeated copies and hash verified. Playback
+    // integration is gated on this in a later change; nothing
+    // here touches the CPU playback path.
+    sink("sdma-proof heartbeat stage-e-frame-copy start\n");
+    let frame_pat = make_pattern(SDMA_FRAME_BYTES);
+    let expected_frame = fnv1a(&frame_pat, 0xcbf2_9ce4_8422_2325);
+    vram_write_bytes(bar5, SDMA_SRC_OFF, &frame_pat);
+    // TSC calibration against a 100 ms UEFI stall, same method
+    // as the WC proof.
+    let t0 = rdtsc();
+    uefi::boot::stall(core::time::Duration::from_millis(100));
+    let ticks_per_second = rdtsc().saturating_sub(t0).saturating_mul(10).max(1);
+    let mut times_us = [0u64; 5];
+    let mut seq = 4u32;
+    for slot in times_us.iter_mut() {
+        let mut job: Vec<u32> = Vec::new();
+        job.extend_from_slice(&sdma_copy_linear_packet(
+            fb_base + SDMA_SRC_OFF,
+            GTT_TARGET_VA,
+            SDMA_FRAME_BYTES as u32,
+        ));
+        job.extend_from_slice(&sdma_fence_packet(fence_mc, seq));
+        job.extend_from_slice(&sdma_trap_packet());
+        let start = rdtsc();
+        let (ok, polls, path) = submit(&job, seq);
+        let ticks = rdtsc().saturating_sub(start);
+        *slot = ticks.saturating_mul(1_000_000) / ticks_per_second;
+        log_line!(
+            "sdma-proof stage-e run seq={seq} fence_ok={ok} polls={polls} path={path} us={}\n",
+            *slot
+        );
+        if !ok {
+            sink("sdma-proof aborted stage=e-frame-copy\n");
+            return;
+        }
+        seq += 1;
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let frame_hash = gtt_target_slice(SDMA_FRAME_BYTES)
+        .map(|s| fnv1a(s, 0xcbf2_9ce4_8422_2325))
+        .unwrap_or(0);
+    let mut sorted = times_us;
+    sorted.sort_unstable();
+    log_line!(
+        "sdma-proof stage-e bytes={} hash_match={} expected={expected_frame:#018x} got={frame_hash:#018x} min_us={} median_us={} max_us={} status={:#010x}\n",
+        SDMA_FRAME_BYTES,
+        frame_hash == expected_frame,
+        sorted[0], sorted[2], sorted[4], r(0x0025)
+    );
+    sink("sdma-proof done playback=cpu-unchanged\n");
 }
 
 // ---- Stage 5: one H.264 frame through the VCN decode ring ----
