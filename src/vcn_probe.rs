@@ -24,7 +24,8 @@ use gmc_addr::{
     l2_cntl4_kernel, l2_cntl_kernel, select_vram_base_offset, vcn_vm_flush_dwords, vm_leaf_pte_offset,
     vm_pde, VM_PDE_CLEARED, VM_PTE_CLEARED,
     vram_mc2pa, FB_LOCATION_MASK, GC_MC_VM_FB_LOCATION_BASE, GC_MC_VM_FB_LOCATION_TOP,
-    GC_MC_VM_FB_OFFSET,
+    GC_MC_VM_FB_OFFSET, page_walk_indices, pat_entry, pat_msr_with_wc, pte_cache_index,
+    pte_set_wc,
 };
 
 // Bootstrap register dword indices used by amdgpu's IP-discovery code.
@@ -344,6 +345,8 @@ pub fn probe_log(fw: Option<&[u8]>, sink: &mut dyn FnMut(&str)) {
                         let (s3, s4args) = stage3_log(bar5, &blocks, fw);
                         sink(&s3);
                         if let Some((fb, fw_len, fw_mc)) = s4args {
+                            sink("vcn-probe heartbeat wc-proof start\n");
+                            wc_bar0_proof_log(bar5, bar0, sink);
                             sink("vcn-probe heartbeat stage4 start\n");
                             stage4_log(bar5, bar_address(bars[2], bars[3]), &blocks, fb, fw_len, fw_mc, sink);
                             sink("vcn-probe heartbeat stage4 returned\n");
@@ -1843,6 +1846,256 @@ fn submit_ib_job(
     submit_ring_job(bar5, doorbell_bar, b, fb_base, ring_dw, &ring_payload, fence_val, fence_addr, sink)
 }
 
+// ---- BAR0 write-combining readback timing proof ----
+// Linux maps the visible VRAM aperture write-combining
+// (amdgpu_device.c ioremap_wc) and programs PAT entry 1 to WC
+// (arch/x86/mm/pat.c pat_init). UEFI leaves the aperture
+// uncacheable: a 1080p frame readback through BAR0 measured
+// ~500 ms/frame on this laptop (2026-12-29), collapsing
+// playback to ~2 FPS when it was enabled unproven. The GTT
+// system-RAM decode target has now hung the firmware on every
+// kernel-shaped variant tried, and Mesa/Linux never allocate
+// a decode target in GTT (si_vid_join_surfaces joins surfaces
+// into a VRAM-domain BO), so the remaining fast path is the
+// proven VRAM decode plus a WC aperture readback. This proof
+// runs before stage 5, touches only a 4 MiB window at VRAM
+// offset 240 MiB (inside the 256 MiB BAR0 aperture, clear of
+// GOP scanout at the bottom and the stage areas at 448 MiB+),
+// logs firmware PAT/PTE state, times a 1080p-sized read
+// before and after applying the Linux WC mapping, verifies a
+// known pattern both ways, and restores PAT and page tables
+// exactly. Playback stays on the CPU path regardless; GPU
+// presentation is only reconsidered if this log shows the
+// readback inside a few ms.
+const WC_PROOF_OFF: u64 = 240 << 20;
+const WC_PROOF_BYTES: usize = 1920 * 1080 * 3 / 2;
+const WC_PATTERN_BYTES: u64 = 64 << 10;
+
+fn rdtsc() -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: RDTSC is available on x86_64 UEFI systems.
+    unsafe {
+        asm!(
+            "rdtsc",
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack)
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+fn read_cr3_cr4() -> (u64, u64) {
+    let cr3: u64;
+    let cr4: u64;
+    // SAFETY: reading control registers on the BSP in UEFI.
+    unsafe {
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+    }
+    (cr3, cr4)
+}
+
+fn reload_cr3(cr3: u64) {
+    // SAFETY: rewriting CR3 with its current value flushes
+    // non-global TLB entries; the table itself is unchanged.
+    unsafe {
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+    }
+}
+
+fn read_pat_msr() -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: IA32_CR_PAT (0x277) exists when PAT is present;
+    // the caller only uses the value for logging/restore.
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") 0x277u32,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack)
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+fn write_pat_msr(value: u64) {
+    // SAFETY: caller restores the firmware value afterwards
+    // and only sets the two WC entries Linux pat_init sets.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") 0x277u32,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nomem, nostack)
+        );
+    }
+}
+
+/// Leaf page-table entries covering [addr, addr+len) in the
+/// firmware identity map: (entry pointer, original value,
+/// large-page flag). Returns None on 5-level paging, a 1 GiB
+/// leaf, a missing entry, or an entry whose physical base is
+/// not the identity address, so the caller changes nothing
+/// it does not fully understand.
+fn leaf_entries(cr3: u64, cr4: u64, addr: u64, len: u64) -> Option<Vec<(u64, u64, bool)>> {
+    if cr4 & (1 << 12) != 0 {
+        return None; // LA57: 5-level paging, not audited here
+    }
+    let read_entry = |table: u64, index: usize| -> u64 {
+        // SAFETY: firmware page tables are identity-mapped
+        // conventional RAM; indices are 9-bit bounded.
+        unsafe { core::ptr::read_volatile((table + (index as u64) * 8) as *const u64) }
+    };
+    let mut out = Vec::new();
+    let mut cur = addr;
+    let end = addr + len;
+    while cur < end {
+        let (i4, i3, i2, i1) = page_walk_indices(cur);
+        let pml4e = read_entry(cr3 & !0xfff, i4);
+        if pml4e & 1 == 0 {
+            return None;
+        }
+        let pdpte = read_entry(pml4e & 0x000f_ffff_ffff_f000, i3);
+        if pdpte & 1 == 0 || pdpte & (1 << 7) != 0 {
+            return None; // missing or 1 GiB leaf: too broad
+        }
+        let pd = pdpte & 0x000f_ffff_ffff_f000;
+        let pde = read_entry(pd, i2);
+        if pde & 1 == 0 {
+            return None;
+        }
+        if pde & (1 << 7) != 0 {
+            // 2 MiB leaf; identity check on the page base.
+            if pde & 0x000f_ffff_ffe0_0000 != cur & !0x1f_ffff {
+                return None;
+            }
+            out.push((pd + (i2 as u64) * 8, pde, true));
+            cur = (cur & !0x1f_ffff) + (2 << 20);
+        } else {
+            let pt = pde & 0x000f_ffff_ffff_f000;
+            let pte = read_entry(pt, i1);
+            if pte & 1 == 0 || pte & 0x000f_ffff_ffff_f000 != cur & !0xfff {
+                return None;
+            }
+            out.push((pt + (i1 as u64) * 8, pte, false));
+            cur = (cur & !0xfff) + 0x1000;
+        }
+    }
+    Some(out)
+}
+
+fn bar0_read_timed(addr: u64, bytes: usize) -> (u64, u64) {
+    // Four accumulators keep the read loop from serializing
+    // on one dependency chain; volatile reads cannot be
+    // optimized away or reordered into wider accesses.
+    let mut acc = [0u64; 4];
+    let start = rdtsc();
+    let mut off = 0usize;
+    while off + 32 <= bytes {
+        for (k, a) in acc.iter_mut().enumerate() {
+            // SAFETY: BAR0 aperture window verified by caller.
+            let v = unsafe {
+                core::ptr::read_volatile((addr + (off + k * 8) as u64) as *const u64)
+            };
+            *a = a.wrapping_add(v).rotate_left(1);
+        }
+        off += 32;
+    }
+    let ticks = rdtsc().saturating_sub(start);
+    (ticks, acc[0] ^ acc[1] ^ acc[2] ^ acc[3])
+}
+
+fn wc_bar0_proof_log(bar5: u64, bar0: u64, sink: &mut dyn FnMut(&str)) {
+    macro_rules! log_line {
+        ($($arg:tt)*) => { sink(&format!($($arg)*)) };
+    }
+    if bar0 == 0 {
+        sink("vcn-probe wc-proof skipped reason=no-bar0\n");
+        return;
+    }
+    // Known pattern in the first 64 KiB, written through the
+    // MM_INDEX window so it is in VRAM regardless of the CPU
+    // mapping type being tested.
+    for off in (0..WC_PATTERN_BYTES).step_by(4) {
+        vram_write32(bar5, WC_PROOF_OFF + off, 0x5a00_0000 | (off as u32));
+    }
+    let pattern_ok = |addr: u64| -> bool {
+        (0..WC_PATTERN_BYTES).step_by(4096).all(|off| {
+            // SAFETY: BAR0 aperture window, read-only check.
+            let v = unsafe { core::ptr::read_volatile((addr + off) as *const u32) };
+            v == 0x5a00_0000 | (off as u32)
+        })
+    };
+    // TSC calibration against a 100 ms UEFI stall, the same
+    // method the player's Clock uses.
+    let t0 = rdtsc();
+    uefi::boot::stall(core::time::Duration::from_millis(100));
+    let ticks_per_second = rdtsc().saturating_sub(t0).saturating_mul(10).max(1);
+    let to_us = |ticks: u64| ticks.saturating_mul(1_000_000) / ticks_per_second;
+    let addr = bar0 + WC_PROOF_OFF;
+    let (cr3, cr4) = read_cr3_cr4();
+    let pat_before = read_pat_msr();
+    let entries = leaf_entries(cr3, cr4, addr, WC_PROOF_BYTES as u64);
+    let (leaf_count, first_index) = match &entries {
+        Some(list) => (
+            list.len(),
+            list.first()
+                .map_or(99, |&(_, v, large)| pte_cache_index(v, large)),
+        ),
+        None => (0, 99),
+    };
+    log_line!(
+        "vcn-probe wc-proof start bar0={bar0:#x} addr={addr:#x} bytes={WC_PROOF_BYTES} cr3={cr3:#x} cr4={cr4:#x} pat_msr={pat_before:#018x} pat1={} pat5={} leaf_entries={leaf_count} first_cache_index={first_index} pattern_before={}\n",
+        pat_entry(pat_before, 1),
+        pat_entry(pat_before, 5),
+        pattern_ok(addr),
+    );
+    let (uc_ticks, uc_sum) = bar0_read_timed(addr, WC_PROOF_BYTES);
+    log_line!(
+        "vcn-probe wc-proof uc ticks={uc_ticks} us={} sum={uc_sum:#018x}\n",
+        to_us(uc_ticks)
+    );
+    let Some(entries) = entries else {
+        sink("vcn-probe wc-proof skipped reason=page-walk-unsupported\n");
+        return;
+    };
+    // Apply the Linux mapping: PAT entries 1/5 = WC, leaf
+    // entries select entry 1, TLB flush, time, restore all.
+    write_pat_msr(pat_msr_with_wc(pat_before));
+    for &(ptr, value, large) in &entries {
+        // SAFETY: entry pointers came from the verified walk
+        // of the firmware identity map above.
+        unsafe { core::ptr::write_volatile(ptr as *mut u64, pte_set_wc(value, large)) };
+    }
+    reload_cr3(cr3);
+    let mut best = u64::MAX;
+    let mut wc_sum = 0u64;
+    for _ in 0..3 {
+        let (ticks, sum) = bar0_read_timed(addr, WC_PROOF_BYTES);
+        best = best.min(ticks);
+        wc_sum = sum;
+    }
+    let wc_pattern = pattern_ok(addr);
+    for &(ptr, value, _) in &entries {
+        // SAFETY: restoring the exact original entries.
+        unsafe { core::ptr::write_volatile(ptr as *mut u64, value) };
+    }
+    reload_cr3(cr3);
+    write_pat_msr(pat_before);
+    log_line!(
+        "vcn-probe wc-proof wc ticks={best} us={} sum={wc_sum:#018x} sum_match={} pattern_wc={wc_pattern} pattern_restored={} pat_restored={:#018x}\n",
+        to_us(best),
+        wc_sum == uc_sum,
+        pattern_ok(addr),
+        read_pat_msr(),
+    );
+}
+
 fn stage5_log(
     bar5: u64,
     doorbell_bar: u64,
@@ -1932,14 +2185,24 @@ fn stage5_log(
     // Variant 0 decodes into the GTT system-memory target and
     // hashes it from RAM; variant 1 is the proven VRAM target,
     // run only if the GTT hash mismatches, so one boot both
-    // proves GTT and keeps the old proof as control.
+    // proves GTT and keeps the old proof as control. The GTT
+    // variant is gated off for now: every kernel-shaped form
+    // tried (VMID0 GART, VMID1 depth-0, VMID1 4-level, UC and
+    // NC PTEs, AGP on and off) hung the firmware on the
+    // system-RAM target with fault_status=0, and Mesa/Linux
+    // never allocate a decode target in GTT at all
+    // (si_vid_join_surfaces joins into a VRAM-domain BO), so
+    // it is an untested path in the reference stack. The
+    // fast-readback proof moved to the WC BAR0 timing test
+    // above; re-enable only with new source evidence.
+    const GTT_PROOF_ENABLED: bool = false;
     let mut gtt_timed_out = false;
     for variant in 0..2u32 {
-        let use_gtt = variant == 0 && gtt_present();
+        let use_gtt = GTT_PROOF_ENABLED && variant == 0 && gtt_present();
         // A timed-out GTT decode wedges the firmware; running
         // the VRAM control on the dead ring afterwards proves
         // nothing and only delays the picker.
-        if variant == 1 && (!gtt_present() || gtt_timed_out) {
+        if variant == 1 && (!GTT_PROOF_ENABLED || !gtt_present() || gtt_timed_out) {
             break;
         }
         let tread = |off: u64| -> u8 {

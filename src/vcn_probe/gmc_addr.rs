@@ -399,6 +399,62 @@ pub fn select_vram_base_offset(
     Some(vram_base_offset)
 }
 
+/// x86 PAT helpers for the BAR0 write-combining readback proof.
+/// Linux maps the visible VRAM aperture write-combining
+/// (amdgpu_device.c: ioremap_wc(aper_base, visible_vram_size))
+/// and programs the PAT MSR itself in arch/x86/mm/pat.c
+/// pat_init: entry 1 and entry 5 become WC (memory type 1),
+/// selected by PTE bits PAT|PCD|PWT = 001, i.e. pgprot_writecombine
+/// sets only PWT (bit 3). UEFI firmware leaves the aperture
+/// uncacheable, which measured ~500 ms per 1080p frame readback
+/// on this laptop (2026-12-29); WC is the mapping Linux uses
+/// for exactly this aperture. These helpers only compute
+/// values; the caller logs firmware state, applies, times,
+/// and restores.
+
+/// One 8-bit entry of IA32_CR_PAT (MSR 0x277).
+pub fn pat_entry(pat_msr: u64, index: u32) -> u8 {
+    (pat_msr >> ((index & 7) * 8)) as u8
+}
+
+/// PAT MSR with entries 1 and 5 set to WC (type 1), every
+/// other entry preserved from firmware. Linux pat_init sets
+/// the full table; preserving the rest is the conservative
+/// form for a UEFI app that must hand the machine back.
+pub fn pat_msr_with_wc(pat_msr: u64) -> u64 {
+    let clear = !(0xffu64 << 8) & !(0xffu64 << 40);
+    (pat_msr & clear) | (1u64 << 8) | (1u64 << 40)
+}
+
+/// Cache-type index a leaf entry selects: PAT|PCD|PWT. The
+/// PAT bit is bit 7 in a 4 KiB PTE and bit 12 in a large-page
+/// PDE; PCD is bit 4 and PWT is bit 3 in both.
+pub fn pte_cache_index(entry: u64, large: bool) -> u32 {
+    let pat_bit = if large { 12 } else { 7 };
+    (((entry >> pat_bit) & 1) as u32) << 2
+        | (((entry >> 4) & 1) as u32) << 1
+        | ((entry >> 3) & 1) as u32
+}
+
+/// Leaf entry rewritten to select PAT entry 1 (WC once
+/// pat_msr_with_wc is applied): PAT and PCD cleared, PWT set,
+/// address and every other flag preserved.
+pub fn pte_set_wc(entry: u64, large: bool) -> u64 {
+    let pat_bit = if large { 12 } else { 7 };
+    (entry & !(1u64 << pat_bit) & !(1u64 << 4)) | (1u64 << 3)
+}
+
+/// 4-level page-walk indices for an identity-mapped address:
+/// (PML4, PDPT, PD, PT), each 9 bits.
+pub fn page_walk_indices(addr: u64) -> (usize, usize, usize, usize) {
+    (
+        ((addr >> 39) & 0x1ff) as usize,
+        ((addr >> 30) & 0x1ff) as usize,
+        ((addr >> 21) & 0x1ff) as usize,
+        ((addr >> 12) & 0x1ff) as usize,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,6 +729,49 @@ mod tests {
         assert_eq!(
             select_vram_base_offset(&[(0, 0, 0x3e0)], expected_base, expected_top),
             None
+        );
+    }
+
+    #[test]
+    fn pat_wc_entries_match_linux_pat_init() {
+        // Reset-default PAT: WB,WT,UC-,UC,WB,WT,UC-,UC.
+        let reset = 0x0007_0406_0007_0406u64;
+        assert_eq!(pat_entry(reset, 0), 6);
+        assert_eq!(pat_entry(reset, 1), 4);
+        let wc = pat_msr_with_wc(reset);
+        assert_eq!(pat_entry(wc, 1), 1);
+        assert_eq!(pat_entry(wc, 5), 1);
+        // Every other entry preserved.
+        for i in [0, 2, 3, 4, 6, 7] {
+            assert_eq!(pat_entry(wc, i), pat_entry(reset, i));
+        }
+    }
+
+    #[test]
+    fn pte_wc_selects_pat_entry_1() {
+        // UC 4 KiB PTE: PAT|PCD|PWT = 011 plus address/flags.
+        let uc = 0xb000_0000u64 | 0x63 | (1 << 7) | (1 << 4) | (1 << 3);
+        assert_eq!(pte_cache_index(uc, false), 0b111);
+        let wc = pte_set_wc(uc, false);
+        assert_eq!(pte_cache_index(wc, false), 0b001);
+        assert_eq!(wc & !0x98, uc & !0x98);
+        // 2 MiB PDE: PAT bit is 12, PS bit 7 must survive.
+        let uc_large = 0xb000_0000u64 | 0x63 | (1 << 7) | (1 << 12) | (1 << 4) | (1 << 3);
+        assert_eq!(pte_cache_index(uc_large, true), 0b111);
+        let wc_large = pte_set_wc(uc_large, true);
+        assert_eq!(pte_cache_index(wc_large, true), 0b001);
+        assert_eq!(wc_large & (1 << 7), 1 << 7);
+        assert_eq!(wc_large & !0x1018, uc_large & !0x1018);
+    }
+
+    #[test]
+    fn page_walk_indices_split_address() {
+        // BAR0 proof window: 0xb0000000 + 240 MiB.
+        assert_eq!(page_walk_indices(0xbf00_0000), (0, 2, 504, 0));
+        assert_eq!(page_walk_indices(0), (0, 0, 0, 0));
+        assert_eq!(
+            page_walk_indices((1u64 << 48) - 1),
+            (511, 511, 511, 511)
         );
     }
 
