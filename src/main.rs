@@ -11,6 +11,7 @@ mod hda;
 mod media;
 mod mp;
 mod presentation;
+mod vcn_probe;
 mod video;
 
 use alloc::{collections::VecDeque, format, string::{String, ToString}, vec, vec::Vec};
@@ -70,7 +71,9 @@ fn main() -> Status {
             // cursor instead of moving on to the next boot option
             // (Windows). A warm reset re-enters the normal boot
             // order, which boots Windows exactly as it did before
-            // the pendrive was picked from the boot menu.
+            // the pendrive was picked from the boot menu. This is
+            // the original underscore fix; returning an error
+            // instead left the same underscore screen up.
             uefi::runtime::reset(uefi::runtime::ResetType::WARM, Status::SUCCESS, None);
         }
         Err(_message) => {
@@ -311,6 +314,21 @@ fn run() -> Result<(), String> {
             ),
         );
     }
+    if let Some(first) = files.first() {
+        // GPU VCN PoC. This deliberately runs before the picker so
+        // one boot records the whole bring-up, but every stage now
+        // flushes heartbeat lines as it goes: the stage-4 build
+        // appeared to hang with only the memory-pool line in the
+        // log because the probe used to buffer its entire log in a
+        // String and append it only after returning.
+        let _ = append_audio_log(first.source, "vcn-probe heartbeat main before-firmware-read\n");
+        let firmware = read_firmware_file(first.source, "GREEN_SARDINE_VCN.BIN");
+        let sdma_firmware = read_firmware_file(first.source, "GREEN_SARDINE_SDMA.BIN");
+        let _ = append_audio_log(first.source, "vcn-probe heartbeat main firmware-read-done\n");
+        vcn_probe::probe_log(firmware.as_deref(), sdma_firmware.as_deref(), &mut |chunk| {
+            let _ = append_audio_log(first.source, chunk);
+        });
+    }
     if files.is_empty() {
         return Err(String::from(
             "no MP4/MKV/WEBM/AVI file found in filesystem root or TEST folder",
@@ -331,6 +349,10 @@ fn run() -> Result<(), String> {
                     &format!("\n=== PLAY {} ({} bytes) ===\n", file.display, file.size),
                 );
                 let result = play_file(file);
+                let hw_log = vcn_probe::take_hw_log();
+                if !hw_log.is_empty() {
+                    let _ = append_audio_log(file.source, &hw_log);
+                }
                 // Workers, decoder and audio are stopped inside
                 // play_file. Wait for any AV1 slot or job to drain,
                 // then reset the playback epoch: fragmentation from
@@ -707,7 +729,7 @@ fn play_file(file: &VideoFile) -> Result<(), String> {
         // going until some audio exists or the track ends.
         let mut target = AUDIO_LOOKAHEAD_FRAMES;
         loop {
-            if let Err(error) = p.fill_until(&media, &mut source, target, index_done) {
+            if let Err(error) = p.fill_until(&media, &mut source, target, index_done, usize::MAX) {
                 marker(log_source, &format!("[stream] audio prefill failed: {error}"));
                 producer = None;
                 break;
@@ -820,16 +842,52 @@ fn append_audio_log(source: Handle, message: &str) -> Option<()> {
     let FileType::Regular(mut log) = handle.into_type().ok()? else {
         return None;
     };
+    // A fresh-boot stub written before a test restart is also an
+    // opt-in: it is a single short line starting with "fresh boot".
+    // Without this, a stub that omits the magic header silently
+    // discards every log line for the whole boot, which looks
+    // exactly like the probe never ran.
+    const FRESH_STUB: &[u8] = b"fresh boot";
+    let file_size = log.get_boxed_info::<FileInfo>().ok()?.file_size();
     let mut header = [0; HEADER.len()];
-    if log.read(&mut header).ok()? != HEADER.len()
-        || header != HEADER
-        || log.get_boxed_info::<FileInfo>().ok()?.file_size() + message.len() as u64 > 128 * 1024
-    {
+    let read = log.read(&mut header).ok()?;
+    let opted_in = (read == HEADER.len() && header == HEADER)
+        || (file_size <= 64 && read >= FRESH_STUB.len() && &header[..FRESH_STUB.len()] == FRESH_STUB);
+    if !opted_in || file_size + message.len() as u64 > 1024 * 1024 {
         return None;
     }
     log.set_position(u64::MAX).ok()?;
     log.write(message.as_bytes()).ok()?;
     log.flush().ok()
+}
+
+/// Read a user-supplied GPU firmware file from the boot volume
+/// root. Firmware blobs are never committed to the repo; the
+/// VCN and SDMA files live on the pendrive next to the videos.
+fn read_firmware_file(source: Handle, name: &str) -> Option<Vec<u8>> {
+    let mut fs = unsafe {
+        boot::open_protocol::<SimpleFileSystem>(
+            OpenProtocolParams { handle: source, agent: boot::image_handle(), controller: None },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }.ok()?;
+    let mut root = fs.open_volume().ok()?;
+    let handle = match name {
+        "GREEN_SARDINE_VCN.BIN" => root.open(cstr16!("GREEN_SARDINE_VCN.BIN"), FileMode::Read, FileAttribute::empty()).ok()?,
+        "GREEN_SARDINE_SDMA.BIN" => root.open(cstr16!("GREEN_SARDINE_SDMA.BIN"), FileMode::Read, FileAttribute::empty()).ok()?,
+        _ => return None,
+    };
+    let FileType::Regular(mut file) = handle.into_type().ok()? else { return None };
+    let size = file.get_boxed_info::<FileInfo>().ok()?.file_size() as usize;
+    if size == 0 || size > 1024 * 1024 { return None; }
+    let mut buf = alloc::vec![0u8; size];
+    let mut done = 0;
+    while done < size {
+        let n = file.read(&mut buf[done..]).ok()?;
+        if n == 0 { return None; }
+        done += n;
+    }
+    Some(buf)
 }
 
 fn is_video_name(name: &str) -> bool {
@@ -1009,14 +1067,123 @@ struct Renderer {
     /// Last frame without OSD, snapshotted only while the OSD
     /// is visible so paused redraws/toggles restore cleanly.
     clean_pixels: Vec<BltPixel>,
+    /// clean_pixels holds the last frame without OSD.
+    clean_valid: bool,
     fb_base: *mut u8,
     fb_stride: usize,
     fb_bgr: Option<bool>,
     workers: mp::Workers,
     ticks_per_second: u64,
     convert_us: u64,
+    present_us: u64,
+    osd_us: u64,
+    copy_us: u64,
     blit_us: u64,
     gop_modes: String,
+}
+
+impl Renderer {
+    /// How frames reach the screen, for the log and stats:
+    /// double-buffered convert+OSD composite in RAM with a
+    /// parallel present copy, or the firmware Blt copy when
+    /// the GOP mode has no framebuffer.
+    fn present_mode(&self) -> &'static str {
+        if self.fb_bgr.is_some() {
+            "double-buffer-parallel"
+        } else {
+            "gop-blit"
+        }
+    }
+
+    /// Snapshot the clean backbuffer regions the OSD can
+    /// touch (stats panel at the top, control bar at the
+    /// bottom) before compositing. The OSD never draws
+    /// outside the top 192 rows (12 stats lines) or the
+    /// bottom 96 rows (full bar), so copying the whole
+    /// 8 MiB frame every OSD-visible frame was pure waste;
+    /// the region copy is ~2.2 MiB at 1080p on the BSP.
+    /// Small frames where the regions would overlap keep
+    /// the full-frame copy.
+    fn snapshot_clean(&mut self) {
+        if self.clean_pixels.len() != self.pixels.len() {
+            self.clean_pixels = vec![BltPixel::new(0, 0, 0); self.pixels.len()];
+        }
+        let (top, bottom) = Self::osd_regions(self.target_height);
+        let width = self.target_width;
+        self.clean_pixels[..top * width].copy_from_slice(&self.pixels[..top * width]);
+        let bar_start = (self.target_height - bottom) * width;
+        self.clean_pixels[bar_start..].copy_from_slice(&self.pixels[bar_start..]);
+        self.clean_valid = true;
+    }
+
+    /// Restore the snapshotted OSD regions into the
+    /// backbuffer (paused redraw / panel toggle).
+    fn restore_clean(&mut self) {
+        let (top, bottom) = Self::osd_regions(self.target_height);
+        let width = self.target_width;
+        self.pixels[..top * width].copy_from_slice(&self.clean_pixels[..top * width]);
+        let bar_start = (self.target_height - bottom) * width;
+        self.pixels[bar_start..].copy_from_slice(&self.clean_pixels[bar_start..]);
+    }
+
+    /// (top rows, bottom rows) the OSD can touch. When the
+    /// frame is too short for disjoint regions, the top
+    /// region covers the whole frame and the bottom is 0.
+    fn osd_regions(height: usize) -> (usize, usize) {
+        if height > 192 + 96 {
+            (192, 96)
+        } else {
+            (height, 0)
+        }
+    }
+
+    /// Copy the composited backbuffer to the framebuffer.
+    /// No-op in BltOnly modes (the caller Blits instead).
+    fn present_backbuffer(&mut self) {
+        let Some(_bgr) = self.fb_bgr else { return };
+        if self.target_width == 0 || self.pixels.is_empty() {
+            return;
+        }
+        let t0 = rdtsc();
+        // SAFETY: fb_base/stride from GOP mode info; offset and
+        // target dims are within the screen by construction,
+        // and present_copy returns once every copy chunk is done.
+        let dst = unsafe {
+            self.fb_base
+                .add((self.offset_y * self.fb_stride + self.offset_x) * 4)
+                .cast::<u32>()
+        };
+        if self.workers.count > 0 && self.target_width * self.target_height >= 1280 * 720 {
+            self.workers.present_copy(
+                self.pixels.as_ptr().cast::<u32>(),
+                dst,
+                self.target_width,
+                self.fb_stride,
+                self.target_width,
+                self.target_height,
+            );
+        } else {
+            for row in 0..self.target_height {
+                // SAFETY: same rectangle contract as above.
+                unsafe {
+                    let src = core::slice::from_raw_parts(
+                        self.pixels.as_ptr().cast::<u32>().add(row * self.target_width),
+                        self.target_width,
+                    );
+                    let d = core::slice::from_raw_parts_mut(
+                        dst.add(row * self.fb_stride),
+                        self.target_width,
+                    );
+                    presentation::copy_row_pixels(src, d);
+                }
+            }
+        }
+        let t1 = rdtsc();
+        let copy_us =
+            t1.saturating_sub(t0).saturating_mul(1_000_000) / self.ticks_per_second;
+        self.copy_us += copy_us;
+        self.present_us += copy_us;
+    }
 }
 
 impl Renderer {
@@ -1047,10 +1214,22 @@ impl Renderer {
         }
         let mode_info = gop.current_mode_info();
         let (screen_width, screen_height) = mode_info.resolution();
-        // A/B switch: direct framebuffer measured ~31ms/frame in v29
-        // (no write-combining), far slower than convert+Blt ~12ms/frame.
-        // Keep the code for A/B but default to the Blt path.
-        const DIRECT_FRAMEBUFFER: bool = false;
+        // Double-buffered presentation: convert and composite
+        // the OSD in a RAM backbuffer, then copy the complete
+        // frame to the framebuffer in parallel bands. The
+        // previous direct convert wrote the framebuffer first
+        // and drew the OSD over it afterwards, so every frame
+        // overwrote the overlay and redrew it single-threaded
+        // while scanout was running: the controls/stats
+        // flickered on every file. It was also slower at
+        // 60fps duty cycle (20-29ms/frame streaming-store
+        // convert at 1080p60 in the 2026-12-29 boot log, vs
+        // ~5ms for the same convert at 24fps), so presentation
+        // now converts into cacheable RAM and presents with
+        // regular stores in ~8 contiguous bands. BltOnly/
+        // Bitmask modes have no framebuffer and keep the
+        // firmware Blt of the same backbuffer.
+        const DIRECT_FRAMEBUFFER: bool = true;
         let (fb_base, fb_stride, fb_bgr) = match mode_info.pixel_format() {
             _ if !DIRECT_FRAMEBUFFER => (core::ptr::null_mut(), screen_width, None),
             PixelFormat::Bgr => (gop.frame_buffer().as_mut_ptr(), mode_info.stride(), Some(true)),
@@ -1086,12 +1265,16 @@ impl Renderer {
             columns: Vec::new(),
             pixels: Vec::new(),
             clean_pixels: Vec::new(),
+            clean_valid: false,
             fb_base,
             fb_stride,
             fb_bgr,
             workers,
             ticks_per_second,
             convert_us: 0,
+            present_us: 0,
+            osd_us: 0,
+            copy_us: 0,
             blit_us: 0,
             gop_modes,
         })
@@ -1139,27 +1322,18 @@ impl Renderer {
                 .collect();
             self.pixels = vec![BltPixel::new(0, 0, 0); self.target_width * self.target_height];
             self.clean_pixels.clear();
+            self.clean_valid = false;
         }
         let chroma_width = frame.chroma_width() as usize;
         let chroma_height = frame.chroma_height() as usize;
         let t0 = rdtsc();
-        // A/B switch: parallel conversion measured slower in v28, keep
-        // conversion on the BSP and leave APs to decode jobs.
-        const RENDER_PARALLEL: bool = false;
-        let (dest, dest_stride, bgr) = match self.fb_bgr {
-            Some(bgr) => (
-                // SAFETY: fb_base/stride from GOP mode info; offset and
-                // target dims are within the screen by construction.
-                unsafe {
-                    self.fb_base
-                        .add((self.offset_y * self.fb_stride + self.offset_x) * 4)
-                        .cast::<u32>()
-                },
-                self.fb_stride,
-                bgr,
-            ),
-            None => (self.pixels.as_mut_ptr().cast::<u32>(), self.target_width, true),
-        };
+        // Convert into the RAM backbuffer in the framebuffer's
+        // channel order (BGR for the firmware Blt path), so the
+        // OSD composites over a complete frame in RAM and the
+        // present copy is a raw pixel move.
+        let dest = self.pixels.as_mut_ptr().cast::<u32>();
+        let dest_stride = self.target_width;
+        let bgr = self.fb_bgr.unwrap_or(true);
         let job = mp::Job {
             y: frame.y.as_ptr(),
             u: frame.u.as_ptr(),
@@ -1168,6 +1342,8 @@ impl Renderer {
             pixels: dest,
             dest_stride,
             bgr,
+            stream_dest: false,
+            chunk_rows: 64,
             source_w: source_width,
             source_h: source_height,
             chroma_w: chroma_width,
@@ -1186,27 +1362,50 @@ impl Renderer {
             color_matrix: frame.color_matrix,
             full_range: frame.full_range,
         };
-        if RENDER_PARALLEL {
-            self.workers.run(&job);
-        } else {
-            self.workers.run_local(&job);
-        }
+        // Conversion into the RAM backbuffer stays on the
+        // BSP. Parallel conversion was measured slower in
+        // v28 (9.4ms vs 6ms) and catastrophically slower at
+        // 1080p60 duty cycle in the 2026-12-29 double-buffer
+        // boot log: 28.0ms/frame with every AP converting,
+        // vs 4.0ms/frame BSP-only in the GOP-Blt era log
+        // (convert_ms=15607 over 3948 rendered). The APs
+        // spin on the generation/done atomics between jobs,
+        // so waking all of them per frame thrashes the
+        // shared cache line and memory bandwidth instead of
+        // helping. The parallel step that does pay is the
+        // present copy to the framebuffer (8.5ms/frame in
+        // the same log, vs 20.1ms firmware Blt).
+        self.workers.run_local(&job);
         let t1 = rdtsc();
         self.convert_us += t1.saturating_sub(t0).saturating_mul(1_000_000) / self.ticks_per_second;
-        if self.fb_bgr.is_some() {
-            // Conversion already wrote the framebuffer; no Blt copy.
-            return Ok(());
-        }
+        // Composite the OSD into the backbuffer before anything
+        // reaches the screen: the framebuffer only ever sees
+        // complete frames, so the overlay cannot flicker.
+        // Snapshot the clean frame first (OSD-visible frames
+        // only) so a paused toggle restores it exactly.
         if let Some(osd) = osd {
             if osd.visible() {
-                // Snapshot the clean frame (OSD-visible frames
-                // only) so a paused toggle can restore it.
-                if self.clean_pixels.len() != self.pixels.len() {
-                    self.clean_pixels = vec![BltPixel::new(0, 0, 0); self.pixels.len()];
-                }
-                self.clean_pixels.copy_from_slice(&self.pixels);
-                draw_osd(&mut self.pixels, self.target_width, self.target_height, osd);
+                // Snapshot + composite count as presentation
+                // time so the log/stats PRESENT number stays
+                // honest about the OSD cost.
+                let t_osd = rdtsc();
+                self.snapshot_clean();
+                draw_osd(&mut self.pixels, self.target_width, self.target_height, self.target_width, bgr, osd);
+                let osd_us = rdtsc()
+                    .saturating_sub(t_osd)
+                    .saturating_mul(1_000_000)
+                    / self.ticks_per_second;
+                self.osd_us += osd_us;
+                self.present_us += osd_us;
+            } else {
+                self.clean_valid = false;
             }
+        } else {
+            self.clean_valid = false;
+        }
+        if self.fb_bgr.is_some() {
+            self.present_backbuffer();
+            return Ok(());
         }
         let result = self
             .gop
@@ -1279,18 +1478,18 @@ fn glyph(ch: char) -> [u8; 5] {
     }
 }
 
-fn fill_rect(pixels: &mut [BltPixel], width: usize, height: usize, x0: usize, y0: usize, x1: usize, y1: usize, color: BltPixel) {
+fn fill_rect(pixels: &mut [BltPixel], width: usize, height: usize, stride: usize, x0: usize, y0: usize, x1: usize, y1: usize, color: BltPixel) {
     let x1 = x1.min(width);
     let y1 = y1.min(height);
     for y in y0.min(height)..y1 {
         for x in x0.min(width)..x1 {
-            pixels[y * width + x] = color;
+            pixels[y * stride + x] = color;
         }
     }
 }
 
 /// Draw one line of 3x5 text at (x, y) with the given pixel scale.
-fn draw_text(pixels: &mut [BltPixel], width: usize, height: usize, mut x: usize, y: usize, scale: usize, text: &str, color: BltPixel) {
+fn draw_text(pixels: &mut [BltPixel], width: usize, height: usize, stride: usize, mut x: usize, y: usize, scale: usize, text: &str, color: BltPixel) {
     for ch in text.chars() {
         if x + 4 * scale > width {
             break;
@@ -1299,7 +1498,7 @@ fn draw_text(pixels: &mut [BltPixel], width: usize, height: usize, mut x: usize,
         for (row, bits) in bits_rows.iter().enumerate() {
             for col in 0..3 {
                 if bits & (1 << (2 - col)) != 0 {
-                    fill_rect(pixels, width, height, x + col * scale, y + row * scale, x + (col + 1) * scale, y + (row + 1) * scale, color);
+                    fill_rect(pixels, width, height, stride, x + col * scale, y + row * scale, x + (col + 1) * scale, y + (row + 1) * scale, color);
                 }
             }
         }
@@ -1307,15 +1506,27 @@ fn draw_text(pixels: &mut [BltPixel], width: usize, height: usize, mut x: usize,
     }
 }
 
-/// Draw the OSD into the pixel buffer, over the converted frame.
-fn draw_osd(pixels: &mut [BltPixel], width: usize, height: usize, osd: &Osd) {
+/// Draw the OSD over the converted frame. The destination is
+/// either the RAM pixel buffer (stride == width, BGR order for
+/// the GOP Blt) or the framebuffer itself (its own stride and
+/// channel order), so the OSD needs no extra copy either way.
+fn draw_osd(pixels: &mut [BltPixel], width: usize, height: usize, stride: usize, bgr: bool, osd: &Osd) {
     if width < 80 || height < 80 {
         return;
     }
-    let dark = BltPixel::new(10, 10, 16);
-    let white = BltPixel::new(255, 255, 255);
-    let accent = BltPixel::new(255, 140, 0);
-    let track = BltPixel::new(70, 70, 80);
+    // BltPixel::new takes (red, green, blue) and stores blue
+    // first; an RGB framebuffer wants red first, so swap.
+    let color = |red: u8, green: u8, blue: u8| {
+        if bgr {
+            BltPixel::new(red, green, blue)
+        } else {
+            BltPixel::new(blue, green, red)
+        }
+    };
+    let dark = color(10, 10, 16);
+    let white = color(255, 255, 255);
+    let accent = color(255, 140, 0);
+    let track = color(70, 70, 80);
     // Stats panel, top-left.
     if let Some(stats) = osd.stats {
         let scale = 2usize;
@@ -1324,10 +1535,10 @@ fn draw_osd(pixels: &mut [BltPixel], width: usize, height: usize, osd: &Osd) {
         let max_chars = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
         let panel_w = (max_chars * 4 * scale + 24).min(width);
         let panel_h = (lines.len() * line_h + 16).min(height);
-        fill_rect(pixels, width, height, 0, 0, panel_w, panel_h, dark);
-        fill_rect(pixels, width, height, 0, panel_h.saturating_sub(2), panel_w, panel_h, accent);
+        fill_rect(pixels, width, height, stride, 0, 0, panel_w, panel_h, dark);
+        fill_rect(pixels, width, height, stride, 0, panel_h.saturating_sub(2), panel_w, panel_h, accent);
         for (index, line) in lines.iter().enumerate() {
-            draw_text(pixels, width, height, 12, 8 + index * line_h, scale, line, white);
+            draw_text(pixels, width, height, stride, 12, 8 + index * line_h, scale, line, white);
         }
     }
     // Bottom bar: message, progress, volume.
@@ -1348,44 +1559,44 @@ fn draw_osd(pixels: &mut [BltPixel], width: usize, height: usize, osd: &Osd) {
         return;
     }
     let y0 = height - bar_h;
-    fill_rect(pixels, width, height, 0, y0, width, height, dark);
-    fill_rect(pixels, width, height, 0, y0, width, y0 + 2, accent);
+    fill_rect(pixels, width, height, stride, 0, y0, width, height, dark);
+    fill_rect(pixels, width, height, stride, 0, y0, width, y0 + 2, accent);
     let mut y = y0 + 8;
     if let Some(text) = osd.text {
-        draw_text(pixels, width, height, 16, y, 3, text, white);
+        draw_text(pixels, width, height, stride, 16, y, 3, text, white);
         y += 23;
     }
     if let Some((position_us, duration_us)) = osd.progress {
         // Times flank the track: elapsed left, total right.
         let elapsed = fmt_time(position_us);
         let total = fmt_time(duration_us);
-        draw_text(pixels, width, height, 16, y, 2, &elapsed, white);
+        draw_text(pixels, width, height, stride, 16, y, 2, &elapsed, white);
         let total_w = total.chars().count() * 8;
-        draw_text(pixels, width, height, width.saturating_sub(16 + total_w), y, 2, &total, white);
+        draw_text(pixels, width, height, stride, width.saturating_sub(16 + total_w), y, 2, &total, white);
         let track_x0 = 16 + elapsed.chars().count() * 8 + 12;
         let track_x1 = width.saturating_sub(16 + total_w + 12);
         if track_x1 > track_x0 + 20 {
-            fill_rect(pixels, width, height, track_x0, y + 2, track_x1, y + 10, track);
+            fill_rect(pixels, width, height, stride, track_x0, y + 2, track_x1, y + 10, track);
             let permille = if duration_us > 0 {
                 (position_us.min(duration_us) * 1000 / duration_us) as usize
             } else {
                 0
             };
             let fill_x = track_x0 + (track_x1 - track_x0) * permille / 1000;
-            fill_rect(pixels, width, height, track_x0, y + 2, fill_x, y + 10, accent);
-            fill_rect(pixels, width, height, fill_x.saturating_sub(3), y, (fill_x + 3).min(track_x1), y + 12, white);
+            fill_rect(pixels, width, height, stride, track_x0, y + 2, fill_x, y + 10, accent);
+            fill_rect(pixels, width, height, stride, fill_x.saturating_sub(3), y, (fill_x + 3).min(track_x1), y + 12, white);
         }
         y += 26;
     }
     if let Some(volume) = osd.volume {
         let track_x0 = 16usize;
         let track_x1 = (width / 2).max(track_x0 + 40).min(width - 16);
-        fill_rect(pixels, width, height, track_x0, y + 2, track_x1, y + 10, track);
+        fill_rect(pixels, width, height, stride, track_x0, y + 2, track_x1, y + 10, track);
         let fill_x = track_x0 + (track_x1 - track_x0) * volume.clamp(0, 200) as usize / 200;
-        fill_rect(pixels, width, height, track_x0, y + 2, fill_x, y + 10, accent);
+        fill_rect(pixels, width, height, stride, track_x0, y + 2, fill_x, y + 10, accent);
         // 100% tick at the midpoint: past it is VLC-style boost.
         let tick_x = track_x0 + (track_x1 - track_x0) / 2;
-        fill_rect(pixels, width, height, tick_x, y, tick_x + 2, y + 12, white);
+        fill_rect(pixels, width, height, stride, tick_x, y, tick_x + 2, y + 12, white);
     }
 }
 
@@ -1397,13 +1608,26 @@ impl Renderer {
         if self.target_width == 0 || self.pixels.is_empty() {
             return;
         }
-        if self.clean_pixels.len() == self.pixels.len() {
-            self.pixels.copy_from_slice(&self.clean_pixels);
-        } else {
-            self.clean_pixels.clone_from(&self.pixels);
+        // Restore the clean frame in the backbuffer, composite
+        // the OSD there, then present the complete frame. The
+        // old direct path drew over the frozen framebuffer in
+        // place with no clean snapshot, so toggling a panel
+        // off while paused left it on screen and every stats
+        // refresh visibly redrew over scanout.
+        if !self.clean_valid || self.clean_pixels.len() != self.pixels.len() {
+            // Backbuffer currently holds a clean frame (no OSD
+            // was composited into it); snapshot its OSD
+            // regions now.
+            self.snapshot_clean();
         }
+        self.restore_clean();
         if osd.visible() {
-            draw_osd(&mut self.pixels, self.target_width, self.target_height, osd);
+            let bgr = self.fb_bgr.unwrap_or(true);
+            draw_osd(&mut self.pixels, self.target_width, self.target_height, self.target_width, bgr, osd);
+        }
+        if self.fb_bgr.is_some() {
+            self.present_backbuffer();
+            return;
         }
         let _ = self.gop.blt(BltOp::BufferToVideo {
             buffer: &self.pixels,
@@ -1596,7 +1820,7 @@ fn play_video(
     let mut clock = Clock::calibrate();
     let mut renderer = Renderer::new(clock.ticks_per_second)?;
     if let Some(source) = log {
-        let _ = append_audio_log(source, &format!("MP cores={} workers={} status={} screen={}x{} gop_modes=[{}]\n", renderer.workers.total_cores, renderer.workers.count, renderer.workers.status, renderer.screen_width, renderer.screen_height, renderer.gop_modes));
+        let _ = append_audio_log(source, &format!("MP cores={} workers={} status={} screen={}x{} present={} gop_modes=[{}]\n", renderer.workers.total_cores, renderer.workers.count, renderer.workers.status, renderer.screen_width, renderer.screen_height, renderer.present_mode(), renderer.gop_modes));
     }
     let decode_threads = if renderer.workers.count > 0 {
         renderer.workers.total_cores.min(8)
@@ -1639,12 +1863,26 @@ fn play_video(
         let _ = append_audio_log(source, &format!("decoder created, rav1d_workers_claimed={}, prefill start\n", mp::rav1d_claimed_count()));
     }
     let mut decode_us: u64 = 0;
+    // Uncounted-work timers: background indexing and audio fill
+    // run on the BSP between frames and were invisible in the log
+    // while they starved 24 fps MKV playback.
+    let mut index_us: u64 = 0;
+    let mut audio_us: u64 = 0;
+    // DECODE timer split: packet disk load (seek+read) vs decoder
+    // send (prepare + frame-thread saturation wait).
+    let mut load_us: u64 = 0;
+    let mut send_us: u64 = 0;
     let mut packet_index = 0usize;
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
-    while frame_queue.len() < 16 && packet_index < video_indices.len() {
+    // Prefill only a few frames: filling 16 before the clock
+    // starts was most of the 5-6 s black-screen start delay when
+    // every packet also carried GPU readback. The playback loop
+    // tops the queue up two packets at a time between frames.
+    while frame_queue.len() < 4 && packet_index < video_indices.len() {
         let packet = media.packets[video_indices[packet_index] as usize];
-        decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue)?;
+        let (mut prefill_load_us, mut prefill_send_us) = (0u64, 0u64);
+        decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue, &mut prefill_load_us, &mut prefill_send_us, clock.ticks_per_second)?;
         packet_index += 1;
         if let Some(source) = log {
             let _ = append_audio_log(source, &format!("prefill packet={packet_index} frames={}\n", frame_queue.len()));
@@ -1951,26 +2189,39 @@ fn play_video(
                 }
             }
         }
-        // Background indexing: a small Block budget per loop
-        // iteration (also while paused) keeps the walk far ahead
-        // of playback at negligible frame cost; decode itself
-        // runs on the AP workers in parallel. If playback ever
-        // closes to within 15 s of the indexed end, extend to
-        // 30 s ahead in one go instead of starving.
+        // Background indexing: budget by indexed-ahead distance
+        // and next-frame slack (see presentation::index_block_budget).
+        // The old unconditional 64 Blocks/iteration raced the
+        // frontier ~21 media-seconds per real second on Jailer and
+        // its firmware seeks starved 24 fps presentation.
         if !index_is_done(indexer) {
             let media_now = clock.elapsed_us() as i64 + offset_us;
             if let Some(indexer) = indexer.as_mut() {
-                let result = if indexer.indexed_end_pts_us() < media_now + 15_000_000 {
-                    indexer.extend_until_pts(media, source, media_now + 30_000_000)
-                } else {
-                    indexer.extend(media, source, 64)
-                };
-                if let Err(error) = result {
-                    if let Some(log_source) = log {
-                        let _ = append_audio_log(
-                            log_source,
-                            &format!("background index failed: {error}\n"),
-                        );
+                let slack_us = frame_queue
+                    .front()
+                    .map(|frame| {
+                        ((frame.pts_us - offset_us).max(0) as u64)
+                            .saturating_sub(clock.elapsed_us())
+                    })
+                    .unwrap_or(u64::MAX);
+                let budget = presentation::index_block_budget(
+                    indexer.indexed_end_pts_us(),
+                    media_now,
+                    slack_us,
+                    frame_queue.len(),
+                );
+                if budget > 0 {
+                    let index_t0 = rdtsc();
+                    let result = indexer.extend(media, source, budget);
+                    index_us += rdtsc().saturating_sub(index_t0).saturating_mul(1_000_000)
+                        / clock.ticks_per_second;
+                    if let Err(error) = result {
+                        if let Some(log_source) = log {
+                            let _ = append_audio_log(
+                                log_source,
+                                &format!("background index failed: {error}\n"),
+                            );
+                        }
                     }
                 }
             }
@@ -2009,16 +2260,22 @@ fn play_video(
                 }
                 _ => 0,
             };
+            // Decode runs for every frame, skipped or not;
+            // convert/blit only for rendered ones. Dividing
+            // convert/blit by rendered+skipped understated the
+            // real per-frame presentation cost by the skip
+            // ratio, which hid the 20ms Blt bottleneck.
             let frames_done = (rendered + skipped).max(1);
+            let frames_rendered = rendered.max(1);
             stats_text = format!(
-                "STATS FOR NERDS\nFILE {}\nVIDEO {} {}X{}\nAUDIO {} VOL {}%{}\nFPS {}.{} RENDERED {} SKIPPED {}\nVIDEO BITRATE {} KBPS\nBUFFER {} FRAMES AUDIO {}.{}S\nDECODE {}US CONVERT {}US BLIT {}US\nCORES {} WORKERS {}\nMEMORY POOL {}MIB CURSOR {}MIB LIVE {}\nINDEXED {} PACKETS DONE {}\nPOSITION {} / {}",
+                "STATS FOR NERDS\nFILE {}\nVIDEO {} {}X{}\nAUDIO {} VOL {}%{}\nFPS {}.{} RENDERED {} SKIPPED {}\nVIDEO BITRATE {} KBPS\nBUFFER {} FRAMES AUDIO {}.{}S\nDECODE {}US PRESENT {}US BLIT {}US {}\nCORES {} WORKERS {}\nMEMORY POOL {}MIB CURSOR {}MIB LIVE {}\nINDEXED {} PACKETS DONE {}\nPOSITION {} / {}",
                 filename,
                 video_codec_name(&media.video_codec), last_frame_width, last_frame_height,
                 audio_codec_name(&media.audio_codec), volume, if muted { " MUTED" } else { "" },
                 display_fps_x10 / 10, display_fps_x10 % 10, rendered, skipped,
                 video_kbps,
                 frame_queue.len(), audio_ahead_s_x10 / 10, audio_ahead_s_x10 % 10,
-                decode_us / frames_done, renderer.convert_us / frames_done, renderer.blit_us / frames_done,
+                decode_us / frames_done, (renderer.convert_us + renderer.present_us) / frames_rendered, renderer.blit_us / frames_rendered, renderer.present_mode(),
                 renderer.workers.total_cores, renderer.workers.count,
                 arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations,
                 media.packets.len(), index_is_done(indexer),
@@ -2043,7 +2300,12 @@ fn play_video(
                 (producer.as_deref_mut(), audio_device.as_deref())
             {
                 let target = device.queued_frame() + AUDIO_LOOKAHEAD_FRAMES;
-                if let Err(error) = producer.fill_until(media, source, target, index_is_done(indexer)) {
+                let audio_t0 = rdtsc();
+                let fill_result =
+                    producer.fill_until(media, source, target, index_is_done(indexer), 4);
+                audio_us += rdtsc().saturating_sub(audio_t0).saturating_mul(1_000_000)
+                    / clock.ticks_per_second;
+                if let Err(error) = fill_result {
                     producer_failed = true;
                     if let Some(log_source) = log {
                         let _ = append_audio_log(
@@ -2135,10 +2397,16 @@ fn play_video(
                 continue 'playback;
             }
         }
-        while frame_queue.len() < 16 && packet_index < video_indices.len() {
+        // Top up at most two packets per presentation iteration.
+        // Filling to 16 unconditionally blocked the loop inside
+        // decode while audio ran on, so the picture froze on the
+        // first frame at 0 FPS even though controls still worked.
+        let mut fill_budget = 2;
+        while frame_queue.len() < 8 && packet_index < video_indices.len() && fill_budget > 0 {
+            fill_budget -= 1;
             let decode_t0 = rdtsc();
             let packet = media.packets[video_indices[packet_index] as usize];
-            if let Err(error) = decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue) {
+            if let Err(error) = decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue, &mut load_us, &mut send_us, clock.ticks_per_second) {
                 play_error = Some(error);
                 break 'playback;
             }
@@ -2233,11 +2501,14 @@ fn play_video(
             if now >= next_log_us {
                 let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} osd_ms={} copy_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={} index_ms={} audio_ms={} index_ahead_s={} load_ms={} send_ms={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
-                    decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000,
-                    arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch, media.packets.len(), index_is_done(indexer)
+                    decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.osd_us / 1000, renderer.copy_us / 1000, renderer.blit_us / 1000,
+                    arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch, media.packets.len(), index_is_done(indexer),
+                    index_us / 1000, audio_us / 1000,
+                    indexer.as_ref().map(|i| (i.indexed_end_pts_us() - (now as i64 + offset_us)) / 1_000_000).unwrap_or(0),
+                    load_us / 1000, send_us / 1000
                 );
                 if append_audio_log(source, &line).is_none() {
                     log = None;
@@ -2256,11 +2527,11 @@ fn play_video(
         let _ = append_audio_log(
             source,
             &format!(
-                "{outcome} elapsed_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} blit_ms={}\n",
+                "{outcome} elapsed_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} osd_ms={} copy_ms={} blit_ms={}\n",
                 clock.elapsed_us() / 1000,
                 max_late_us / 1000,
                 renderer.workers.total_cores, renderer.workers.count,
-                decode_us / 1000, renderer.convert_us / 1000, renderer.blit_us / 1000
+                decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.osd_us / 1000, renderer.copy_us / 1000, renderer.blit_us / 1000
             ),
         );
     }
@@ -2323,9 +2594,16 @@ fn decode_next_packet(
     packet: &Packet,
     packet_buf: &mut Vec<u8>,
     frame_queue: &mut VecDeque<VideoFrame>,
+    load_us: &mut u64,
+    send_us: &mut u64,
+    ticks_per_second: u64,
 ) -> Result<(), String> {
+    let load_t0 = rdtsc();
     source.load_packet(packet, packet_buf)?;
+    *load_us += rdtsc().saturating_sub(load_t0).saturating_mul(1_000_000) / ticks_per_second;
+    let send_t0 = rdtsc();
     decoder.send_packet(packet.pts_us, packet_buf)?;
+    *send_us += rdtsc().saturating_sub(send_t0).saturating_mul(1_000_000) / ticks_per_second;
     while let Some(frame) = decoder.receive_frame() {
         frame_queue.push_back(frame);
     }
@@ -2351,7 +2629,7 @@ fn seek_audio(
             producer.sync(media);
             let target_frame = target_us.saturating_mul(48_000) / 1_000_000;
             let result = producer.seek(media, target_us, index_done).and_then(|()| {
-                producer.fill_until(media, source, target_frame + AUDIO_LOOKAHEAD_FRAMES, index_done)
+                producer.fill_until(media, source, target_frame + AUDIO_LOOKAHEAD_FRAMES, index_done, usize::MAX)
             });
             if let Err(error) = result {
                 *producer_failed = true;

@@ -13,6 +13,37 @@ pub fn should_skip(now_us: u64, target_us: u64, last_blit: Option<u64>, more: bo
         && last_blit.is_some_and(|last| now_us.saturating_sub(last) < 33_000)
 }
 
+/// Blocks of background container indexing allowed in one playback
+/// iteration. Each Block costs roughly one firmware seek + small
+/// read on the same handle playback reads from, so an unconditional
+/// budget races the index frontier far ahead of playback and starves
+/// presentation (Jailer MKV: 64 Blocks/iteration, ~21 media-seconds
+/// indexed per real second, 24 fps frames dropped while counted
+/// decode/convert/present used under a fifth of the frame period).
+/// Two minutes indexed ahead is plenty (far seeks use cues); below
+/// 15 s the index is starving and gets a bounded emergency budget;
+/// in between, defer when the next frame deadline is tight and the
+/// queue already protects it.
+pub fn index_block_budget(
+    indexed_end_us: i64,
+    media_now_us: i64,
+    slack_us: u64,
+    queue_len: usize,
+) -> usize {
+    let ahead_us = indexed_end_us.saturating_sub(media_now_us);
+    if ahead_us >= 120_000_000 {
+        0
+    } else if ahead_us < 15_000_000 {
+        64
+    } else if slack_us < 12_000 && queue_len > 0 {
+        0
+    } else if ahead_us < 30_000_000 {
+        16
+    } else {
+        8
+    }
+}
+
 /// The layout is constant between resolution changes. Reuse each converted
 /// source pixel across repeated columns and each full row across repeated rows.
 pub fn scale<T: Copy>(
@@ -156,6 +187,81 @@ pub fn convert_row_420_8bit(
     out: &mut [u32],
     bgr: bool,
 ) {
+    convert_row_420_8bit_impl(converter, y_row, u_row, v_row, out, bgr, false);
+}
+
+/// Copy one row of packed pixels with regular SSE stores.
+/// The present copy from the RAM backbuffer to the GOP
+/// framebuffer uses these instead of non-temporal streaming
+/// stores: on this firmware the framebuffer mapping makes
+/// MOVNTDQ serialise (direct streaming convert measured
+/// 20-29ms/frame at 1080p60 while the same convert into RAM
+/// plus a regular-store copy stays inside the frame slot),
+/// and regular stores let write-combining burst full lines.
+pub fn copy_row_pixels(src: &[u32], dst: &mut [u32]) {
+    let width = src.len().min(dst.len());
+    let mut x = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is x86-64 baseline; loads/stores stay
+        // inside the checked width.
+        unsafe {
+            use core::arch::x86_64::*;
+            // Two vectors per iteration with the source
+            // prefetched 512 bytes ahead: the backbuffer was
+            // written by the BSP convert, so other cores read
+            // it from L3/DRAM while framebuffer stores drain.
+            while x + 8 <= width {
+                if x + 128 < width {
+                    _mm_prefetch(src.as_ptr().add(x + 128).cast::<i8>(), _MM_HINT_T0);
+                }
+                let v0 = _mm_loadu_si128(src.as_ptr().add(x).cast::<__m128i>());
+                let v1 = _mm_loadu_si128(src.as_ptr().add(x + 4).cast::<__m128i>());
+                _mm_storeu_si128(dst.as_mut_ptr().add(x).cast::<__m128i>(), v0);
+                _mm_storeu_si128(dst.as_mut_ptr().add(x + 4).cast::<__m128i>(), v1);
+                x += 8;
+            }
+            while x + 4 <= width {
+                let v = _mm_loadu_si128(src.as_ptr().add(x).cast::<__m128i>());
+                _mm_storeu_si128(dst.as_mut_ptr().add(x).cast::<__m128i>(), v);
+                x += 4;
+            }
+        }
+    }
+    while x < width {
+        dst[x] = src[x];
+        x += 1;
+    }
+}
+
+/// Same conversion, but the packed pixels go out with
+/// non-temporal streaming stores. For a GOP framebuffer mapped
+/// uncacheable, regular stores serialise on device-memory write
+/// latency; streaming stores fill write-combining buffers and
+/// burst full cache lines instead. The caller must SFENCE once
+/// after the last row so the stores are globally visible before
+/// anything else touches the framebuffer. Rows whose start is
+/// not 16-byte aligned fall back to regular stores.
+pub fn convert_row_420_8bit_stream(
+    converter: &ColorConverter,
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    out: &mut [u32],
+    bgr: bool,
+) {
+    convert_row_420_8bit_impl(converter, y_row, u_row, v_row, out, bgr, true);
+}
+
+fn convert_row_420_8bit_impl(
+    converter: &ColorConverter,
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    out: &mut [u32],
+    bgr: bool,
+    stream: bool,
+) {
     let width = out.len().min(y_row.len());
     let mut x = 0usize;
     #[cfg(target_arch = "x86_64")]
@@ -167,7 +273,7 @@ pub fn convert_row_420_8bit(
         // a plain host build falls back to scalar.
         #[cfg(target_feature = "sse4.1")]
         unsafe {
-            x = convert_row_420_8bit_sse41(converter, y_row, u_row, v_row, out, bgr);
+            x = convert_row_420_8bit_sse41(converter, y_row, u_row, v_row, out, bgr, stream);
         }
     }
     while x < width {
@@ -194,6 +300,7 @@ unsafe fn convert_row_420_8bit_sse41(
     v_row: &[u8],
     out: &mut [u32],
     bgr: bool,
+    stream: bool,
 ) -> usize {
     use core::arch::x86_64::*;
     let width = out.len().min(y_row.len());
@@ -266,7 +373,15 @@ unsafe fn convert_row_420_8bit_sse41(
             lo,
             _mm_or_si128(_mm_slli_epi32(mid, 8), _mm_slli_epi32(hi, 16)),
         );
-        _mm_storeu_si128(out.as_mut_ptr().add(x).cast::<__m128i>(), packed);
+        let dest = out.as_mut_ptr().add(x).cast::<__m128i>();
+        // Streaming stores need 16-byte alignment; x advances in
+        // 4-pixel (16-byte) steps, so the row start decides for
+        // the whole row.
+        if stream && (dest as usize) % 16 == 0 {
+            _mm_stream_si128(dest, packed);
+        } else {
+            _mm_storeu_si128(dest, packed);
+        }
         x += 4;
     }
     x

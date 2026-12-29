@@ -357,15 +357,21 @@ impl AudioProducer {
         self.sync(media);
     }
 
+    /// `max_packets` bounds one call's decode burst: the playback
+    /// loop passes a small cap so a stall catch-up cannot eat the
+    /// next frame deadline (the ring lookahead absorbs deferral);
+    /// prefill/seek pass `usize::MAX`.
     pub fn fill_until(
         &mut self,
         media: &Media,
         source: &mut dyn PacketSource,
         target_end_frame: u64,
         index_done: bool,
+        max_packets: usize,
     ) -> Result<(), String> {
         self.sync(media);
-        while !self.eof && self.ring.end_frame() < target_end_frame {
+        let mut decoded = 0usize;
+        while !self.eof && self.ring.end_frame() < target_end_frame && decoded < max_packets {
             if self.silence_frames > 0 {
                 let frames = self.silence_frames.min(48_000) as usize;
                 self.ring.push_silence(frames);
@@ -388,6 +394,7 @@ impl AudioProducer {
                 break;
             };
             self.next += 1;
+            decoded += 1;
             source.load_packet(&packet, &mut self.packet_buf)?;
             self.native.clear();
             self.decoder.decode_packet(

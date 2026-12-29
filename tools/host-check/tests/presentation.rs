@@ -1,6 +1,11 @@
 #[path = "../../../src/presentation.rs"]
 mod presentation;
-use presentation::{convert_row_420_8bit, scale, should_skip, ColorConverter, ColorMatrix};
+use presentation::{
+    convert_row_420_8bit, convert_row_420_8bit_stream, copy_row_pixels, index_block_budget,
+    scale, should_skip,
+    ColorConverter,
+    ColorMatrix,
+};
 
 #[test]
 fn slow_decode_cannot_suppress_display_for_the_rest_of_the_clip() {
@@ -174,4 +179,86 @@ fn convert_row_420_8bit_matches_scalar_converter() {
             }
         }
     }
+}
+
+#[test]
+fn convert_row_420_8bit_stream_matches_regular() {
+    // Streaming (non-temporal) stores must produce exactly the
+    // same pixels as regular stores, aligned or not; the
+    // framebuffer path depends on it.
+    let converter = ColorConverter::new(8, ColorMatrix::Bt709, false);
+    let width = 1920usize;
+    let y: Vec<u8> = (0..width).map(|i| (i * 37 % 256) as u8).collect();
+    let u: Vec<u8> = (0..width / 2).map(|i| (i * 91 % 256) as u8).collect();
+    let v: Vec<u8> = (0..width / 2).map(|i| (255 - i * 53 % 256) as u8).collect();
+    for bgr in [true, false] {
+        let mut regular = vec![0u32; width];
+        convert_row_420_8bit(&converter, &y, &u, &v, &mut regular, bgr);
+        // 16-byte aligned destination: streaming stores taken.
+        let mut streamed = vec![0u32; width];
+        convert_row_420_8bit_stream(&converter, &y, &u, &v, &mut streamed, bgr);
+        assert_eq!(streamed, regular, "aligned bgr={bgr}");
+        // Offset destination: alignment fallback taken.
+        let mut offset = vec![0u32; width + 1];
+        convert_row_420_8bit_stream(&converter, &y, &u, &v, &mut offset[1..], bgr);
+        assert_eq!(&offset[1..], &regular[..], "offset bgr={bgr}");
+    }
+}
+
+#[test]
+fn copy_row_pixels_copies_exactly_including_tail() {
+    for width in [0usize, 1, 3, 4, 5, 17, 1920] {
+        let src: Vec<u32> = (0..width as u32).map(|i| i.wrapping_mul(2654435761)).collect();
+        let mut dst = vec![0xdeadbeefu32; width];
+        copy_row_pixels(&src, &mut dst);
+        assert_eq!(dst, src, "width {width}");
+    }
+    // Shorter destination copies only what fits.
+    let src = [1u32, 2, 3, 4, 5];
+    let mut dst = [0u32; 3];
+    copy_row_pixels(&src, &mut dst);
+    assert_eq!(dst, [1, 2, 3]);
+}
+
+#[test]
+fn background_index_budget_stops_when_far_ahead() {
+    // Jailer regression: unconditional 64 Blocks/iteration raced the
+    // index ~21 media-seconds per real second and starved 24 fps
+    // presentation. Two minutes ahead is plenty; stop entirely.
+    assert_eq!(index_block_budget(180_000_000, 60_000_000, 40_000, 8), 0);
+    assert_eq!(index_block_budget(600_000_000, 60_000_000, 0, 0), 0);
+    // Starving index still gets a bounded emergency budget, even
+    // with no frame slack: running out of packets is worse.
+    assert_eq!(index_block_budget(70_000_000, 60_000_000, 0, 8), 64);
+    // Tight slack with a healthy queue defers indexing this frame.
+    assert_eq!(index_block_budget(90_000_000, 60_000_000, 5_000, 8), 0);
+    // Mid tiers stay small.
+    assert_eq!(index_block_budget(80_000_000, 60_000_000, 40_000, 8), 16);
+    assert_eq!(index_block_budget(120_000_000, 60_000_000, 40_000, 8), 8);
+    // Never exceeds the old budget, monotonic in ahead distance.
+    let mut prev = usize::MAX;
+    for ahead_s in 0..200i64 {
+        let b = index_block_budget(ahead_s * 1_000_000, 0, 40_000, 8);
+        assert!(b <= 64 && b <= prev, "ahead {ahead_s}s budget {b}");
+        prev = b;
+    }
+}
+
+#[test]
+fn background_index_budget_keeps_up_without_racing() {
+    // Simulate 24 fps playback consuming 47 packets/s (~78 Blocks/s
+    // at Jailer's 0.6 packets/Block) for 240 s, starting 20 s ahead.
+    let mut ahead_us: i64 = 20_000_000;
+    let mut total_blocks = 0usize;
+    for _ in 0..(240 * 24) {
+        let budget = index_block_budget(ahead_us, 0, 40_000, 8);
+        total_blocks += budget;
+        // 0.6 packets/Block, 47 packets per media-second.
+        ahead_us += (budget as f64 * 0.6 / 47.0 * 1_000_000.0) as i64;
+        ahead_us -= 1_000_000 / 24;
+        assert!(ahead_us > 10_000_000, "index starved: ahead {ahead_us}us");
+    }
+    // Old policy: 64 * 5760 = 368640 Blocks. New must be far below.
+    assert!(total_blocks < 60_000, "total_blocks {total_blocks}");
+    assert!(ahead_us >= 100_000_000, "never built margin: {ahead_us}us");
 }

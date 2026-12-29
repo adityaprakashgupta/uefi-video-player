@@ -1,8 +1,9 @@
 //! Persistent AP worker pool via EFI_MP_SERVICES_PROTOCOL.
 //!
 //! Workers are started once and spin on an atomic generation counter.
-//! The BSP publishes one frame-conversion job per rendered frame, helps
-//! process rows itself, and waits for every worker to report done.
+//! The generation counter publishes present-copy jobs only: the BSP
+//! converts each frame itself, then publishes the backbuffer copy,
+//! helps copy chunks itself, and waits for the chunks (not the APs).
 //! AP code touches only atomics and raw pixel pointers: no Boot Services,
 //! no allocator, no logging.
 
@@ -18,7 +19,6 @@ use uefi::boot::{self, EventType, OpenProtocolAttributes, OpenProtocolParams, Tp
 use uefi::proto::pi::mp::MpServices;
 
 static GENERATION: AtomicU32 = AtomicU32::new(0);
-static DONE: AtomicU32 = AtomicU32::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static NEXT_ROW: AtomicUsize = AtomicUsize::new(0);
 static STARTED: AtomicUsize = AtomicUsize::new(0);
@@ -250,6 +250,43 @@ static JOB_MATRIX: AtomicUsize = AtomicUsize::new(0);
 static JOB_FULL_RANGE: AtomicBool = AtomicBool::new(false);
 static JOB_DEST_STRIDE: AtomicUsize = AtomicUsize::new(0);
 static JOB_BGR: AtomicBool = AtomicBool::new(true);
+static JOB_STREAM_DEST: AtomicBool = AtomicBool::new(false);
+static JOB_CHUNK_ROWS: AtomicUsize = AtomicUsize::new(16);
+// Present-copy job (RAM backbuffer -> framebuffer). This is
+// the only job published through GENERATION: conversion runs
+// on the BSP only (run_local), so a worker that wakes for a
+// generation change must never join a conversion. The chunk
+// protocol below originally let it do exactly that through a
+// shared NEXT_ROW, which hung playback after the first frame
+// on 2026-12-29 (see present_copy).
+static COPY_SRC: AtomicUsize = AtomicUsize::new(0);
+static COPY_DST: AtomicUsize = AtomicUsize::new(0);
+static COPY_SRC_STRIDE: AtomicUsize = AtomicUsize::new(0);
+static COPY_DST_STRIDE: AtomicUsize = AtomicUsize::new(0);
+static COPY_WIDTH: AtomicUsize = AtomicUsize::new(0);
+static COPY_HEIGHT: AtomicUsize = AtomicUsize::new(0);
+static COPY_CHUNK_ROWS: AtomicUsize = AtomicUsize::new(64);
+// Present-copy completion is tracked per chunk, not per AP.
+// The BSP must not wait for every AP to report DONE: an AP
+// busy in a long decode picture job cannot see the new
+// generation until that job ends, so waiting for its DONE
+// made present take 29.5ms/frame in the 2026-12-29 boot log
+// (present_ms=28605 over 969 rendered) even though the copy
+// itself measured 8.5ms/frame when the APs were free. The
+// BSP now waits only until every copy chunk is done; APs
+// join whenever they free up and claim remaining chunks.
+// COPY_SEQ (even = published, odd = closed/republishing)
+// plus COPY_REFS keep a late AP from reading torn parameters
+// or claiming a chunk of a job that is being replaced, and
+// present_copy closes the job and drains COPY_REFS before
+// returning, so no AP can still be copying (or claim rows
+// from the next conversion) once the BSP moves on. The copy
+// claim counter is separate from the conversion NEXT_ROW for
+// the same reason. COPY_SEQ starts odd: no job published.
+static COPY_SEQ: AtomicU32 = AtomicU32::new(1);
+static COPY_REFS: AtomicUsize = AtomicUsize::new(0);
+static COPY_NEXT_ROW: AtomicUsize = AtomicUsize::new(0);
+static COPY_CHUNKS_DONE: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Job {
     pub y: *const u8,
@@ -259,6 +296,14 @@ pub struct Job {
     pub pixels: *mut u32,
     pub dest_stride: usize,
     pub bgr: bool,
+    /// Destination is the GOP framebuffer: write with
+    /// non-temporal streaming stores and SFENCE at the end.
+    pub stream_dest: bool,
+    /// Rows claimed per atomic grab. Large bands keep each
+    /// writer on a contiguous stretch of the destination
+    /// instead of interleaving every writer across the whole
+    /// framebuffer every 16 rows.
+    pub chunk_rows: usize,
     pub source_w: usize,
     pub source_h: usize,
     pub chroma_w: usize,
@@ -302,6 +347,8 @@ fn process_rows() {
     let bytes_per_sample = if bit_depth > 8 { 2 } else { 1 };
     let dest_stride = JOB_DEST_STRIDE.load(Ordering::Acquire);
     let bgr = JOB_BGR.load(Ordering::Acquire);
+    let stream_dest = JOB_STREAM_DEST.load(Ordering::Acquire);
+    let chunk_rows = JOB_CHUNK_ROWS.load(Ordering::Acquire).max(1);
     if target_w == 0 || target_h == 0 {
         return;
     }
@@ -316,11 +363,13 @@ fn process_rows() {
         && chroma_w == source_w.div_ceil(2)
     {
         loop {
-            let start = NEXT_ROW.fetch_add(32, Ordering::AcqRel);
+            // Band chunks (see Job::chunk_rows): contiguous
+            // stretches per writer, one atomic claim per band.
+            let start = NEXT_ROW.fetch_add(chunk_rows, Ordering::AcqRel);
             if start >= target_h {
                 break;
             }
-            let end = (start + 32).min(target_h);
+            let end = (start + chunk_rows).min(target_h);
             for row in start..end {
                 // SAFETY: same published-buffer contract as below.
                 unsafe {
@@ -333,20 +382,27 @@ fn process_rows() {
                         pixels.add(row * dest_stride),
                         target_w,
                     );
-                    crate::presentation::convert_row_420_8bit(
-                        &converter, y_row, u_row, v_row, out, bgr,
-                    );
+                    if stream_dest {
+                        crate::presentation::convert_row_420_8bit_stream(
+                            &converter, y_row, u_row, v_row, out, bgr,
+                        );
+                    } else {
+                        crate::presentation::convert_row_420_8bit(
+                            &converter, y_row, u_row, v_row, out, bgr,
+                        );
+                    }
                 }
             }
         }
+        fence_stream_dest(stream_dest);
         return;
     }
     loop {
-        let start = NEXT_ROW.fetch_add(32, Ordering::AcqRel);
+        let start = NEXT_ROW.fetch_add(chunk_rows, Ordering::AcqRel);
         if start >= target_h {
             break;
         }
-        let end = (start + 32).min(target_h);
+        let end = (start + chunk_rows).min(target_h);
         for row in start..end {
             let sy = row * source_h / target_h;
             let chroma_y = if chroma_sub_y {
@@ -354,9 +410,10 @@ fn process_rows() {
             } else {
                 sy.min(chroma_h.saturating_sub(1))
             };
-            // SAFETY: BSP published valid frame/column/pixel buffers and
-            // waits for DONE before touching them again. Rows are claimed
-            // exactly once through NEXT_ROW, so writes never overlap.
+            // SAFETY: conversion runs on the BSP only (run_local),
+            // so the published frame/column/pixel buffers are only
+            // touched by this core. Rows are claimed exactly once
+            // through NEXT_ROW, so writes never overlap.
             unsafe {
                 let out = pixels.add(row * dest_stride);
                 let mut prev_sx = usize::MAX;
@@ -397,6 +454,83 @@ fn process_rows() {
                     *out.add(x) = prev_pixel;
                 }
             }
+        }
+    }
+    fence_stream_dest(stream_dest);
+}
+
+/// Copy the composited backbuffer to the framebuffer in
+/// 16-row chunks claimed through COPY_NEXT_ROW (never the
+/// conversion NEXT_ROW: a copy AP still looping after the
+/// BSP returns must not steal conversion rows, and a
+/// conversion must not steal copy chunks). Small chunks let
+/// APs that free up mid-present (decode picture jobs end
+/// staggered) join and take remaining work instead of the
+/// BSP copying whole 135-row bands alone while they finish.
+fn process_copy_rows() {
+    let src = COPY_SRC.load(Ordering::Acquire) as *const u32;
+    let dst = COPY_DST.load(Ordering::Acquire) as *mut u32;
+    let src_stride = COPY_SRC_STRIDE.load(Ordering::Acquire);
+    let dst_stride = COPY_DST_STRIDE.load(Ordering::Acquire);
+    let width = COPY_WIDTH.load(Ordering::Acquire);
+    let height = COPY_HEIGHT.load(Ordering::Acquire);
+    let chunk_rows = COPY_CHUNK_ROWS.load(Ordering::Acquire).max(1);
+    if width == 0 || height == 0 {
+        return;
+    }
+    loop {
+        let start = COPY_NEXT_ROW.fetch_add(chunk_rows, Ordering::AcqRel);
+        if start >= height {
+            break;
+        }
+        let end = (start + chunk_rows).min(height);
+        for row in start..end {
+            // SAFETY: BSP published valid backbuffer/framebuffer
+            // rectangles and closes the job and drains COPY_REFS
+            // before touching them again. Chunks are claimed
+            // exactly once through COPY_NEXT_ROW, so writes
+            // never overlap.
+            unsafe {
+                let s = core::slice::from_raw_parts(src.add(row * src_stride), width);
+                let d = core::slice::from_raw_parts_mut(dst.add(row * dst_stride), width);
+                crate::presentation::copy_row_pixels(s, d);
+            }
+        }
+        COPY_CHUNKS_DONE.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Join the currently published present-copy job from an AP.
+/// Returns without touching the job if it is closed (odd
+/// COPY_SEQ: between presents, or the BSP is republishing);
+/// the generation bump that publishes the next job wakes
+/// this AP again. An AP that was busy in a decode picture
+/// job through a whole present therefore joins nothing when
+/// it finally wakes: the job it missed is already closed.
+fn join_copy_job() {
+    let seq = COPY_SEQ.load(Ordering::Acquire);
+    if seq % 2 != 0 {
+        return;
+    }
+    COPY_REFS.fetch_add(1, Ordering::AcqRel);
+    if COPY_SEQ.load(Ordering::Acquire) != seq {
+        COPY_REFS.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    process_copy_rows();
+    COPY_REFS.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Streaming stores are weakly ordered: SFENCE makes this
+/// core's framebuffer writes globally visible before it
+/// reports the conversion job done.
+fn fence_stream_dest(stream_dest: bool) {
+    if stream_dest {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SFENCE is available wherever SSE streaming
+        // stores are, and is a no-op ordering hint otherwise.
+        unsafe {
+            core::arch::x86_64::_mm_sfence();
         }
     }
 }
@@ -464,8 +598,19 @@ fn worker_loop() {
         if STOP.load(Ordering::Acquire) {
             return;
         }
-        process_rows();
-        DONE.fetch_add(1, Ordering::AcqRel);
+        // GENERATION only ever publishes present-copy jobs.
+        // Conversion is BSP-only (run_local) and must never
+        // be joined here: an AP that was busy decoding
+        // through a present wakes to find the conversion
+        // parameters published, and joining it claimed rows
+        // from the shared NEXT_ROW -- first stealing
+        // conversion rows, then, once the BSP published the
+        // next present and reset NEXT_ROW, stealing present
+        // chunks without counting them in COPY_CHUNKS_DONE.
+        // The BSP then spun in present_copy forever: frozen
+        // frame, dead controls, audio pump still running
+        // (2026-12-29 boot log, rendered=1 then silence).
+        join_copy_job();
     }
 }
 
@@ -544,6 +689,7 @@ impl Workers {
     }
 
     fn publish(job: &Job) {
+        JOB_CHUNK_ROWS.store(job.chunk_rows.max(1), Ordering::Release);
         JOB_Y.store(job.y as usize, Ordering::Release);
         JOB_U.store(job.u as usize, Ordering::Release);
         JOB_V.store(job.v as usize, Ordering::Release);
@@ -571,23 +717,72 @@ impl Workers {
         JOB_FULL_RANGE.store(job.full_range, Ordering::Release);
         JOB_DEST_STRIDE.store(job.dest_stride, Ordering::Release);
         JOB_BGR.store(job.bgr, Ordering::Release);
+        JOB_STREAM_DEST.store(job.stream_dest, Ordering::Release);
         NEXT_ROW.store(0, Ordering::Release);
     }
 
-    /// Publish a conversion job, help process it on the BSP, wait for APs.
-    pub fn run(&self, job: &Job) {
-        Self::publish(job);
-        DONE.store(0, Ordering::Release);
+    /// Present the RAM backbuffer to the framebuffer: publish
+    /// a copy job, help copy chunks on the BSP, and wait only
+    /// until every chunk is done. APs busy in decode picture
+    /// jobs join when they free up; they never gate present
+    /// (waiting for every AP to report done cost ~21ms/frame
+    /// on top of the 8.5ms copy in the 2026-12-29 boot log).
+    /// Before returning, the job is closed (odd COPY_SEQ) and
+    /// the APs still inside it are drained: an AP that joined
+    /// late is then guaranteed out of the copy loop before
+    /// the BSP converts the next frame into the backbuffer,
+    /// and an AP that was busy through the whole present
+    /// finds the job closed when it wakes and joins nothing.
+    /// The drain cannot hang: every chunk is already done, so
+    /// a late joiner's first claim is past the last row and
+    /// it drops its ref immediately. The OSD is already
+    /// composited into the backbuffer, so the framebuffer
+    /// only ever receives complete frames and the overlay
+    /// cannot flicker between convert and draw.
+    pub fn present_copy(
+        &self,
+        src: *const u32,
+        dst: *mut u32,
+        src_stride: usize,
+        dst_stride: usize,
+        width: usize,
+        height: usize,
+    ) {
+        // Invariant on entry: COPY_SEQ is odd (closed) and
+        // COPY_REFS is 0, from the close at the end of the
+        // previous call (or the initial state).
+        let chunk_rows = 16usize;
+        let total_chunks = height.div_ceil(chunk_rows);
+        COPY_SRC.store(src as usize, Ordering::Release);
+        COPY_DST.store(dst as usize, Ordering::Release);
+        COPY_SRC_STRIDE.store(src_stride, Ordering::Release);
+        COPY_DST_STRIDE.store(dst_stride, Ordering::Release);
+        COPY_WIDTH.store(width, Ordering::Release);
+        COPY_HEIGHT.store(height, Ordering::Release);
+        COPY_CHUNK_ROWS.store(chunk_rows, Ordering::Release);
+        COPY_CHUNKS_DONE.store(0, Ordering::Release);
+        COPY_NEXT_ROW.store(0, Ordering::Release);
+        // Publish (even sequence), then wake the APs.
+        COPY_SEQ.fetch_add(1, Ordering::AcqRel);
         GENERATION.fetch_add(1, Ordering::AcqRel);
-        process_rows();
-        while (DONE.load(Ordering::Acquire) as usize) < self.count {
+        process_copy_rows();
+        while COPY_CHUNKS_DONE.load(Ordering::Acquire) < total_chunks {
+            core::hint::spin_loop();
+        }
+        // Close the job and drain late joiners (see above).
+        COPY_SEQ.fetch_add(1, Ordering::AcqRel);
+        while COPY_REFS.load(Ordering::Acquire) > 0 {
             core::hint::spin_loop();
         }
     }
 
-    /// Convert on the BSP only. v28 measured parallel conversion slower
-    /// than v27 single-core (9.4ms vs 6ms/frame): 15 APs spinning on the
-    /// generation counter and job lock thrash cache/memory bandwidth.
+    /// Convert on the BSP only. Parallel conversion to a RAM
+    /// buffer measured slower in v28 (9.4ms vs 6ms/frame) and
+    /// 28.0ms vs 4.0ms/frame at 1080p60 on 2026-12-29: APs
+    /// spinning on the generation/done atomics thrash the
+    /// shared cache line and memory bandwidth. The present
+    /// copy to the framebuffer is the parallel step that
+    /// pays (8.5ms vs 20.1ms firmware Blt).
     pub fn run_local(&self, job: &Job) {
         Self::publish(job);
         process_rows();
