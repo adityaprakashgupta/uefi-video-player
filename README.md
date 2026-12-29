@@ -1,6 +1,6 @@
 # UEFI Video Player
 
-A Rust UEFI application that plays video with sound before any operating system starts. The video file is loaded at runtime from a FAT filesystem, so replacing it does not require rebuilding the player.
+A `no_std` Rust UEFI application that plays video with sound before any operating system starts. The video file is loaded at runtime from a FAT filesystem, so replacing it does not require rebuilding the player.
 
 ## Features
 
@@ -16,7 +16,7 @@ A Rust UEFI application that plays video with sound before any operating system 
 - GOP rendering with PTS-based frame dropping, so playback stays in real time and in sync with audio even when the source frame rate is higher than the display path can sustain
 - Playback controls: pause, seek, volume up to 200% with a soft limiter, mute, a toggleable progress bar and a stats-for-nerds overlay
 
-Tested on an MSI Bravo 15 (Ryzen 7 5800H, Realtek ALC256): 1280x720 at 30 fps plays with no dropped frames, and 1920x1080 at 60 fps plays in real time at a reduced display rate.
+Tested on an MSI Bravo 15 (Ryzen 7 5800H, Realtek ALC256): 1280x720 at 30 fps and 1920x1080 at 60 fps H.264 play at their native frame rate on the CPU decode path, and a 1920x1038 24 fps Matroska movie plays at its native rate with lazy background indexing.
 
 ## Supported media
 
@@ -94,6 +94,12 @@ The pool has a permanent region for the file picker and session data, and a play
 
 The HD Audio driver scans PCI for class `04:03` controllers, resets the controller, discovers a DAC-to-pin path on the codec over CORB/RIRB verbs, unmutes amplifiers, enables the pin and EAPD, and streams PCM from a DMA buffer-descriptor list.
 
+## AMD VCN hardware decode (proof of concept)
+
+An experimental AMD VCN backend for the Cezanne integrated GPU (VCN 2.2) lives in `src/vcn_probe.rs`, with notes in `docs/gpu-vcn-poc.md`. It powers the VCN block through the SMU mailbox, loads user-supplied VCN and SDMA firmware through the PSP, and has decoded H.264 frames on the GPU whose pixels match the CPU decoder bit-for-bit, including a full 1920x1080 frame and inter-frame P/B sequences. The firmware files (`GREEN_SARDINE_VCN.BIN` and `GREEN_SARDINE_SDMA.BIN`) are not in this repository; they are read from the boot volume when present, and the proof is skipped when they are absent.
+
+Hardware decode is not used for playback yet. Moving decoded frames from VRAM to system RAM fast enough for presentation is still unproven: direct GTT decode targets timed out, BAR0 readback was far too slow at 1080p, and the SDMA copy proof is halted after it regressed playback latency. Playback therefore stays on the proven CPU path, and GPU presentation stays disabled until a fast frame path passes both a hash check and a full-frame timing check on real hardware. AV1 also stays on the CPU, since Cezanne VCN cannot decode it, and HEVC is not decoded at all.
+
 ## Limitations
 
 - x86_64 UEFI only. ARM systems are not supported.
@@ -101,3 +107,5 @@ The HD Audio driver scans PCI for class `04:03` controllers, resets the controll
 - Speaker output on some laptops needs model-specific codec settings; on such machines headphones may work while speakers stay silent.
 - Seeking lands on the nearest keyframe before the target, so it is not frame-exact.
 - Without MP Services in firmware the player falls back to a single core and will drop more frames.
+- HEVC is not decoded, and AV1 decoding is CPU-only with scalar kernels, so high-resolution AV1 can lag.
+- The AMD VCN hardware decode path is a gated proof of concept, not the playback path; see the section above.

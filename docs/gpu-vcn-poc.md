@@ -5,6 +5,14 @@ match its pixels bit-for-bit against the existing CPU decoder. Only after
 that proof should hardware decode be wired into playback, with CPU fallback
 for unsupported codecs and GPUs.
 
+Current status: that decode proof has passed on the laptop, including a
+full 1920x1080 frame and inter-frame P/B sequences matching the CPU decoder
+bit-for-bit. Playback still uses the CPU path, because moving decoded
+frames from VRAM to system RAM fast enough for presentation is unproven:
+GTT decode targets timed out, BAR0 readback was far too slow at 1080p, and
+the SDMA copy proof is halted after it regressed playback latency. The
+sections below record how the proof was brought up, stage by stage.
+
 ## Confirmed laptop hardware
 
 Checked from Windows on 2026-12-29:
