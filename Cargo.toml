@@ -93,3 +93,8 @@ codegen-units = 1
 [profile.release.package.oxideav-aac]
 opt-level = 3
 codegen-units = 1
+# H.264 is the hottest decoder in the player; it was the only one
+# left at the profile default when the others moved to opt-level 3.
+[profile.release.package.rust_h264]
+opt-level = 3
+codegen-units = 1

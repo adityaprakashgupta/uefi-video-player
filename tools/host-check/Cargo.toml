@@ -66,3 +66,7 @@ codegen-units = 1
 [profile.release.package.oxideav-aac]
 opt-level = 3
 codegen-units = 1
+
+[profile.release.package.rust_h264]
+opt-level = 3
+codegen-units = 1

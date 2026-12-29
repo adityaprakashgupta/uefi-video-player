@@ -1868,6 +1868,10 @@ fn play_video(
     // while they starved 24 fps MKV playback.
     let mut index_us: u64 = 0;
     let mut audio_us: u64 = 0;
+    // DECODE timer split: packet disk load (seek+read) vs decoder
+    // send (prepare + frame-thread saturation wait).
+    let mut load_us: u64 = 0;
+    let mut send_us: u64 = 0;
     let mut packet_index = 0usize;
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
@@ -1877,7 +1881,8 @@ fn play_video(
     // tops the queue up two packets at a time between frames.
     while frame_queue.len() < 4 && packet_index < video_indices.len() {
         let packet = media.packets[video_indices[packet_index] as usize];
-        decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue)?;
+        let (mut prefill_load_us, mut prefill_send_us) = (0u64, 0u64);
+        decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue, &mut prefill_load_us, &mut prefill_send_us, clock.ticks_per_second)?;
         packet_index += 1;
         if let Some(source) = log {
             let _ = append_audio_log(source, &format!("prefill packet={packet_index} frames={}\n", frame_queue.len()));
@@ -2401,7 +2406,7 @@ fn play_video(
             fill_budget -= 1;
             let decode_t0 = rdtsc();
             let packet = media.packets[video_indices[packet_index] as usize];
-            if let Err(error) = decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue) {
+            if let Err(error) = decode_next_packet(source, &mut *decoder, &packet, &mut packet_buf, &mut frame_queue, &mut load_us, &mut send_us, clock.ticks_per_second) {
                 play_error = Some(error);
                 break 'playback;
             }
@@ -2496,13 +2501,14 @@ fn play_video(
             if now >= next_log_us {
                 let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} osd_ms={} copy_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={} index_ms={} audio_ms={} index_ahead_s={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} osd_ms={} copy_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={} index_ms={} audio_ms={} index_ahead_s={} load_ms={} send_ms={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
                     decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.osd_us / 1000, renderer.copy_us / 1000, renderer.blit_us / 1000,
                     arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch, media.packets.len(), index_is_done(indexer),
                     index_us / 1000, audio_us / 1000,
-                    indexer.as_ref().map(|i| (i.indexed_end_pts_us() - (now as i64 + offset_us)) / 1_000_000).unwrap_or(0)
+                    indexer.as_ref().map(|i| (i.indexed_end_pts_us() - (now as i64 + offset_us)) / 1_000_000).unwrap_or(0),
+                    load_us / 1000, send_us / 1000
                 );
                 if append_audio_log(source, &line).is_none() {
                     log = None;
@@ -2588,9 +2594,16 @@ fn decode_next_packet(
     packet: &Packet,
     packet_buf: &mut Vec<u8>,
     frame_queue: &mut VecDeque<VideoFrame>,
+    load_us: &mut u64,
+    send_us: &mut u64,
+    ticks_per_second: u64,
 ) -> Result<(), String> {
+    let load_t0 = rdtsc();
     source.load_packet(packet, packet_buf)?;
+    *load_us += rdtsc().saturating_sub(load_t0).saturating_mul(1_000_000) / ticks_per_second;
+    let send_t0 = rdtsc();
     decoder.send_packet(packet.pts_us, packet_buf)?;
+    *send_us += rdtsc().saturating_sub(send_t0).saturating_mul(1_000_000) / ticks_per_second;
     while let Some(frame) = decoder.receive_frame() {
         frame_queue.push_back(frame);
     }
