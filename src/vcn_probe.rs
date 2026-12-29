@@ -27,7 +27,8 @@ use gmc_addr::{
     GC_MC_VM_FB_OFFSET, page_walk_indices, pat_entry, pat_msr_with_wc, pte_cache_index,
     pte_set_wc, golden_rmw, sdma_copy_linear_packet, sdma_doorbell_range_value,
     sdma_fence_packet, sdma_gfx_doorbell_offset_value, sdma_rb_cntl, sdma_trap_packet,
-    ranges_overlap, sdma_firmware_loaded, sdma_vm_flush_packets, sdma_write_linear_packet,
+    ranges_overlap, sdma_firmware_loaded, sdma_proof_should_run, sdma_vm_flush_packets,
+    sdma_write_linear_packet,
     sdma_wptr_bytes, SDMA_OP_NOP,
 };
 
@@ -64,6 +65,13 @@ const PPSMC_MSG_GET_SMU_VERSION: u32 = 0x2;
 const PPSMC_MSG_POWER_DOWN_VCN: u32 = 0xb; // VCN is power gated by default
 const PPSMC_MSG_POWER_UP_VCN: u32 = 0xc;
 const PPSMC_MSG_POWER_UP_SDMA: u32 = 0xe; // SDMA is power gated by default
+
+// The staged SDMA proof is halted: its system-RAM copy wedged
+// before the picker and the following CPU playback decode
+// latency rose from about 600 us/frame to about 2000 us/frame
+// with frame drops. Playback safety wins over the proof; see
+// sdma_proof_should_run for the re-enable conditions.
+const SDMA_PROOF_ENABLED: bool = false;
 
 // VCN register offsets from base index 1 (vcn_2_0_0_offset.h; every
 // register below has BASE_IDX 1, so bases[1]=0x7e00 on this laptop,
@@ -359,10 +367,12 @@ pub fn probe_log(fw: Option<&[u8]>, sdma_fw: Option<&[u8]>, sink: &mut dyn FnMut
                             // aperture are already programmed, and
                             // playback stays on the CPU path whatever
                             // the outcome here.
-                            if sdma_loaded {
+                            if sdma_proof_should_run(SDMA_PROOF_ENABLED, sdma_loaded) {
                                 sink("vcn-probe heartbeat sdma-proof start\n");
                                 sdma_proof_log(bar5, bar_address(bars[2], bars[3]), &blocks, fb, sink);
                                 sink("vcn-probe heartbeat sdma-proof returned\n");
+                            } else if !SDMA_PROOF_ENABLED {
+                                sink("sdma-proof skipped reason=disabled-after-latency-regression\n");
                             } else {
                                 sink("sdma-proof skipped reason=firmware-not-loaded file=GREEN_SARDINE_SDMA.BIN\n");
                             }

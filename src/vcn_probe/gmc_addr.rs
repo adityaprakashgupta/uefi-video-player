@@ -626,6 +626,20 @@ pub fn sdma_firmware_loaded(submit_ok: bool, _resp_fw_addr: u64) -> bool {
     submit_ok
 }
 
+/// Whether the staged SDMA proof may run before the picker.
+/// It is gated off after the 2026-12-29 latency regression:
+/// boots where the proof did not run held CPU decode near
+/// 600 us/frame, while boots where its system-RAM copy
+/// wedged rose to about 2000 us/frame with frame drops,
+/// although convert and present time were unchanged. Loaded
+/// firmware alone must never re-enable it; re-enabling needs
+/// a proof that cannot leave the engine wedged before
+/// playback, plus a boot log showing decode latency back in
+/// the roughly 500-600 us range.
+pub fn sdma_proof_should_run(enabled: bool, firmware_loaded: bool) -> bool {
+    enabled && firmware_loaded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,6 +1092,18 @@ mod tests {
         // whatever fw_addr says.
         assert!(!sdma_firmware_loaded(false, 0));
         assert!(!sdma_firmware_loaded(false, 0xf41e_2000_00));
+    }
+
+    #[test]
+    fn disabled_sdma_proof_never_runs() {
+        // The staged proof wedged on the system-RAM copy and
+        // playback decode latency rose from about 600 us to
+        // about 2000 us per frame. While the proof is gated
+        // off, loaded firmware must not be enough to run it.
+        assert!(!sdma_proof_should_run(false, true));
+        assert!(!sdma_proof_should_run(false, false));
+        assert!(!sdma_proof_should_run(true, false));
+        assert!(sdma_proof_should_run(true, true));
     }
 
     #[test]
