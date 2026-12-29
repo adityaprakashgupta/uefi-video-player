@@ -2032,13 +2032,45 @@ fn sdma_proof_log(
         Vec::new()
     };
 
+    // Stage D0: single-dword WRITE_LINEAR into system RAM
+    // through the GART VA, splitting "translated write never
+    // lands" from "copy engine stalls": stage D timed out
+    // with rptr on the COPY packet and CE/UTCL1 idle.
+    sink("sdma-proof heartbeat stage-d0-ram-write start\n");
+    if !gtt_present() {
+        sink("sdma-proof aborted stage=d0-ram-write reason=gtt-missing\n");
+        return;
+    }
+    let mut job: Vec<u32> = Vec::new();
+    job.extend_from_slice(&vm_flush);
+    job.extend_from_slice(&sdma_write_linear_packet(GTT_TARGET_VA, 0x5a5a_1234));
+    job.extend_from_slice(&sdma_fence_packet(fence_mc, 3));
+    job.extend_from_slice(&sdma_trap_packet());
+    let (ok, polls, path) = submit(&job, 3);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let written = gtt_target_slice(4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .unwrap_or(0);
+    log_line!(
+        "sdma-proof stage-d0 fence_ok={ok} polls={polls} path={path} written={written:#010x} status={:#010x} rptr={} wptr={} contexts_disable={:#010x} eng5_req={:#010x} eng5_ack={:#010x} eng5_range_lo={:#010x} eng5_range_hi={:#010x} ctx0_cntl={:#010x} ctx0_pt_base={:#010x}_{:08x}\n",
+        r(0x0025), r(0x0083), r(0x0085),
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x6d0) } else { 0 },
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x6e8) } else { 0 },
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x6fa) } else { 0 },
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x711) } else { 0 },
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x712) } else { 0 },
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x6c0) } else { 0 },
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x72c) } else { 0 },
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x72b) } else { 0 },
+    );
+    if !ok || written != 0x5a5a_1234 {
+        sink("sdma-proof aborted stage=d0-ram-write\n");
+        return;
+    }
+
     // Stage D: 4 KiB canary into system RAM through the GART
     // aperture VA stage 4 mapped (VMID0 single-level table).
     sink("sdma-proof heartbeat stage-d-ram-canary start\n");
-    if !gtt_present() {
-        sink("sdma-proof aborted stage=d-ram-canary reason=gtt-missing\n");
-        return;
-    }
     let mut job: Vec<u32> = Vec::new();
     job.extend_from_slice(&vm_flush);
     job.extend_from_slice(&sdma_copy_linear_packet(
@@ -2046,9 +2078,9 @@ fn sdma_proof_log(
         GTT_TARGET_VA,
         4096,
     ));
-    job.extend_from_slice(&sdma_fence_packet(fence_mc, 3));
+    job.extend_from_slice(&sdma_fence_packet(fence_mc, 4));
     job.extend_from_slice(&sdma_trap_packet());
-    let (ok, polls, path) = submit(&job, 3);
+    let (ok, polls, path) = submit(&job, 4);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let canary_ok = gtt_target_slice(4096)
         .map(|s| s == &pat1m[..4096])
@@ -2083,7 +2115,7 @@ fn sdma_proof_log(
     uefi::boot::stall(core::time::Duration::from_millis(100));
     let ticks_per_second = rdtsc().saturating_sub(t0).saturating_mul(10).max(1);
     let mut times_us = [0u64; 5];
-    let mut seq = 4u32;
+    let mut seq = 5u32;
     for slot in times_us.iter_mut() {
         let mut job: Vec<u32> = Vec::new();
         job.extend_from_slice(&vm_flush);

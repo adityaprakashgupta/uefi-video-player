@@ -534,30 +534,28 @@ pub fn sdma_emit_reg_wait(reg: u32, value: u32, mask: u32) -> [u32; 6] {
 /// In-ring VM flush for an SDMA job touching translated memory,
 /// the SDMA-packet form of gmc_v9_0_emit_flush_gpu_tlb that
 /// Linux emits before every SDMA job (amdgpu_ib_schedule ->
-/// amdgpu_vm_flush -> sdma_v4_0_ring_emit_vm_flush). Same
-/// MMHub register sequence as vcn_vm_flush_dwords: acquire the
-/// engine semaphore, rewrite PT base lo/hi, write the
-/// invalidate request and wait for its ack bit, release the
-/// semaphore, wait for the PT base write. Without it the SDMA
-/// UTCL1 can hold a stale translation for the destination VA
-/// and the copy stalls mid-command (stage D timeout,
-/// status 0x44cc5042: PACKET_READY set, MC_WR_IDLE clear).
+/// amdgpu_vm_flush -> sdma_v4_0_ring_emit_vm_flush): rewrite
+/// PT base lo/hi, write the invalidate request, wait for its
+/// ack bit, wait for the PT base write. No semaphore acquire/
+/// release: gmc_v9_0_use_invalidate_semaphore only enables it
+/// for MMHub under SR-IOV VF, so bare-metal Linux never emits
+/// it. The first version of this proof included the semaphore
+/// and stage D still timed out with rptr exactly on the COPY
+/// packet and the copy engine/UTCL1 idle, so match the
+/// bare-metal sequence exactly instead of the SR-IOV one.
 /// Engine 5 here: never 17 (GART MMIO flush), distinct from
 /// the VCN ring's engine 4.
-pub fn sdma_vm_flush_packets(mmhub_base: u32, pt_base: u64, vmid: u32, eng: u32) -> [u32; 30] {
-    let sem = mmhub_base + 0x6d1 + eng;
+pub fn sdma_vm_flush_packets(mmhub_base: u32, pt_base: u64, vmid: u32, eng: u32) -> [u32; 21] {
     let req = mmhub_base + 0x6e3 + eng;
     let ack = mmhub_base + 0x6f5 + eng;
     let pt_lo = mmhub_base + 0x72b + 2 * vmid;
     let pt_hi = pt_lo + 1;
-    let mut out = [0u32; 30];
-    out[0..6].copy_from_slice(&sdma_emit_reg_wait(sem, 1, 1));
-    out[6..9].copy_from_slice(&sdma_emit_wreg(pt_lo, pt_base as u32));
-    out[9..12].copy_from_slice(&sdma_emit_wreg(pt_hi, (pt_base >> 32) as u32));
-    out[12..15].copy_from_slice(&sdma_emit_wreg(req, eng17_invalidate_req(vmid)));
-    out[15..21].copy_from_slice(&sdma_emit_reg_wait(ack, 1 << vmid, 1 << vmid));
-    out[21..24].copy_from_slice(&sdma_emit_wreg(sem, 0));
-    out[24..30].copy_from_slice(&sdma_emit_reg_wait(pt_lo, pt_base as u32, 0xffff_ffff));
+    let mut out = [0u32; 21];
+    out[0..3].copy_from_slice(&sdma_emit_wreg(pt_lo, pt_base as u32));
+    out[3..6].copy_from_slice(&sdma_emit_wreg(pt_hi, (pt_base >> 32) as u32));
+    out[6..9].copy_from_slice(&sdma_emit_wreg(req, eng17_invalidate_req(vmid)));
+    out[9..15].copy_from_slice(&sdma_emit_reg_wait(ack, 1 << vmid, 1 << vmid));
+    out[15..21].copy_from_slice(&sdma_emit_reg_wait(pt_lo, pt_base as u32, 0xffff_ffff));
     out
 }
 
@@ -1087,27 +1085,25 @@ mod tests {
         // Laptop MMHub base 0x1a000, ctx0 PT base from the
         // 2026-12-29 log, VMID0, engine 5.
         let p = sdma_vm_flush_packets(0x1a000, 0x44f6_00001, 0, 5);
-        // Semaphore acquire wait: POLL_REGMEM func=equal.
-        assert_eq!(p[0], 0x3000_0008);
-        assert_eq!(p[1], (0x1a000 + 0x6d6) << 2);
-        assert_eq!(p[3], 1);
-        assert_eq!(p[5], (0xfff << 16) | 10);
+        // Bare-metal sequence: no semaphore packets at all
+        // (gmc_v9_0_use_invalidate_semaphore is SR-IOV only).
+        assert_eq!(p.len(), 21);
         // PT base lo/hi SRBM writes.
-        assert_eq!(p[6], 0xf000_000e);
-        assert_eq!(p[7], 0x1a000 + 0x72b);
-        assert_eq!(p[8], 0x4f60_0001);
-        assert_eq!(p[10], 0x1a000 + 0x72c);
-        assert_eq!(p[11], 0x4);
+        assert_eq!(p[0], 0xf000_000e);
+        assert_eq!(p[1], 0x1a000 + 0x72b);
+        assert_eq!(p[2], 0x4f60_0001);
+        assert_eq!(p[4], 0x1a000 + 0x72c);
+        assert_eq!(p[5], 0x4);
         // Invalidate request for VMID0, ack wait on bit 0.
-        assert_eq!(p[13], 0x1a000 + 0x6e8);
-        assert_eq!(p[14], eng17_invalidate_req(0));
-        assert_eq!(p[16], (0x1a000 + 0x6fa) << 2);
-        assert_eq!(p[18], 1);
-        // Semaphore release, then PT base wait.
-        assert_eq!(p[22], 0x1a000 + 0x6d6);
-        assert_eq!(p[23], 0);
-        assert_eq!(p[25], (0x1a000 + 0x72b) << 2);
-        assert_eq!(p[27], 0x4f60_0001);
-        assert_eq!(p[28], 0xffff_ffff);
+        assert_eq!(p[7], 0x1a000 + 0x6e8);
+        assert_eq!(p[8], eng17_invalidate_req(0));
+        assert_eq!(p[9], 0x3000_0008);
+        assert_eq!(p[10], (0x1a000 + 0x6fa) << 2);
+        assert_eq!(p[12], 1);
+        assert_eq!(p[14], (0xfff << 16) | 10);
+        // PT base wait last.
+        assert_eq!(p[16], (0x1a000 + 0x72b) << 2);
+        assert_eq!(p[18], 0x4f60_0001);
+        assert_eq!(p[19], 0xffff_ffff);
     }
 }
