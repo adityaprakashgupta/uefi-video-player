@@ -13,6 +13,37 @@ pub fn should_skip(now_us: u64, target_us: u64, last_blit: Option<u64>, more: bo
         && last_blit.is_some_and(|last| now_us.saturating_sub(last) < 33_000)
 }
 
+/// Blocks of background container indexing allowed in one playback
+/// iteration. Each Block costs roughly one firmware seek + small
+/// read on the same handle playback reads from, so an unconditional
+/// budget races the index frontier far ahead of playback and starves
+/// presentation (Jailer MKV: 64 Blocks/iteration, ~21 media-seconds
+/// indexed per real second, 24 fps frames dropped while counted
+/// decode/convert/present used under a fifth of the frame period).
+/// Two minutes indexed ahead is plenty (far seeks use cues); below
+/// 15 s the index is starving and gets a bounded emergency budget;
+/// in between, defer when the next frame deadline is tight and the
+/// queue already protects it.
+pub fn index_block_budget(
+    indexed_end_us: i64,
+    media_now_us: i64,
+    slack_us: u64,
+    queue_len: usize,
+) -> usize {
+    let ahead_us = indexed_end_us.saturating_sub(media_now_us);
+    if ahead_us >= 120_000_000 {
+        0
+    } else if ahead_us < 15_000_000 {
+        64
+    } else if slack_us < 12_000 && queue_len > 0 {
+        0
+    } else if ahead_us < 30_000_000 {
+        16
+    } else {
+        8
+    }
+}
+
 /// The layout is constant between resolution changes. Reuse each converted
 /// source pixel across repeated columns and each full row across repeated rows.
 pub fn scale<T: Copy>(

@@ -1,7 +1,8 @@
 #[path = "../../../src/presentation.rs"]
 mod presentation;
 use presentation::{
-    convert_row_420_8bit, convert_row_420_8bit_stream, copy_row_pixels, scale, should_skip,
+    convert_row_420_8bit, convert_row_420_8bit_stream, copy_row_pixels, index_block_budget,
+    scale, should_skip,
     ColorConverter,
     ColorMatrix,
 };
@@ -217,4 +218,47 @@ fn copy_row_pixels_copies_exactly_including_tail() {
     let mut dst = [0u32; 3];
     copy_row_pixels(&src, &mut dst);
     assert_eq!(dst, [1, 2, 3]);
+}
+
+#[test]
+fn background_index_budget_stops_when_far_ahead() {
+    // Jailer regression: unconditional 64 Blocks/iteration raced the
+    // index ~21 media-seconds per real second and starved 24 fps
+    // presentation. Two minutes ahead is plenty; stop entirely.
+    assert_eq!(index_block_budget(180_000_000, 60_000_000, 40_000, 8), 0);
+    assert_eq!(index_block_budget(600_000_000, 60_000_000, 0, 0), 0);
+    // Starving index still gets a bounded emergency budget, even
+    // with no frame slack: running out of packets is worse.
+    assert_eq!(index_block_budget(70_000_000, 60_000_000, 0, 8), 64);
+    // Tight slack with a healthy queue defers indexing this frame.
+    assert_eq!(index_block_budget(90_000_000, 60_000_000, 5_000, 8), 0);
+    // Mid tiers stay small.
+    assert_eq!(index_block_budget(80_000_000, 60_000_000, 40_000, 8), 16);
+    assert_eq!(index_block_budget(120_000_000, 60_000_000, 40_000, 8), 8);
+    // Never exceeds the old budget, monotonic in ahead distance.
+    let mut prev = usize::MAX;
+    for ahead_s in 0..200i64 {
+        let b = index_block_budget(ahead_s * 1_000_000, 0, 40_000, 8);
+        assert!(b <= 64 && b <= prev, "ahead {ahead_s}s budget {b}");
+        prev = b;
+    }
+}
+
+#[test]
+fn background_index_budget_keeps_up_without_racing() {
+    // Simulate 24 fps playback consuming 47 packets/s (~78 Blocks/s
+    // at Jailer's 0.6 packets/Block) for 240 s, starting 20 s ahead.
+    let mut ahead_us: i64 = 20_000_000;
+    let mut total_blocks = 0usize;
+    for _ in 0..(240 * 24) {
+        let budget = index_block_budget(ahead_us, 0, 40_000, 8);
+        total_blocks += budget;
+        // 0.6 packets/Block, 47 packets per media-second.
+        ahead_us += (budget as f64 * 0.6 / 47.0 * 1_000_000.0) as i64;
+        ahead_us -= 1_000_000 / 24;
+        assert!(ahead_us > 10_000_000, "index starved: ahead {ahead_us}us");
+    }
+    // Old policy: 64 * 5760 = 368640 Blocks. New must be far below.
+    assert!(total_blocks < 60_000, "total_blocks {total_blocks}");
+    assert!(ahead_us >= 100_000_000, "never built margin: {ahead_us}us");
 }

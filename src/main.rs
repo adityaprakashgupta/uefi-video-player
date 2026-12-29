@@ -729,7 +729,7 @@ fn play_file(file: &VideoFile) -> Result<(), String> {
         // going until some audio exists or the track ends.
         let mut target = AUDIO_LOOKAHEAD_FRAMES;
         loop {
-            if let Err(error) = p.fill_until(&media, &mut source, target, index_done) {
+            if let Err(error) = p.fill_until(&media, &mut source, target, index_done, usize::MAX) {
                 marker(log_source, &format!("[stream] audio prefill failed: {error}"));
                 producer = None;
                 break;
@@ -1863,6 +1863,11 @@ fn play_video(
         let _ = append_audio_log(source, &format!("decoder created, rav1d_workers_claimed={}, prefill start\n", mp::rav1d_claimed_count()));
     }
     let mut decode_us: u64 = 0;
+    // Uncounted-work timers: background indexing and audio fill
+    // run on the BSP between frames and were invisible in the log
+    // while they starved 24 fps MKV playback.
+    let mut index_us: u64 = 0;
+    let mut audio_us: u64 = 0;
     let mut packet_index = 0usize;
     let mut frame_queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut decoder_flushed = false;
@@ -2179,26 +2184,39 @@ fn play_video(
                 }
             }
         }
-        // Background indexing: a small Block budget per loop
-        // iteration (also while paused) keeps the walk far ahead
-        // of playback at negligible frame cost; decode itself
-        // runs on the AP workers in parallel. If playback ever
-        // closes to within 15 s of the indexed end, extend to
-        // 30 s ahead in one go instead of starving.
+        // Background indexing: budget by indexed-ahead distance
+        // and next-frame slack (see presentation::index_block_budget).
+        // The old unconditional 64 Blocks/iteration raced the
+        // frontier ~21 media-seconds per real second on Jailer and
+        // its firmware seeks starved 24 fps presentation.
         if !index_is_done(indexer) {
             let media_now = clock.elapsed_us() as i64 + offset_us;
             if let Some(indexer) = indexer.as_mut() {
-                let result = if indexer.indexed_end_pts_us() < media_now + 15_000_000 {
-                    indexer.extend_until_pts(media, source, media_now + 30_000_000)
-                } else {
-                    indexer.extend(media, source, 64)
-                };
-                if let Err(error) = result {
-                    if let Some(log_source) = log {
-                        let _ = append_audio_log(
-                            log_source,
-                            &format!("background index failed: {error}\n"),
-                        );
+                let slack_us = frame_queue
+                    .front()
+                    .map(|frame| {
+                        ((frame.pts_us - offset_us).max(0) as u64)
+                            .saturating_sub(clock.elapsed_us())
+                    })
+                    .unwrap_or(u64::MAX);
+                let budget = presentation::index_block_budget(
+                    indexer.indexed_end_pts_us(),
+                    media_now,
+                    slack_us,
+                    frame_queue.len(),
+                );
+                if budget > 0 {
+                    let index_t0 = rdtsc();
+                    let result = indexer.extend(media, source, budget);
+                    index_us += rdtsc().saturating_sub(index_t0).saturating_mul(1_000_000)
+                        / clock.ticks_per_second;
+                    if let Err(error) = result {
+                        if let Some(log_source) = log {
+                            let _ = append_audio_log(
+                                log_source,
+                                &format!("background index failed: {error}\n"),
+                            );
+                        }
                     }
                 }
             }
@@ -2277,7 +2295,12 @@ fn play_video(
                 (producer.as_deref_mut(), audio_device.as_deref())
             {
                 let target = device.queued_frame() + AUDIO_LOOKAHEAD_FRAMES;
-                if let Err(error) = producer.fill_until(media, source, target, index_is_done(indexer)) {
+                let audio_t0 = rdtsc();
+                let fill_result =
+                    producer.fill_until(media, source, target, index_is_done(indexer), 4);
+                audio_us += rdtsc().saturating_sub(audio_t0).saturating_mul(1_000_000)
+                    / clock.ticks_per_second;
+                if let Err(error) = fill_result {
                     producer_failed = true;
                     if let Some(log_source) = log {
                         let _ = append_audio_log(
@@ -2473,11 +2496,13 @@ fn play_video(
             if now >= next_log_us {
                 let arena = arena::snapshot();
                 let line = format!(
-                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} osd_ms={} copy_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={}\n",
+                    "video {}x{} elapsed_ms={} pts_ms={} rendered={rendered} skipped={skipped} max_late_ms={} cores={} workers={} decode_ms={} convert_ms={} present_ms={} osd_ms={} copy_ms={} blit_ms={} arena_pool_mib={} arena_epoch_cursor_mib={} arena_live_allocations={} arena_alloc_failures={} arena_epoch={} indexed_packets={} index_done={} index_ms={} audio_ms={} index_ahead_s={}\n",
                     frame.width, frame.height, now / 1000, pts_us.max(0) / 1000, max_late_us / 1000,
                     renderer.workers.total_cores, renderer.workers.count,
                     decode_us / 1000, renderer.convert_us / 1000, renderer.present_us / 1000, renderer.osd_us / 1000, renderer.copy_us / 1000, renderer.blit_us / 1000,
-                    arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch, media.packets.len(), index_is_done(indexer)
+                    arena.pool_bytes / (1024 * 1024), arena.epoch_cursor_bytes / (1024 * 1024), arena.live_allocations, arena.alloc_failures, arena.epoch, media.packets.len(), index_is_done(indexer),
+                    index_us / 1000, audio_us / 1000,
+                    indexer.as_ref().map(|i| (i.indexed_end_pts_us() - (now as i64 + offset_us)) / 1_000_000).unwrap_or(0)
                 );
                 if append_audio_log(source, &line).is_none() {
                     log = None;
@@ -2591,7 +2616,7 @@ fn seek_audio(
             producer.sync(media);
             let target_frame = target_us.saturating_mul(48_000) / 1_000_000;
             let result = producer.seek(media, target_us, index_done).and_then(|()| {
-                producer.fill_until(media, source, target_frame + AUDIO_LOOKAHEAD_FRAMES, index_done)
+                producer.fill_until(media, source, target_frame + AUDIO_LOOKAHEAD_FRAMES, index_done, usize::MAX)
             });
             if let Err(error) = result {
                 *producer_failed = true;
