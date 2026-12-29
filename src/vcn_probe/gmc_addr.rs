@@ -516,6 +516,51 @@ pub fn sdma_trap_packet() -> [u32; 2] {
     [SDMA_OP_TRAP, 0]
 }
 
+/// sdma_v4_0_ring_emit_wreg: SRBM_WRITE (op 14) with byte_en
+/// 0xf at header shift 28, register dword offset, value
+/// (vega10_sdma_pkt_open.h SDMA_PKT_SRBM_WRITE).
+pub fn sdma_emit_wreg(reg: u32, value: u32) -> [u32; 3] {
+    [14 | (0xf << 28), reg & 0x3_ffff, value]
+}
+
+/// sdma_v4_0_ring_emit_reg_wait: POLL_REGMEM (op 8), func 3
+/// (equal) at header shift 28, register byte address (dword
+/// offset << 2), 0, reference, mask, retry 0xfff at shift 16
+/// with poll interval 10.
+pub fn sdma_emit_reg_wait(reg: u32, value: u32, mask: u32) -> [u32; 6] {
+    [8 | (3 << 28), reg << 2, 0, value, mask, (0xfff << 16) | 10]
+}
+
+/// In-ring VM flush for an SDMA job touching translated memory,
+/// the SDMA-packet form of gmc_v9_0_emit_flush_gpu_tlb that
+/// Linux emits before every SDMA job (amdgpu_ib_schedule ->
+/// amdgpu_vm_flush -> sdma_v4_0_ring_emit_vm_flush). Same
+/// MMHub register sequence as vcn_vm_flush_dwords: acquire the
+/// engine semaphore, rewrite PT base lo/hi, write the
+/// invalidate request and wait for its ack bit, release the
+/// semaphore, wait for the PT base write. Without it the SDMA
+/// UTCL1 can hold a stale translation for the destination VA
+/// and the copy stalls mid-command (stage D timeout,
+/// status 0x44cc5042: PACKET_READY set, MC_WR_IDLE clear).
+/// Engine 5 here: never 17 (GART MMIO flush), distinct from
+/// the VCN ring's engine 4.
+pub fn sdma_vm_flush_packets(mmhub_base: u32, pt_base: u64, vmid: u32, eng: u32) -> [u32; 30] {
+    let sem = mmhub_base + 0x6d1 + eng;
+    let req = mmhub_base + 0x6e3 + eng;
+    let ack = mmhub_base + 0x6f5 + eng;
+    let pt_lo = mmhub_base + 0x72b + 2 * vmid;
+    let pt_hi = pt_lo + 1;
+    let mut out = [0u32; 30];
+    out[0..6].copy_from_slice(&sdma_emit_reg_wait(sem, 1, 1));
+    out[6..9].copy_from_slice(&sdma_emit_wreg(pt_lo, pt_base as u32));
+    out[9..12].copy_from_slice(&sdma_emit_wreg(pt_hi, (pt_base >> 32) as u32));
+    out[12..15].copy_from_slice(&sdma_emit_wreg(req, eng17_invalidate_req(vmid)));
+    out[15..21].copy_from_slice(&sdma_emit_reg_wait(ack, 1 << vmid, 1 << vmid));
+    out[21..24].copy_from_slice(&sdma_emit_wreg(sem, 0));
+    out[24..30].copy_from_slice(&sdma_emit_reg_wait(pt_lo, pt_base as u32, 0xffff_ffff));
+    out
+}
+
 /// Golden-register read-modify-write, matching
 /// amdgpu_device_program_register_sequence: bits outside the
 /// mask survive from the current value, the table value is
@@ -1035,5 +1080,34 @@ mod tests {
         // whatever fw_addr says.
         assert!(!sdma_firmware_loaded(false, 0));
         assert!(!sdma_firmware_loaded(false, 0xf41e_2000_00));
+    }
+
+    #[test]
+    fn sdma_vm_flush_packet_encoding() {
+        // Laptop MMHub base 0x1a000, ctx0 PT base from the
+        // 2026-12-29 log, VMID0, engine 5.
+        let p = sdma_vm_flush_packets(0x1a000, 0x44f6_00001, 0, 5);
+        // Semaphore acquire wait: POLL_REGMEM func=equal.
+        assert_eq!(p[0], 0x3000_0008);
+        assert_eq!(p[1], (0x1a000 + 0x6d6) << 2);
+        assert_eq!(p[3], 1);
+        assert_eq!(p[5], (0xfff << 16) | 10);
+        // PT base lo/hi SRBM writes.
+        assert_eq!(p[6], 0xf000_000e);
+        assert_eq!(p[7], 0x1a000 + 0x72b);
+        assert_eq!(p[8], 0x4f60_0001);
+        assert_eq!(p[10], 0x1a000 + 0x72c);
+        assert_eq!(p[11], 0x4);
+        // Invalidate request for VMID0, ack wait on bit 0.
+        assert_eq!(p[13], 0x1a000 + 0x6e8);
+        assert_eq!(p[14], eng17_invalidate_req(0));
+        assert_eq!(p[16], (0x1a000 + 0x6fa) << 2);
+        assert_eq!(p[18], 1);
+        // Semaphore release, then PT base wait.
+        assert_eq!(p[22], 0x1a000 + 0x6d6);
+        assert_eq!(p[23], 0);
+        assert_eq!(p[25], (0x1a000 + 0x72b) << 2);
+        assert_eq!(p[27], 0x4f60_0001);
+        assert_eq!(p[28], 0xffff_ffff);
     }
 }

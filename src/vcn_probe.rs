@@ -27,7 +27,8 @@ use gmc_addr::{
     GC_MC_VM_FB_OFFSET, page_walk_indices, pat_entry, pat_msr_with_wc, pte_cache_index,
     pte_set_wc, golden_rmw, sdma_copy_linear_packet, sdma_doorbell_range_value,
     sdma_fence_packet, sdma_gfx_doorbell_offset_value, sdma_rb_cntl, sdma_trap_packet,
-    ranges_overlap, sdma_firmware_loaded, sdma_write_linear_packet, sdma_wptr_bytes, SDMA_OP_NOP,
+    ranges_overlap, sdma_firmware_loaded, sdma_vm_flush_packets, sdma_write_linear_packet,
+    sdma_wptr_bytes, SDMA_OP_NOP,
 };
 
 // Bootstrap register dword indices used by amdgpu's IP-discovery code.
@@ -2012,6 +2013,25 @@ fn sdma_proof_log(
         return;
     }
 
+    // Linux emits an in-ring VM flush before every SDMA job
+    // that touches translated memory; the VRAM-only stages
+    // above did not need one, the GART destination does. PT
+    // base is read back from MMHub ctx0 and rewritten by the
+    // flush, exactly like gmc_v9_0_emit_flush_gpu_tlb.
+    let mmhub_base = find_block(blocks, HW_ID_MMHUB).map(|x| x.bases[0]).unwrap_or(0);
+    let vm_flush: Vec<u32> = if mmhub_base != 0 {
+        let pt_base = join_lo_hi(
+            mmio_read32(bar5, mmhub_base + 0x72b),
+            mmio_read32(bar5, mmhub_base + 0x72c),
+        );
+        log_line!(
+            "sdma-proof vm-flush mmhub_base={mmhub_base:#x} pt_base={pt_base:#x} eng=5\n"
+        );
+        sdma_vm_flush_packets(mmhub_base, pt_base, 0, 5).to_vec()
+    } else {
+        Vec::new()
+    };
+
     // Stage D: 4 KiB canary into system RAM through the GART
     // aperture VA stage 4 mapped (VMID0 single-level table).
     sink("sdma-proof heartbeat stage-d-ram-canary start\n");
@@ -2020,6 +2040,7 @@ fn sdma_proof_log(
         return;
     }
     let mut job: Vec<u32> = Vec::new();
+    job.extend_from_slice(&vm_flush);
     job.extend_from_slice(&sdma_copy_linear_packet(
         fb_base + SDMA_SRC_OFF,
         GTT_TARGET_VA,
@@ -2036,8 +2057,12 @@ fn sdma_proof_log(
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .unwrap_or(0);
     log_line!(
-        "sdma-proof stage-d fence_ok={ok} polls={polls} path={path} canary_match={canary_ok} first_dword={first:#010x} status={:#010x}\n",
-        r(0x0025)
+        "sdma-proof stage-d fence_ok={ok} polls={polls} path={path} canary_match={canary_ok} first_dword={first:#010x} status={:#010x} status1={:#010x} status2={:#010x} status3={:#010x} utcl1_rd={:#010x} utcl1_wr={:#010x} rptr={} wptr={} fault_status={:#010x} fault_addr={:#010x}_{:08x}\n",
+        r(0x0025), r(0x0026), r(0x0038), r(0x004c), r(0x003e), r(0x003f),
+        r(0x0083), r(0x0085),
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x68b) } else { 0 },
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x68d) } else { 0 },
+        if mmhub_base != 0 { mmio_read32(bar5, mmhub_base + 0x68c) } else { 0 },
     );
     if !ok || !canary_ok {
         sink("sdma-proof aborted stage=d-ram-canary\n");
@@ -2061,6 +2086,7 @@ fn sdma_proof_log(
     let mut seq = 4u32;
     for slot in times_us.iter_mut() {
         let mut job: Vec<u32> = Vec::new();
+        job.extend_from_slice(&vm_flush);
         job.extend_from_slice(&sdma_copy_linear_packet(
             fb_base + SDMA_SRC_OFF,
             GTT_TARGET_VA,
